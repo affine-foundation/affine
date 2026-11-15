@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 assembler-0
+
+#![allow(dead_code)]
+
+pub const PSW_STD_HALT_ADDR: u64 = 0x0000_0000_00DE_AD00;
+pub const PSW_BIT_DAT: u64 = 0x0400_0000_0000_0000;
+pub const PSW_BIT_IO: u64 = 0x0200_0000_0000_0000;
+pub const PSW_BIT_EXT: u64 = 0x0100_0000_0000_0000;
+pub const PSW_BIT_MCCK: u64 = 0x0004_0000_0000_0000;
+pub const PSW_BIT_WAIT: u64 = 0x0002_0000_0000_0000;
+pub const PSW_BIT_PSTATE: u64 = 0x0001_0000_0000_0000;
+pub const PSW_BIT_EA: u64 = 0x0000_0001_0000_0000;
+pub const PSW_BIT_BA: u64 = 0x0000_0000_8000_0000;
+pub const PSW_ARCH_BITS: u64 = PSW_BIT_EA | PSW_BIT_BA;
+pub const PSW_MASK_KERNEL: u64 = PSW_ARCH_BITS;
+pub const PSW_BIT_HOME_SPACE: u64 = 0x0000_C000_0000_0000;
+pub const PSW_MASK_KERNEL_DAT: u64 = PSW_BIT_DAT | PSW_BIT_HOME_SPACE | PSW_ARCH_BITS;
+pub const PSW_MASK_DISABLED_WAIT: u64 = PSW_BIT_WAIT | PSW_ARCH_BITS;
+pub const PSW_LC_RESTART: u64 = 0x01A0;
+pub const PSW_LC_EXTERNAL: u64 = 0x01B0;
+pub const PSW_LC_SVC: u64 = 0x01C0;
+pub const PSW_LC_PROGRAM: u64 = 0x01D0;
+pub const PSW_LC_MCCK: u64 = 0x01E0;
+pub const PSW_LC_IO: u64 = 0x01F0;

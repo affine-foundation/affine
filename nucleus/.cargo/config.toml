@@ -1,0 +1,12 @@
+[build]
+target = "s390x-unknown-none-softfloat"
+
+[target.s390x-unknown-none-softfloat]
+rustflags = [
+    "-C", "link-arg=-Tsrc/hal/zarch/link/link.ld",
+    "-C", "relocation-model=static",
+]
+
+[unstable]
+build-std = ["core", "alloc"]
+build-std-features = ["compiler-builtins-mem"]
