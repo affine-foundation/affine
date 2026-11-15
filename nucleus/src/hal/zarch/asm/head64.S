@@ -1,22 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
-    .section .text.handshake, "ax", @progbits
-    .globl "asm!__affine_handshake"
-"asm!__affine_handshake":
-    llihf   %r0, 0xA5F0C3E1
-    iilf    %r0, 0xB2D49687
-    xgr     %r2, %r0
-    lgr     %r0, %r2
-    sllg    %r0, %r0, 17
-    srlg    %r1, %r2, 47
-    ogr     %r0, %r1
-    llihf   %r1, 0xDEADBEEF
-    iilf    %r1, 0x0BADF00D
-    lgr     %r2, %r0
-    agr     %r2, %r1
-    br      %r14
-
     .section .text.entry, "ax", @progbits
     .globl "asm!__affine_start_kernel64"
 "asm!__affine_start_kernel64":
