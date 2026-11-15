@@ -6,6 +6,8 @@
 
 mod hal;
 mod libk;
+mod mm;
+mod drivers;
 
 pub fn affine_global_initialize() -> ! {
     loop {

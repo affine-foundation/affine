@@ -4,6 +4,7 @@
     .section .text.entry, "ax", @progbits
     .globl "asm!__affine_start_kernel64"
 "asm!__affine_start_kernel64":
+    lgr     %r11, %r2
     larl    %r2, "ld!__bss_start"
     larl    %r3, "ld!__bss_end"
     sgr     %r3, %r2                       // R3 = BSS size in bytes
