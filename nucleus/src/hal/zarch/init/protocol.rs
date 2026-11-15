@@ -5,7 +5,6 @@
 
 use crate::hal::zarch::config::CONFIG_NR_CPUS;
 use bitflags::bitflags;
-use core::fmt;
 
 pub const ZXFL_MAGIC: u32 = 0x5A58_464C;
 pub const ZXFL_VERSION_4: u32 = 0x0000_0004;
@@ -83,12 +82,6 @@ impl MemType {
     }
 }
 
-impl fmt::Display for MemType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Memory detection method.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -121,12 +114,6 @@ impl CpuState {
     }
 }
 
-impl fmt::Display for CpuState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// ZXFL CPU type identifier (not z/Architecture architectural CPU type).
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,12 +138,6 @@ impl CpuType {
             Self::UNKNOWN => "unknown",
             _ => "?",
         }
-    }
-}
-
-impl fmt::Display for CpuType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 

@@ -1,0 +1,143 @@
+use crate::cli::{BuildArgs, BuildTarget};
+use crate::cmake::generate_zxfl_cmake;
+use crate::config::UserConfig;
+use crate::paths::Paths;
+use crate::tools::run_checked;
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub struct BuildOutputs {
+    pub nucleus_bin: Option<PathBuf>,
+    pub loader00: Option<PathBuf>,
+    pub loader01: Option<PathBuf>,
+}
+
+pub fn run(paths: &Paths, args: &BuildArgs) -> Result<BuildOutputs> {
+    paths.ensure_cache_dirs()?;
+    let mut cfg = UserConfig::load_or_default(&paths.config_file)?;
+    if args.release {
+        cfg.nucleus.release = true;
+    }
+    args.overrides.apply_to(&mut cfg);
+    cfg.validate()?;
+
+    let mut out = BuildOutputs {
+        nucleus_bin: None,
+        loader00: None,
+        loader01: None,
+    };
+
+    if matches!(args.only, BuildTarget::All | BuildTarget::Nucleus) {
+        out.nucleus_bin = Some(build_nucleus(paths, cfg.nucleus.release)?);
+    }
+    if matches!(args.only, BuildTarget::All | BuildTarget::Zxfl) {
+        let (l0, l1) = build_zxfl(paths, &cfg, args.reconfigure)?;
+        out.loader00 = Some(l0);
+        out.loader01 = Some(l1);
+    }
+
+    Ok(out)
+}
+
+pub fn build_nucleus(paths: &Paths, release: bool) -> Result<PathBuf> {
+    let manifest = paths.nucleus_dir.join("Cargo.toml");
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(&paths.nucleus_dir)
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("--message-format=json-render-diagnostics")
+        .stdout(Stdio::piped());
+    if release {
+        cmd.arg("--release");
+    }
+
+    eprintln!("+ {cmd:?}");
+    let output = cmd.output().context("failed to run cargo build for nucleus")?;
+    if !output.status.success() {
+        bail!("cargo build for nucleus failed ({})", output.status);
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut artifact: Option<PathBuf> = None;
+    for line in stdout.lines() {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let is_affine_bin =
+            val.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact")
+                && val.pointer("/target/name").and_then(|n| n.as_str()) == Some("affine")
+                && val
+                .pointer("/target/kind")
+                .and_then(|k| k.as_array())
+                .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("bin")));
+
+        if is_affine_bin {
+            if let Some(exe) = val.get("executable").and_then(|e| e.as_str()) {
+                artifact = Some(PathBuf::from(exe));
+            }
+        }
+    }
+
+    artifact.context("could not determine nucleus output binary from cargo JSON output")
+}
+
+pub fn build_zxfl(
+    paths: &Paths,
+    cfg: &UserConfig,
+    force_reconfigure: bool,
+) -> Result<(PathBuf, PathBuf)> {
+    if !paths.zxfl_src_dir.join("CMakeLists.txt").exists() {
+        bail!(
+            "ZXFL not found at {} (run `cargo xtask bootstrap` first)",
+            paths.zxfl_src_dir.display()
+        );
+    }
+
+    let generated = generate_zxfl_cmake(cfg, &paths.zxfl_build_dir)?;
+    let cmake_cache = paths.zxfl_build_dir.join("CMakeCache.txt");
+
+    if force_reconfigure || generated.changed || !cmake_cache.exists() {
+        let mut cmd = Command::new("cmake");
+        cmd.arg("-S")
+            .arg(&paths.zxfl_src_dir)
+            .arg("-B")
+            .arg(&paths.zxfl_build_dir)
+            .arg(format!("-DZX_TOOLCHAIN_FILE={}", generated.toolchain_file.display()))
+            .arg(format!("-DZX_CONFIG_FILE={}", generated.config_file.display()))
+            .arg("-G")
+            .arg(&cfg.toolchain.generator);
+        run_checked(&mut cmd, "cmake configure zxfl")?;
+    }
+
+    let mut build_cmd = Command::new("cmake");
+    build_cmd
+        .arg("--build")
+        .arg(&paths.zxfl_build_dir)
+        .arg("--parallel");
+    run_checked(&mut build_cmd, "cmake build zxfl")?;
+
+    let l0 = find_artifact(&paths.zxfl_build_dir, "core.zxfoundationloader00.sys")?;
+    let l1 = find_artifact(&paths.zxfl_build_dir, "core.zxfoundationloader01.sys")?;
+    Ok((l0, l1))
+}
+
+pub fn find_artifact(root: &Path, filename: &str) -> Result<PathBuf> {
+    let direct = root.join(filename);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let p = entry?.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().and_then(|n| n.to_str()) == Some(filename) {
+                return Ok(p);
+            }
+        }
+    }
+    bail!("expected artifact `{filename}` not found under {}", root.display())
+}
