@@ -1,0 +1,123 @@
+Revocation and long operations
+==============================
+
+Derivation
+----------
+
+**REV-1.** Every capability belongs to a lineage rooted at the first capability
+created for an object. Its lineage record remains live while descendants,
+queued transfers or bindings refer to it. Moving or deleting a handle
+preserves those references across slot reuse. Lineage storage is charged to
+the Pool that reserved it and the charge stays until the record is released.
+
+The nucleus materializes the root record on first derivation. Each
+derived capability retains its own record and pins its immediate parent
+record. ``cap_dup`` and ``cap_mint`` fund new records from the Pool backing
+the receiving CSpace. A move carries the existing record and charge.
+A Pool recovers a page when its last record on that page is released.
+The final close of a chain retires up to 16 records. The scheduler
+reclaims further records in batches between dispatches. Their Pool
+charges remain until the scheduler returns their backing pages.
+
+Region mappings, fault bindings, Signal bindings, Signal timers and Pool
+threshold sources retain the lineage of the capabilities that authorized them.
+A CSS transfer retains its Device authority until completion, cancellation,
+or quarantine. A revoker requests cancellation through the IPL scheduler and
+waits for the transfer to leave the hardware path or retain its staging in
+quarantine.
+Parked Port, Signal and futex operations retain it through completion
+or cancellation. A received or detached reply retains the receive
+authority through reply or abandonment.
+
+Revoke
+------
+
+**REV-2.** ``cap_revoke(h)`` first raises a *lineage barrier*. From that
+moment, any new derivation, binding or operation through a descendant fails
+with ``cap_revoked``. Authorization and publication of a new use MUST be
+ordered against the barrier. A use that commits first belongs to the set
+the revoker must drain. A use that loses the race leaves no published
+binding, handle or queued transfer.
+
+**REV-3.** Revoke then removes descendants in bounded batches. For each
+descendant it runs the type-specific unbind: unmap, window unbind, DMA fence,
+signal detach and so on. Each unbind completes by the same rules as its own
+operation (for example WIN-6, INV-2).
+
+**REV-4.** A *cursor* stored on the lineage root records progress. When the
+syscall's work budget is spent, the kernel yields and **restarts the syscall
+transparently**. The caller sees one call.
+
+**REV-5.** If the caller dies midway, the barrier continues to deny new uses
+through the affected descendants. The scheduler takes over the cursor when
+the caller dies or stops. A holder with ``REVOKE`` authority for the lineage
+can also call ``cap_revoke`` to resume that cursor.
+A suspended syscall saves the branch incarnation and epoch. It pins its
+record only during a step, so an ancestor's sweep can finish while the
+descendant's caller is still waiting for CPU time.
+
+**REV-6.** ``cap_drop`` or ``obj_close`` on a root with an unfinished cursor
+completes the revocation first. No other path decides that case.
+
+**REV-7.** Cursor storage is reserved with the lineage record. Revocation
+does not require a new charge against the caller's Pool.
+
+Selector ``0x07`` takes a handle with ``REVOKE`` in R2 and zero in R3 through
+R6. The epoch barrier invalidates a subtree while preserving its siblings
+and the invoking capability. The frame allocator serializes the epoch
+change with allocation of child records.
+A per-allocator intrusive tree indexes records by lineage root and record
+incarnation. The cursor saves the last inspected record and the highest
+incarnation present when the barrier rose. It walks at most 16 parent edges
+per step and keeps its current target until the installed handle and any
+retained uses are gone. A child count prevents completion while descendants
+remain. Installed handles carry a CSpace incarnation and a generation-checked
+handle. Each CSpace has a stable descriptor and its own gate. The revoker
+tries the gate under the allocator lock and revalidates both fields before
+removal. It releases that lock before type-specific retirement or retry.
+
+A Region mapping, Signal Port binding, timer, Pool threshold, Thread fault
+Port, parked wait or outstanding reply embeds a registration for the
+derived authority that enabled it. The index pins the owner long enough to
+acquire an owning reference. Owners remove entries before final destruction.
+The revoker releases the index lock before acquiring the owner's lock and
+revalidates the exact lineage record before detaching it. DAT mappings use
+configuration-wide invalidation before dropping the Regions they pinned.
+The Space's Pool funds slabs for derived mapping registrations. Each slab
+is returned when its last registration is removed. Private leaf tables
+use two frames and root-authorized mappings require no registration.
+Parked operations return ``cap_revoked``. The caller's parked Port record
+retains the reply authority after receipt, including when the receiver
+moves a detached reply into a different CSpace.
+
+Other long operations
+---------------------
+
+**REV-8.** ``thread_kill``, ``space_unmap`` of large ranges and ``region``
+teardown use the same cursor pattern. No operation takes a companion
+object or a ``(request, port)`` argument pair for completion. A caller that
+wants to know when work finished waits on a Signal bound to the Port it
+already uses, or simply returns from the restartable syscall.
+
+**REV-9.** Preemption points: a restartable operation MUST check for pending
+interrupts and higher-priority work at least once per batch, and the batch
+size has a documented upper bound in ``machine_info``.
+
+The restart limits query of ``machine_info`` uses R3 equal to 1 and R2 and
+R4 through R6 zero. It returns 16 range-unmap steps in R3, 16 revocation
+steps in R4 and zero in R5.
+An unmap step visits one leaf or skips the coverage of one invalid DAT entry.
+The scheduler charges the batch's CPU time to the caller's Budget. It
+checks the slice after each step and admits pending external
+interruptions and higher-priority work between batches.
+
+Termination
+-----------
+
+**REV-10.** ``thread_kill`` marks the Thread ``closing``, cancels its waits,
+unbinds its windows (WIN-14), detaches its reply records (``server_gone`` to
+waiting callers), and then finalizes. The thread's slot table and teardown
+record are already reserved.
+
+**REV-11.** A revoked capability queued in a Port is rejected on receive
+(IPC-6). A revoked ``LEND`` capability unbinds its window (WIN-14).

@@ -4,13 +4,28 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 
+[features]
+ipl-tests = []
+
+[[bin]]
+name = "affine"
+path = "src/main.rs"
+test = false
+
 [dependencies]
+affine-abi = { path = "../abi" }
+affine-messages = { path = "../messages" }
 bitflags = "2"
+bitvec = { version = "1.1", default-features = false }
 bitfield-struct = "0.13"
-spin = "0.12"
+ed25519-dalek = { version = "2.2", default-features = false }
+intrusive-collections = { version = "0.10", default-features = false }
+elf = { version = "0.8", default-features = false }
+heapless = { version = "0.9", default-features = false }
 
 [profile.dev]
 panic = "abort"
 
 [profile.release]
 panic = "abort"
+debug = "line-tables-only"

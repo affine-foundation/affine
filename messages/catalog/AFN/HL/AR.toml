@@ -1,0 +1,65 @@
+[class]
+package = "AFN"
+subsystem = "HL"
+class = "AR"
+
+[[message]]
+number = 1
+severity = "E"
+status = "active"
+text = "INVALID ART CONTROL TABLE STORAGE"
+description = "The Thread's DUCT, DU-AL, or ASTE storage does not satisfy its real-address and alignment requirements."
+solution = "Check the low-storage allocator and the Thread ART table layout."
+
+[[message]]
+number = 2
+severity = "E"
+status = "active"
+text = "THREAD ART ACCESS-LIST GENERATIONS EXHAUSTED"
+description = "The Thread has exhausted the non-reusable ALET generations available in its DU-AL."
+solution = "Destroy and recreate the Thread to allocate a fresh DUCT and DU-AL."
+
+[[message]]
+number = 3
+severity = "E"
+status = "active"
+text = "ART OPERATION FAILED"
+description = "An ART operation failed without a more specific hardware or allocation diagnostic."
+solution = "Collect the preceding ART, DAT, and Pool diagnostics."
+
+[[message]]
+number = 4
+severity = "I"
+status = "active"
+text = "ART WINDOWS QUALIFIED"
+description = "Problem-state window reads, writes, protection and stale-token rejection passed during IPL."
+solution = ""
+
+[[message]]
+number = 5
+severity = "W"
+status = "active"
+text = "ART WINDOW QUALIFICATION SETUP FAILED STATUS {status}"
+args = [{ name = "status", ty = "u32", fmt = "dec", description = "Status from setting up the probe." }]
+description = "IPL could not set up a scratch execution domain for ART. Window operations are unavailable."
+solution = "Check the status code and preceding Pool or DAT messages."
+
+[[message]]
+number = 6
+severity = "W"
+status = "active"
+text = "ART WINDOW CHECK {check} FAILED INTERRUPTION {code}"
+args = [
+    { name = "check", ty = "u16", fmt = "dec", description = "Check 1 is read/write, 2 unbound, 3 replaced, 4 read-only, 5 protection and 6 preservation." },
+    { name = "code", ty = "u16", fmt = "hex", description = "Program interruption code, or zero for a different result." },
+]
+description = "The ART window probe observed unexpected behavior. Window operations are unavailable."
+solution = "Check the ART behavior of the CPU or emulator and the probe's program interruption."
+
+[[message]]
+number = 7
+severity = "E"
+status = "active"
+text = "ART QUALIFICATION SCRATCH REGION STILL REFERENCED"
+description = "The nucleus could not reclaim exclusive ownership of the scratch Region after ART qualification."
+solution = "Preserve the crash record and check window and DAT teardown."

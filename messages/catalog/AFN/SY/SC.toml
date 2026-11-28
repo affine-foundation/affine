@@ -1,0 +1,12 @@
+[class]
+package = "AFN"
+subsystem = "SY"
+class = "SC"
+
+[[message]]
+number = 1
+severity = "E"
+status = "active"
+text = "CPU ALREADY HAS AN ACTIVE CSPACE"
+description = "A user execution scope attempted to install authority on a CPU with an active CSpace binding."
+solution = "Collect the preceding console records and inspect the failing CPU's user entry state."

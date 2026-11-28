@@ -1,0 +1,12 @@
+[build]
+target = "s390x-unknown-none-softfloat"
+
+[target.s390x-unknown-none-softfloat]
+rustflags = [
+    "-C", "link-arg=--build-id=none",
+    "-C", "relocation-model=static",
+]
+
+[unstable]
+build-std = ["core"]
+build-std-features = ["compiler-builtins-mem"]

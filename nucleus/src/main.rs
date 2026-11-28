@@ -4,13 +4,13 @@
 #![no_std]
 #![no_main]
 
+mod drivers;
 mod hal;
 mod libk;
 mod mm;
-mod drivers;
+mod sync;
+mod sys;
 
-pub fn affine_global_initialize() -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
-}
+#[cfg(feature = "ipl-tests")]
+#[path = "../tests/ipl/mod.rs"]
+mod ipl_tests;

@@ -1,0 +1,60 @@
+[class]
+package = "AFN"
+subsystem = "MM"
+class = "HD"
+
+[[message]]
+number = 1
+severity = "E"
+status = "active"
+text = "EMPTY HHDM COVERAGE"
+description = "The direct map was given zero physical coverage."
+solution = "Collect the preceding console records and the loader handoff."
+
+[[message]]
+number = 2
+severity = "E"
+status = "active"
+text = "ADDRESS OUTSIDE HHDM COVERAGE"
+description = "A physical address lies outside the direct map's coverage."
+solution = "Collect the preceding console records and the loader handoff."
+
+[[message]]
+number = 3
+severity = "E"
+status = "active"
+text = "ADDRESS OUTSIDE HHDM WINDOW"
+description = "A virtual address lies outside the direct map."
+solution = "Collect the preceding console records and the loader handoff."
+
+[[message]]
+number = 4
+severity = "E"
+status = "active"
+text = "HHDM ADDRESS OVERFLOW"
+description = "Calculating a direct-map address exceeded the address space."
+solution = "Collect the preceding console records and the loader handoff."
+
+[[message]]
+number = 5
+severity = "E"
+status = "active"
+text = "EMPTY ADDRESS RANGE"
+description = "An address range has zero length."
+solution = "Collect the preceding console records and the loader handoff."
+
+[[message]]
+number = 6
+severity = "E"
+status = "active"
+text = "REVERSED ADDRESS RANGE"
+description = "An address range ends before it starts."
+solution = "Collect the preceding console records and the loader handoff."
+
+[[message]]
+number = 7
+severity = "E"
+status = "active"
+text = "ADDRESS RANGE OVERFLOW"
+description = "Calculating an address range exceeded the address space."
+solution = "Collect the preceding console records and the loader handoff."

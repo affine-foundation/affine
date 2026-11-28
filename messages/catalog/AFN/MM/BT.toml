@@ -1,0 +1,101 @@
+[class]
+package = "AFN"
+subsystem = "MM"
+class = "BT"
+
+[[message]]
+number = 1
+severity = "E"
+status = "active"
+text = "INVALID IPL KERNEL EXTENT"
+description = "The loader extent does not contain the complete linked nucleus image."
+solution = "Package a matching ZXFL and nucleus and collect the preceding IPL records."
+
+[[message]]
+number = 2
+severity = "E"
+status = "active"
+text = "INVALID IPL DAT POOL"
+description = "The loader reported inconsistent DAT pool or BSP prefix bounds."
+solution = "Collect the ZXFL handoff and confirm the page table pool and BSP prefix ranges."
+
+[[message]]
+number = 3
+severity = "E"
+status = "active"
+text = "LIVE IPL STORAGE MARKED USABLE {start} TO {end}"
+args = [
+    { name = "start", ty = "u64", fmt = "hex", description = "First physical byte of the overlap." },
+    { name = "end", ty = "u64", fmt = "hex", description = "Exclusive physical end of the overlap." },
+]
+description = "A usable memory map entry overlaps storage still owned by the IPL."
+solution = "Collect the handoff map and use a ZXFL build that reserves live storage."
+
+[[message]]
+number = 4
+severity = "E"
+status = "active"
+text = "NO COMPLETE USABLE IPL PAGES"
+description = "The usable memory map entries contain no complete page."
+solution = "Check the configured storage and the usable extents reported by ZXFL."
+
+[[message]]
+number = 5
+severity = "E"
+status = "active"
+text = "IPL MEMORY EXTENT TABLE FULL"
+description = "The boot allocator cannot represent another free or owned extent."
+solution = "Collect the memory map and the boot allocation requests."
+
+[[message]]
+number = 6
+severity = "E"
+status = "active"
+text = "INVALID IPL PAGE ALIGNMENT"
+description = "A boot allocation requested alignment that is not a power of two in pages."
+solution = "Inspect the alignment in the boot allocation request."
+
+[[message]]
+number = 7
+severity = "E"
+status = "active"
+text = "IPL ALLOCATION SIZE OVERFLOW"
+description = "The boot allocation size or alignment in bytes exceeded the address space."
+solution = "Inspect the page count and alignment in the boot allocation request."
+
+[[message]]
+number = 8
+severity = "E"
+status = "active"
+text = "IPL PAGE ALLOCATION EXHAUSTED"
+description = "No usable extent can meet the size, alignment and physical ceiling of the boot allocation."
+solution = "Check the requested extent and storage available below the physical ceiling."
+
+[[message]]
+number = 9
+severity = "E"
+status = "active"
+text = "INVALID KERNEL POOL RESERVE OPTION"
+description = "The afn.mm.boot.pool-reserve-mib option was missing a value, repeated, zero, or outside the supported decimal range."
+solution = "Specify the kernel Pool reserve once as a positive count of MiB."
+
+[[message]]
+number = 10
+severity = "E"
+status = "active"
+text = "CANNOT RESERVE {pages} PAGES FOR KERNEL POOL"
+args = [{ name = "pages", ty = "u64", fmt = "dec", description = "Requested 4 KiB pages, excluding bitmap storage." }]
+description = "Usable storage remaining after the permanent IPL allocations cannot back the requested quota and its bitmap."
+solution = "Reduce afn.mm.boot.pool-reserve-mib or provide more usable storage."
+
+[[message]]
+number = 11
+severity = "I"
+status = "active"
+text = "KERNEL POOL {pool} BYTES ROOT REGIONS {root} BYTES"
+args = [
+    { name = "pool", ty = "u64", fmt = "dec", description = "Bytes reserved for runtime kernel allocations." },
+    { name = "root", ty = "u64", fmt = "dec", description = "Bytes reserved for root Regions after IPL." },
+]
+description = "IPL partitioned its remaining pages between the kernel Pool and root Regions."
+solution = ""

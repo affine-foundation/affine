@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -106,8 +106,7 @@ impl UserConfig {
     pub fn save(&self, path: &Path) -> Result<()> {
         crate::paths::ensure_parent_dir(path)?;
         let raw = toml::to_string_pretty(self)?;
-        std::fs::write(path, raw)
-            .with_context(|| format!("failed to write {}", path.display()))?;
+        std::fs::write(path, raw).with_context(|| format!("failed to write {}", path.display()))?;
         Ok(())
     }
 

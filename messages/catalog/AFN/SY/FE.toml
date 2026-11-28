@@ -1,0 +1,23 @@
+[class]
+package = "AFN"
+subsystem = "SY"
+class = "FE"
+
+[[message]]
+number = 1
+severity = "X"
+status = "active"
+text = "NUCLEUS ABEND. RE-IPL NOW"
+description = "The nucleus entered its terminal panic path."
+solution = "Collect the console diagnostics preceding this record and the IPL configuration."
+
+[[message]]
+number = 2
+severity = "E"
+status = "active"
+text = "TERMINAL STOP UNCONFIRMED FOR CPU {address}"
+args = [
+    { name = "address", ty = "u16", fmt = "hex", description = "Hardware CPU address." },
+]
+description = "SIGP did not confirm that a peer CPU stopped during terminal quiesce."
+solution = "Inspect the failing CPU's disabled-wait PSW and its lowcore crash record before re-IPL."

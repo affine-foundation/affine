@@ -1,0 +1,183 @@
+[class]
+package = "AFN"
+subsystem = "MM"
+class = "DT"
+
+[[message]]
+number = 1
+severity = "E"
+status = "active"
+text = "INVALID DAT ADDRESS OR ALIGNMENT"
+description = "A virtual address is outside the address-space root or is not aligned to its mapping granule."
+solution = "Check the requested virtual address and backing size."
+
+[[message]]
+number = 2
+severity = "E"
+status = "active"
+text = "DAT MAPPING CONFLICT"
+description = "The target DAT range already contains a leaf or an incompatible table."
+solution = "Inspect the existing address-space mappings before retrying."
+
+[[message]]
+number = 3
+severity = "E"
+status = "active"
+text = "DAT ADDRESS IS UNMAPPED"
+description = "A protection change or unmap operation targeted an address without a leaf mapping."
+solution = "Check the address-space mapping state and the operation order."
+
+[[message]]
+number = 4
+severity = "E"
+status = "active"
+text = "DAT BACKING BELONGS TO ANOTHER ALLOCATOR"
+description = "The backing lease supplied to DAT was not issued by this frame allocator."
+solution = "Use a backing lease from the frame allocator associated with this DAT space."
+
+[[message]]
+number = 5
+severity = "E"
+status = "active"
+text = "DAT GRANULE NOT SUPPORTED"
+description = "The requested mapping granule is unavailable on the current processor."
+solution = "Use 4 KiB pages or check the processor facilities and CR0 DAT controls."
+
+[[message]]
+number = 6
+severity = "E"
+status = "active"
+text = "DAT EXECUTE PERMISSION CONTROL UNAVAILABLE"
+description = "The processor cannot enforce non-executable data mappings required by the requested permissions."
+solution = "Use a processor with instruction-execution protection or map the backing as read-execute."
+
+[[message]]
+number = 7
+severity = "E"
+status = "active"
+text = "DAT INVALIDATION FACILITY UNAVAILABLE"
+description = "The processor cannot synchronously invalidate this address space's DAT translations."
+solution = "Check the processor facilities and use a configuration that implements DAT enhancement."
+
+[[message]]
+number = 8
+severity = "C"
+status = "active"
+text = "INVALID DAT FRAME OWNERSHIP AT {address}"
+args = [{ name = "address", ty = "u64", fmt = "hex", description = "Physical base of the DAT frame run." }]
+description = "DAT could not recover the frame run described by a translation table."
+solution = "Collect the translation tables and frame allocator state."
+
+[[message]]
+number = 9
+severity = "C"
+status = "active"
+text = "INVALID DAT DIRECT MAPPING AT {address}"
+args = [{ name = "address", ty = "u64", fmt = "hex", description = "Physical address of the affected frame." }]
+description = "The IPL direct map violated the geometry or identity required to update the frame's alias permissions."
+solution = "Collect the IPL handoff and the home-space translation tables."
+
+[[message]]
+number = 10
+severity = "C"
+status = "active"
+text = "INVALID DAT TABLE PATH AT {address}"
+args = [{ name = "address", ty = "u64", fmt = "hex", description = "Virtual address whose table path failed validation." }]
+description = "The address-space root no longer reaches the expected child table."
+solution = "Collect the address-space translation tables for the reported address."
+
+[[message]]
+number = 11
+severity = "E"
+status = "active"
+text = "USER COPY RANGE OUTSIDE ADDRESS SPACE"
+description = "The copy range wraps or exceeds the configured DAT root."
+solution = "Check the user buffer address and length."
+
+[[message]]
+number = 12
+severity = "E"
+status = "active"
+text = "USER COPY INSTRUCTION UNAVAILABLE"
+description = "The processor does not advertise MVCOS."
+solution = "Check the executing CPU's facility list."
+
+[[message]]
+number = 13
+severity = "E"
+status = "active"
+text = "USER COPY PROTECTION FAULT {address} AFTER {copied} BYTES"
+args = [
+    { name = "address", ty = "u64", fmt = "hex", description = "User address at the start of the failed chunk." },
+    { name = "copied", ty = "u64", fmt = "dec", description = "Bytes in completed chunks." },
+]
+description = "MVCOS received a protection exception while copying the user buffer."
+solution = "Check the mapping permissions and the direction of the copy."
+
+[[message]]
+number = 14
+severity = "E"
+status = "active"
+text = "USER COPY TRANSLATION FAULT {address} AFTER {copied} BYTES"
+args = [
+    { name = "address", ty = "u64", fmt = "hex", description = "User address at the start of the failed chunk." },
+    { name = "copied", ty = "u64", fmt = "dec", description = "Bytes in completed chunks." },
+]
+description = "MVCOS received a translation exception while copying the user buffer."
+solution = "Check the mappings covering the user buffer."
+
+[[message]]
+number = 15
+severity = "E"
+status = "active"
+text = "REGION MAPPING WOULD VIOLATE WRITE EXECUTE EXCLUSION"
+description = "An existing Region mapping conflicts with the requested write or execute permission."
+solution = "Remove the conflicting permission before retrying the mapping change."
+
+[[message]]
+number = 16
+severity = "E"
+status = "active"
+text = "REGION MAPPING COUNT EXHAUSTED"
+description = "The Region cannot account for another mapping with the requested permissions."
+solution = "Release unused mappings before adding another mapping."
+
+[[message]]
+number = 17
+severity = "E"
+status = "active"
+text = "REGION STILL HAS LIVE MAPPINGS"
+description = "The requested operation needs exclusive access to the Region backing."
+solution = "Remove all Region mappings before retrying."
+
+[[message]]
+number = 18
+severity = "E"
+status = "active"
+text = "REGION BACKING IS UNINITIALIZED"
+description = "The operation would expose a Region before its initial contents have been defined."
+solution = "Initialize the Region before installing its first mapping."
+
+[[message]]
+number = 19
+severity = "E"
+status = "active"
+text = "REGION DOES NOT BACK DAT MAPPING"
+description = "The supplied Region does not own the backing of the mapping whose protection was requested to change."
+solution = "Supply a live Region capability for the mapped backing."
+
+[[message]]
+number = 20
+severity = "E"
+status = "active"
+text = "DAT MAPPING BACKING CHANGED"
+description = "The mapped Region incarnation differed from the expected value."
+solution = "Reevaluate the fault against the current mapping before retrying the replacement."
+
+[[message]]
+number = 21
+severity = "E"
+status = "active"
+text = "DAT MAPPING AUTHORITY REVOKED"
+description = "The capability lineage became stale before the mapping acquired its reference."
+solution = "Use a live Region capability that grants the required access."

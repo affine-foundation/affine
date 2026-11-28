@@ -1,0 +1,47 @@
+[class]
+package = "AFN"
+subsystem = "SY"
+class = "TS"
+
+[[message]]
+number = 1
+severity = "I"
+status = "active"
+text = "IPL TEST SUITE {suite} STARTED"
+args = [{ name = "suite", ty = "u8", fmt = "dec", description = "Suite number from the IPL test runner." }]
+description = "An IPL test suite started on the nucleus."
+solution = "Check for the pass record or the diagnostic for the failing suite."
+
+[[message]]
+number = 2
+severity = "I"
+status = "active"
+text = "IPL TESTS PASSED ON {cpus} CPUS"
+args = [{ name = "cpus", ty = "u16", fmt = "dec", description = "Number of online test participants." }]
+description = "All IPL test suites passed."
+solution = "No operator action is required."
+
+[[message]]
+number = 3
+severity = "E"
+status = "active"
+text = "IPL TEST SUITE {suite} FAILED AT SOURCE LINE {line}"
+args = [
+    { name = "suite", ty = "u8", fmt = "dec", description = "Suite number from the IPL test runner." },
+    { name = "line", ty = "u32", fmt = "dec", description = "Source line of the failing assertion, or zero if unavailable." },
+]
+description = "An assertion failed in an IPL test suite."
+solution = "Inspect the test source and the Hercules console log."
+
+[[message]]
+number = 4
+severity = "I"
+status = "active"
+text = "SMP STRESS {cpus} CPUS, {locks} LOCK LOOPS, {remaps} REMAPS"
+args = [
+    { name = "cpus", ty = "u16", fmt = "dec", description = "Number of participating CPUs." },
+    { name = "locks", ty = "u32", fmt = "dec", description = "Number of nested qspinlock iterations." },
+    { name = "remaps", ty = "u32", fmt = "dec", description = "Number of executable page installations and invalidations." },
+]
+description = "All CPUs completed the lock and DAT stress workload and the root Pool returned to its original accounting."
+solution = ""

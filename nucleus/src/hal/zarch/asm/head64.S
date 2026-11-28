@@ -2,8 +2,8 @@
 // Copyright (C) 2026 assembler-0
 
     .section .text.entry, "ax", @progbits
-    .globl "asm!__affine_start_kernel64"
-"asm!__affine_start_kernel64":
+    .globl "asm!__hal_entry_nucleus64"
+"asm!__hal_entry_nucleus64":
     lgr     %r11, %r2
     larl    %r2, "ld!__bss_start"
     larl    %r3, "ld!__bss_end"
@@ -17,12 +17,14 @@
 .Lbss_done:
 
     lgr     %r2, %r11
-    larl    %r15, "asm!__affine_boot_stack_top"
+    larl    %r15, "asm!__hal_ipl_stack_top"
     aghi    %r15, -160                     // 160-byte register save area
+
+    brasl   %r14, {hal_early_setup}
 
     stctg   %c0, %c0, 0(%r15)
     lg      %r1, 0(%r15)
-    iilf    %r0, 0x00060000
+    llilf   %r0, 0x00060000
     ogr     %r1, %r0
     stg     %r1, 0(%r15)
     lctlg   %c0, %c0, 0(%r15)
@@ -32,23 +34,14 @@
     stg     %r0, 112(%r15)
 
     lgr     %r2, %r11
-    brasl   %r14, "rs!__affine_start_kernel64"
+    jg      {hal_entry}
 
-.Lhalt:
-    larl    %r1, .Ldisabled_wait_psw
-    lpswe   0(%r1)
-    j       .Lhalt
-
-    .align 8
-.Ldisabled_wait_psw:
-    .quad   {psw_mask_disabled_wait}, 0x0000000000000000
-
-    .section .bss.boot_stack, "aw", @nobits
+    .section .bss.ipl_stack, "aw", @nobits
     .align 16
-    .globl "asm!__affine_boot_stack"
-"asm!__affine_boot_stack":
-    .skip   {boot_stack_size}
-    .globl "asm!__affine_boot_stack_top"
-"asm!__affine_boot_stack_top":
+    .globl "asm!__hal_ipl_stack"
+"asm!__hal_ipl_stack":
+    .skip   {ipl_stack_size}
+    .globl "asm!__hal_ipl_stack_top"
+"asm!__hal_ipl_stack_top":
 
     .section .note.GNU-stack, "", @progbits

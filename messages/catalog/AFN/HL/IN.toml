@@ -1,0 +1,348 @@
+[class]
+package = "AFN"
+subsystem = "HL"
+class = "IN"
+
+[[message]]
+number = 1
+severity = "V"
+status = "active"
+text = "IPL ENTRY"
+description = "ZXFL transferred control to the nucleus."
+
+[[message]]
+number = 2
+severity = "E"
+status = "active"
+text = "INVALID OPTIONAL DATA ADDRESS"
+description = "The IPL protocol references invalid optional handoff data."
+solution = "Check the loader DAT mappings and the optional-data addresses in the handoff."
+
+[[message]]
+number = 3
+severity = "I"
+status = "active"
+text = "HAL ROUTINES COMPLETED"
+description = "The IPL CPU completed HAL initialization."
+
+[[message]]
+number = 4
+severity = "E"
+status = "active"
+text = "NULL IPL PROTOCOL"
+description = "ZXFL passed a null IPL protocol pointer."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 5
+severity = "E"
+status = "active"
+text = "MISALIGNED IPL PROTOCOL"
+description = "The IPL protocol pointer has incorrect alignment."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 6
+severity = "E"
+status = "active"
+text = "INVALID IPL PROTOCOL MAGIC"
+description = "The handoff does not contain the expected protocol magic."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 7
+severity = "E"
+status = "active"
+text = "UNSUPPORTED IPL PROTOCOL VERSION"
+description = "The handoff uses an unsupported IPL protocol version."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 8
+severity = "E"
+status = "active"
+text = "HHDM COVERAGE MISMATCH"
+description = "The handoff and the kernel disagree about HHDM coverage."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 9
+severity = "E"
+status = "active"
+text = "INVALID KERNEL EXTENT"
+description = "The loader reported an invalid kernel image extent."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 10
+severity = "E"
+status = "active"
+text = "INVALID KERNEL ENTRY"
+description = "The kernel entry address is outside the reported image or mapping."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 11
+severity = "E"
+status = "active"
+text = "INVALID PAGE TABLE POOL"
+description = "The loader reported an invalid page table pool."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 12
+severity = "E"
+status = "active"
+text = "MISSING MEMORY MAP"
+description = "The handoff did not supply the required memory map."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 13
+severity = "E"
+status = "active"
+text = "INVALID MEMORY MAP COUNT"
+description = "The number of entries in the loader memory map is invalid."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 14
+severity = "E"
+status = "active"
+text = "INVALID MEMORY MAP ADDRESS"
+description = "The memory map pointer or extent is invalid."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 15
+severity = "E"
+status = "retired"
+text = "MISSING CPU MAP"
+description = "The handoff did not supply the required CPU map."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 16
+severity = "E"
+status = "retired"
+text = "INVALID CPU COUNT"
+description = "The number of entries in the loader CPU map is invalid."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 17
+severity = "E"
+status = "retired"
+text = "IPL CPU NOT ONLINE IN CPU MAP"
+description = "The loader CPU map lacks an online entry for the IPL CPU."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 18
+severity = "E"
+status = "active"
+text = "INVALID MODULE COUNT"
+description = "The number of loader modules exceeds the handoff capacity."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 19
+severity = "E"
+status = "active"
+text = "INVALID MODULE EXTENT"
+description = "A loader module has an invalid storage extent."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 20
+severity = "E"
+status = "active"
+text = "MISSING LOWCORE"
+description = "The handoff did not supply the IPL CPU lowcore."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 21
+severity = "E"
+status = "active"
+text = "INVALID LOWCORE"
+description = "The loader lowcore extent is invalid or misaligned."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 22
+severity = "E"
+status = "active"
+text = "MEMORY MAP LENGTH MISMATCH"
+description = "The number of memory map records disagrees with the handoff."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 23
+severity = "E"
+status = "active"
+text = "INVALID MEMORY REGION"
+description = "The loader memory map contains an invalid region."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 24
+severity = "E"
+status = "active"
+text = "OVERLAPPING MEMORY REGIONS"
+description = "Two records in the loader memory map overlap."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 25
+severity = "E"
+status = "active"
+text = "NO USABLE MEMORY"
+description = "The handoff contains no usable storage."
+solution = "Check storage assigned to the partition and the loader memory limit."
+
+[[message]]
+number = 26
+severity = "E"
+status = "active"
+text = "MEMORY TOTAL MISMATCH"
+description = "The loader memory total disagrees with its memory map."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 27
+severity = "E"
+status = "retired"
+text = "EMPTY HHDM COVERAGE"
+description = "The loader reported zero HHDM coverage."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 28
+severity = "E"
+status = "retired"
+text = "ADDRESS OUTSIDE HHDM COVERAGE"
+description = "A physical address lies outside the direct map's coverage."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 29
+severity = "E"
+status = "retired"
+text = "ADDRESS OUTSIDE HHDM WINDOW"
+description = "A virtual address lies outside the direct map."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 30
+severity = "E"
+status = "retired"
+text = "HHDM ADDRESS OVERFLOW"
+description = "Calculating an HHDM address exceeded the address space."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 31
+severity = "E"
+status = "retired"
+text = "EMPTY IPL ADDRESS RANGE"
+description = "A mandatory IPL storage range has zero length."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 32
+severity = "E"
+status = "retired"
+text = "REVERSED IPL ADDRESS RANGE"
+description = "An IPL storage range ends before it starts."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 33
+severity = "E"
+status = "retired"
+text = "IPL ADDRESS RANGE OVERFLOW"
+description = "Calculating an IPL storage range exceeded the address space."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 34
+severity = "E"
+status = "retired"
+text = "STFLE REQUIRES {needed} DOUBLEWORDS"
+args = [{ name = "needed", ty = "u64", fmt = "dec", description = "Number of doublewords required by STFLE." }]
+description = "STFLE reported more facility words than the nucleus can store."
+solution = "Use a nucleus that supports the reported facility list length."
+
+[[message]]
+number = 35
+severity = "E"
+status = "retired"
+text = "IPL CPU ADDRESS EXPECTED {expected} GOT {actual}"
+args = [
+    { name = "expected", ty = "u16", fmt = "hex", description = "IPL CPU address reported by ZXFL." },
+    { name = "actual", ty = "u16", fmt = "hex", description = "Hardware CPU address returned by STAP." },
+]
+description = "STAP disagreed with the IPL CPU address in the loader handoff."
+solution = "Check which CPU transferred control and collect the loader CPU map."
+
+[[message]]
+number = 36
+severity = "E"
+status = "retired"
+text = "IPL PREFIX EXPECTED {expected} GOT {actual}"
+args = [
+    { name = "expected", ty = "u64", fmt = "hex", description = "Lowcore physical address supplied by ZXFL." },
+    { name = "actual", ty = "u32", fmt = "hex", description = "Hardware prefix returned by STPX." },
+]
+description = "STPX disagreed with the lowcore address in the loader handoff."
+solution = "Check the prefix installed by ZXFL and the lowcore address in the handoff."
+
+[[message]]
+number = 37
+severity = "E"
+status = "retired"
+text = "IPL CPU ALREADY INITIALIZED"
+description = "The nucleus attempted to bind its IPL CPU record a second time."
+solution = "Collect the preceding IPL records and inspect the entry sequence."
+
+[[message]]
+number = 38
+severity = "E"
+status = "active"
+text = "INVALID IPL DAT ROOT"
+description = "The active primary or home ASCE disagrees with the ZXFL v4 DAT root contract."
+solution = "Collect the ZXFL handoff and the primary and home ASCE values."
+
+[[message]]
+number = 39
+severity = "E"
+status = "retired"
+text = "DUPLICATE IPL CPU ADDRESS {address}"
+args = [{ name = "address", ty = "u16", fmt = "hex", description = "The hardware CPU address present in more than one entry." }]
+description = "The loader supplied multiple CPU map entries for one hardware address."
+solution = "Collect the ZXFL CPU map and inspect CPU discovery."
+
+[[message]]
+number = 40
+severity = "E"
+status = "retired"
+text = "INVALID IPL CPU STATE {state} AT ADDRESS {address}"
+args = [
+    { name = "address", ty = "u16", fmt = "hex", description = "The hardware address of the CPU." },
+    { name = "state", ty = "u8", fmt = "hex", description = "The loader CPU-state field." },
+]
+description = "A secondary CPU was reported online or had an unrecognized state."
+solution = "Collect the ZXFL CPU map and check the handoff."
+
+[[message]]
+number = 41
+severity = "E"
+status = "retired"
+text = "IPL CPU COUNT {discovered} EXCEEDS NUCLEUS LIMIT {capacity}"
+args = [
+    { name = "discovered", ty = "u64", fmt = "dec", description = "Number of CPU records in the loader handoff." },
+    { name = "capacity", ty = "u64", fmt = "dec", description = "Nucleus capacity for CPU records." },
+]
+description = "The discovered CPU inventory exceeds the configured nucleus limit."
+solution = "Use a nucleus configured for the reported CPU count or change the partition configuration."

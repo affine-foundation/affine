@@ -38,6 +38,8 @@ fn main() -> Result<()> {
         }
         Commands::Package(args) => ops::package::run(&paths, &args),
         Commands::Run => ops::run::run(&paths),
+        Commands::Test(args) => ops::test::run(&paths, &args),
+        Commands::Msg(command) => ops::msg::run(&paths, command),
         Commands::Clean(args) => ops::clean::run(&paths, &args),
     }
 }

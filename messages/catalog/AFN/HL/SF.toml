@@ -1,0 +1,13 @@
+[class]
+package = "AFN"
+subsystem = "HL"
+class = "SF"
+
+[[message]]
+number = 34
+severity = "E"
+status = "active"
+text = "STFLE REQUIRES {needed} DOUBLEWORDS"
+args = [{ name = "needed", ty = "u64", fmt = "dec", description = "Number of doublewords required by STFLE." }]
+description = "STFLE reported more facility words than the nucleus can store."
+solution = "Use a nucleus that supports the reported facility list length."

@@ -1,0 +1,311 @@
+[class]
+package = "AFN"
+subsystem = "HL"
+class = "CP"
+
+[[message]]
+number = 15
+severity = "E"
+status = "active"
+text = "MISSING CPU MAP"
+description = "The handoff did not supply the required CPU map."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 16
+severity = "E"
+status = "active"
+text = "INVALID CPU COUNT"
+description = "The number of entries in the loader CPU map is invalid."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 17
+severity = "E"
+status = "active"
+text = "IPL CPU NOT ONLINE IN CPU MAP"
+description = "The loader CPU map lacks an online entry for the IPL CPU."
+solution = "Collect the ZXFL IPL log and the loader handoff."
+
+[[message]]
+number = 35
+severity = "E"
+status = "active"
+text = "IPL CPU ADDRESS EXPECTED {expected} GOT {actual}"
+args = [
+    { name = "expected", ty = "u16", fmt = "hex", description = "IPL CPU address reported by ZXFL." },
+    { name = "actual", ty = "u16", fmt = "hex", description = "Hardware CPU address returned by STAP." },
+]
+description = "STAP disagreed with the IPL CPU address in the loader handoff."
+solution = "Check which CPU transferred control and collect the loader CPU map."
+
+[[message]]
+number = 36
+severity = "E"
+status = "active"
+text = "IPL PREFIX EXPECTED {expected} GOT {actual}"
+args = [
+    { name = "expected", ty = "u64", fmt = "hex", description = "Lowcore physical address supplied by ZXFL." },
+    { name = "actual", ty = "u32", fmt = "hex", description = "Hardware prefix returned by STPX." },
+]
+description = "STPX disagreed with the lowcore address in the loader handoff."
+solution = "Check the prefix installed by ZXFL and the lowcore address in the handoff."
+
+[[message]]
+number = 37
+severity = "E"
+status = "active"
+text = "IPL CPU ALREADY INITIALIZED"
+description = "The nucleus attempted to bind its IPL CPU record a second time."
+solution = "Collect the preceding IPL records and inspect the entry sequence."
+
+[[message]]
+number = 39
+severity = "E"
+status = "active"
+text = "DUPLICATE IPL CPU ADDRESS {address}"
+args = [{ name = "address", ty = "u16", fmt = "hex", description = "The hardware CPU address present in more than one entry." }]
+description = "The loader supplied multiple CPU map entries for one hardware address."
+solution = "Collect the ZXFL CPU map and inspect CPU discovery."
+
+[[message]]
+number = 40
+severity = "E"
+status = "active"
+text = "INVALID IPL CPU STATE {state} AT ADDRESS {address}"
+args = [
+    { name = "address", ty = "u16", fmt = "hex", description = "The hardware address of the CPU." },
+    { name = "state", ty = "u8", fmt = "hex", description = "The loader CPU-state field." },
+]
+description = "A secondary CPU was reported online or had an unrecognized state."
+solution = "Collect the ZXFL CPU map and check the handoff."
+
+[[message]]
+number = 41
+severity = "E"
+status = "active"
+text = "IPL CPU COUNT {discovered} EXCEEDS NUCLEUS LIMIT {capacity}"
+args = [
+    { name = "discovered", ty = "u64", fmt = "dec", description = "Number of CPU records in the loader handoff." },
+    { name = "capacity", ty = "u64", fmt = "dec", description = "Nucleus capacity for CPU records." },
+]
+description = "The discovered CPU inventory exceeds the configured nucleus limit."
+solution = "Use a nucleus configured for the reported CPU count or change the partition configuration."
+
+[[message]]
+number = 42
+severity = "E"
+status = "active"
+text = "INVALID SIGP PREFIX ADDRESS {address}"
+args = [{ name = "address", ty = "u64", fmt = "hex", description = "Requested absolute prefix address." }]
+description = "SIGP Set Prefix requires an 8 KiB-aligned absolute address below 2 GiB."
+solution = "Inspect the lowcore allocation and physical address ceiling."
+
+[[message]]
+number = 43
+severity = "E"
+status = "active"
+text = "SIGP {order} CPU {address} BUSY AFTER {attempts} ATTEMPTS"
+args = [
+    { name = "order", ty = "u8", fmt = "hex", description = "SIGP order code." },
+    { name = "address", ty = "u16", fmt = "hex", description = "Target hardware CPU address." },
+    { name = "attempts", ty = "u16", fmt = "dec", description = "Total number of attempts." },
+]
+description = "The target or signal path remained busy through the retry limit."
+solution = "Check target CPU status and collect the preceding CPU lifecycle messages."
+
+[[message]]
+number = 44
+severity = "E"
+status = "active"
+text = "SIGP ORDER {order} TARGET CPU {address} NOT OPERATIONAL"
+args = [
+    { name = "order", ty = "u8", fmt = "hex", description = "SIGP order code." },
+    { name = "address", ty = "u16", fmt = "hex", description = "Target hardware CPU address." },
+]
+description = "SIGP returned condition code 3 for the addressed CPU."
+solution = "Check that the CPU address is configured and operational."
+
+[[message]]
+number = 45
+severity = "E"
+status = "active"
+text = "SIGP ORDER {order} TO CPU {address} RETURNED STATUS {status}"
+args = [
+    { name = "order", ty = "u8", fmt = "hex", description = "SIGP order code." },
+    { name = "address", ty = "u16", fmt = "hex", description = "Target hardware CPU address." },
+    { name = "status", ty = "u32", fmt = "hex", description = "The low 32-bit architectural status word." },
+]
+description = "A SIGP control order returned status that requires handling."
+solution = "Decode the status bits for this order in the Principles of Operation and check the target CPU."
+
+[[message]]
+number = 46
+severity = "I"
+status = "active"
+text = "CPUS ONLINE {online} OF {discovered}"
+args = [
+    { name = "online", ty = "u64", fmt = "dec", description = "CPUs that completed local initialization." },
+    { name = "discovered", ty = "u64", fmt = "dec", description = "CPU entries supplied by ZXFL." },
+]
+description = "IPL finished bringing CPUs online."
+
+[[message]]
+number = 48
+severity = "E"
+status = "active"
+text = "SECONDARY CPU {address} IS NOT STOPPED"
+args = [{ name = "address", ty = "u16", fmt = "hex", description = "Hardware CPU address." }]
+description = "The CPU did not report stopped before prefix installation."
+solution = "Check the CPU state at IPL."
+
+[[message]]
+number = 49
+severity = "E"
+status = "active"
+text = "SECONDARY CPU {address} STARTUP TIMED OUT"
+args = [{ name = "address", ty = "u16", fmt = "hex", description = "Hardware CPU address." }]
+description = "A secondary CPU did not acknowledge startup before the polling limit."
+solution = "Check CPU availability and the restart and external interruption paths."
+
+[[message]]
+number = 50
+severity = "E"
+status = "active"
+text = "SECONDARY CPU {address} REJECTED STARTUP"
+args = [{ name = "address", ty = "u16", fmt = "hex", description = "Hardware CPU address." }]
+description = "The secondary CPU could not validate its identity, prefix, or facilities."
+solution = "Check the loader CPU map and the secondary CPU configuration."
+
+[[message]]
+number = 51
+severity = "E"
+status = "active"
+text = "COULD NOT CONFIRM STOP OF CPU {address}"
+args = [{ name = "address", ty = "u16", fmt = "hex", description = "Hardware CPU address." }]
+description = "The nucleus could not confirm that a secondary CPU stopped."
+solution = "Check the processor state on the operator console."
+
+[[message]]
+number = 52
+severity = "E"
+status = "active"
+text = "PROGRAM INTERRUPTION ID {id} OLD PSW ADDRESS {address}"
+args = [
+    { name = "id", ty = "u32", fmt = "hex", description = "Program interruption identification, including instruction length and interruption code." },
+    { name = "address", ty = "u64", fmt = "hex", description = "Address from the program-old PSW." },
+]
+description = "A program interruption reached the terminal IPL handler."
+solution = "Collect the interruption identification and resolve the old PSW address against the nucleus image."
+
+[[message]]
+number = 53
+severity = "E"
+status = "active"
+text = "UNEXPECTED EXTERNAL INTERRUPTION {code}"
+args = [{ name = "code", ty = "u16", fmt = "hex", description = "External interruption code." }]
+description = "The nucleus has no dispatch route for the reported external interruption code."
+solution = "Check CR0 external-interruption masks and the interruption source."
+
+[[message]]
+number = 54
+severity = "E"
+status = "active"
+text = "MACHINE CHECK {code}"
+args = [{ name = "code", ty = "u64", fmt = "hex", description = "Machine-check interruption code." }]
+description = "The machine-check vector entered terminal failure."
+solution = "Collect the machine-check code and the emulator or hardware failure records."
+
+[[message]]
+number = 55
+severity = "E"
+status = "active"
+text = "UNEXPECTED I/O INTERRUPTION DURING IPL"
+description = "An I/O interruption reached the terminal IPL handler."
+solution = "Check the I/O mask and pending channel interruptions."
+
+[[message]]
+number = 56
+severity = "E"
+status = "active"
+text = "UNEXPECTED SUPERVISOR CALL"
+description = "A supervisor call entered from supervisor state or on an unbound CPU."
+solution = "Resolve the interrupted instruction against the nucleus image."
+
+[[message]]
+number = 57
+severity = "E"
+status = "active"
+text = "UNEXPECTED RESTART INTERRUPTION"
+description = "A restart interruption occurred outside secondary CPU startup."
+solution = "Check for an operator restart or an unexpected SIGP restart order."
+
+[[message]]
+number = 58
+severity = "E"
+status = "active"
+text = "ALB PURGE TARGET LOGICAL CPU {cpu} IS OFFLINE"
+args = [{ name = "cpu", ty = "u16", fmt = "hex", description = "Logical target CPU." }]
+description = "The CPU inventory has no online entry for the requested target."
+solution = "Check the target CPU set and its lifecycle state."
+
+[[message]]
+number = 59
+severity = "E"
+status = "active"
+text = "REMOTE ALB PURGE TARGETS LOCAL CPU {cpu}"
+args = [{ name = "cpu", ty = "u16", fmt = "hex", description = "Logical ID of the executing CPU." }]
+description = "The remote purge interface was called for the executing CPU."
+solution = "Use the local PALB path for the executing CPU."
+
+[[message]]
+number = 60
+severity = "E"
+status = "active"
+text = "ALB PURGE GENERATION EXHAUSTED ON LOGICAL CPU {cpu}"
+args = [{ name = "cpu", ty = "u16", fmt = "hex", description = "Logical target CPU." }]
+description = "The per-CPU request generation reached its maximum value."
+solution = "Collect the CPU diagnostics and re-IPL the nucleus."
+
+[[message]]
+number = 61
+severity = "E"
+status = "active"
+text = "ALB PURGE NOT ACKNOWLEDGED BY LOGICAL CPU {cpu}"
+args = [{ name = "cpu", ty = "u16", fmt = "hex", description = "Logical target CPU." }]
+description = "The target did not acknowledge the purge within the bounded wait."
+solution = "Check the target CPU and whether external interruptions are enabled."
+
+[[message]]
+number = 62
+severity = "E"
+status = "active"
+text = "INVALID IPI SELF-TEST OPTION"
+description = "The afn.hal.zarch.cpu.ipi-self-test argument was repeated, omitted its value, or had an unsupported value."
+solution = "Use on or off once in the IPL parmfile."
+
+[[message]]
+number = 63
+severity = "I"
+status = "active"
+text = "ALB PURGE SELF-TEST PASSED ON {peers} SECONDARY CPUS"
+args = [{ name = "peers", ty = "u64", fmt = "dec", description = "Number of secondary CPUs that acknowledged their requests." }]
+description = "Each online secondary CPU acknowledged two queued purge requests delivered by one external call."
+
+[[message]]
+number = 64
+severity = "E"
+status = "active"
+text = "ALB PURGE WAIT WITH EXTERNAL INTERRUPTS MASKED"
+description = "An acknowledgment wait was attempted with the local external-interruption mask clear."
+solution = "Restore external interrupt delivery before waiting for a peer."
+
+[[message]]
+number = 65
+severity = "C"
+status = "active"
+text = "QSPINLOCK REFERENCED OFFLINE LOGICAL CPU {cpu}"
+args = [{ name = "cpu", ty = "u16", fmt = "hex", description = "Logical CPU encoded in a queue tail." }]
+description = "A queued lock word referenced a CPU that is no longer published online."
+solution = "Stop the affected CPUs and inspect the lock word and CPU lifecycle state."
+

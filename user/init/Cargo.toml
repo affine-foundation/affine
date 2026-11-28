@@ -1,0 +1,29 @@
+[package]
+name = "affine-init"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[[bin]]
+name = "affine-init"
+path = "src/main.rs"
+
+[[bin]]
+name = "affine-child"
+path = "src/bin/child.rs"
+
+[features]
+ipc-benchmark = []
+
+[dependencies]
+affine-abi = { path = "../../abi" }
+affine-zx = { path = "../libzx" }
+elf = { version = "0.8", default-features = false }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = "thin"

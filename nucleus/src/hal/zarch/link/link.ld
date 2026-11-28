@@ -3,7 +3,7 @@
 
 OUTPUT_FORMAT("elf64-s390", "elf64-s390", "elf64-s390")
 OUTPUT_ARCH(s390:64-bit)
-ENTRY("asm!__affine_start_kernel64")
+ENTRY("asm!__hal_entry_nucleus64")
 
 PHDRS {
     entry_seg     PT_LOAD FLAGS(0x00800005);  /* ZXVL_PFLAGS_ENTRY: PF_X|PF_R + bit23 */
@@ -44,6 +44,8 @@ SECTIONS {
         "ld!__ex_table_end" = .;
     } :nucleus_ro
 
+    ASSERT(SIZEOF(.ex_table) % 24 == 0, "INVALID PROGRAM FIXUP TABLE SIZE")
+
     .data ALIGN(PAGE) : {
         "ld!__data_start" = .;
         *(.data .data.*)
@@ -54,7 +56,7 @@ SECTIONS {
     .bss ALIGN(PAGE) : {
         "ld!__bss_start" = .;
         *(COMMON)
-        *(.bss.boot_stack .bss.boot_stack.*)
+        *(.bss.ipl_stack .bss.ipl_stack.*)
         *(.bss .bss.*)
         . = ALIGN(PAGE);
         "ld!__bss_end" = .;

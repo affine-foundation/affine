@@ -1,0 +1,230 @@
+[class]
+package = "AFN"
+subsystem = "SY"
+class = "EX"
+
+[[message]]
+number = 1
+severity = "E"
+status = "active"
+text = "INVALID ZXF.INIT STAGING RANGE"
+description = "The IPL handoff supplied duplicate, overlapping or unreserved storage for the root image."
+solution = "Check the ZXFL module records and the packaged root dataset."
+
+[[message]]
+number = 2
+severity = "E"
+status = "active"
+text = "INVALID ZXF.INIT ELF HEADER"
+description = "The root image has an invalid header or is outside the supported static s390x ELF profile."
+solution = "Package a big-endian ELF64 static s390x executable."
+
+[[message]]
+number = 3
+severity = "E"
+status = "active"
+text = "INVALID ZXF.INIT ELF SEGMENT {index}"
+args = [{ name = "index", ty = "u16", fmt = "dec", description = "ELF program-header index." }]
+description = "A root image program header has unsupported attributes, invalid bounds or invalid permissions."
+solution = "Check the program headers and the linker script used to build ZXF.INIT."
+
+[[message]]
+number = 4
+severity = "E"
+status = "active"
+text = "ZXF.INIT ELF SEGMENT {index} OVERLAPS A LOAD PAGE"
+args = [{ name = "index", ty = "u16", fmt = "dec", description = "ELF program-header index." }]
+description = "Two load segments claim the same virtual page."
+solution = "Place load segments with distinct permissions on separate pages."
+
+[[message]]
+number = 5
+severity = "E"
+status = "active"
+text = "ZXF.INIT ENTRY OUTSIDE INITIALIZED EXECUTABLE BYTES"
+description = "The entry does not name an aligned halfword in an executable segment's initialized bytes."
+solution = "Check the entry symbol and its load segment."
+
+[[message]]
+number = 6
+severity = "I"
+status = "active"
+text = "ZXF.INIT ELF VALIDATED ENTRY {address} SEGMENTS {segments}"
+args = [
+    { name = "address", ty = "u64", fmt = "hex", description = "User entry virtual address." },
+    { name = "segments", ty = "u16", fmt = "dec", description = "Number of nonempty load segments." },
+]
+description = "The nucleus accepted the staged root executable's layout."
+solution = ""
+
+[[message]]
+number = 7
+severity = "I"
+status = "active"
+text = "ZXF.INIT BACKING INITIALIZED {bytes} BYTES"
+args = [{ name = "bytes", ty = "u64", fmt = "dec", description = "Page-rounded bytes owned by the image Region." }]
+description = "The nucleus reserved user image pages, copied file data and zeroed the rest of each load segment."
+solution = ""
+
+[[message]]
+number = 8
+severity = "E"
+status = "active"
+text = "INVALID CPU USER DISPATCH STATE"
+description = "The CPU has an active user continuation or failed to return to its dispatcher."
+solution = "Preserve the IPL log and lowcore diagnostic."
+
+[[message]]
+number = 9
+severity = "E"
+status = "active"
+text = "INVALID THREAD CONTROL STORAGE"
+description = "The kernel stack or its access-list controls are outside usable addressing limits."
+solution = "Check the Thread's Pool allocation and the low-storage reserve."
+
+[[message]]
+number = 10
+severity = "E"
+status = "active"
+text = "VECTOR STATE UNAVAILABLE FOR THREAD DISPATCH"
+description = "The CPU cannot save all of the supported userspace floating-point and vector state."
+solution = "Use a CPU with AFP and vector enablement."
+
+[[message]]
+number = 11
+severity = "E"
+status = "active"
+text = "INVALID SCHEDULER BUDGET"
+description = "The Budget configuration, clock or CPU timer value is outside the scheduler's supported range."
+solution = "Check the Budget parameters and the CPU time source."
+
+[[message]]
+number = 12
+severity = "E"
+status = "active"
+text = "ZXF.INIT REQUIRES USER EXECUTION PROTECTION"
+description = "The selected hardware profile cannot enforce non-executable user data and stack mappings."
+solution = "Use a target that provides instruction-execution protection to run ZXF.INIT."
+
+[[message]]
+number = 13
+severity = "E"
+status = "active"
+text = "CANNOT CONSTRUCT ROOT CSPACE STATUS {status}"
+args = [{ name = "status", ty = "u32", fmt = "hex", description = "ABI status." }]
+description = "The kernel could not create the initial capability table."
+solution = "Check the boot Pool reserve and memory map."
+
+[[message]]
+number = 14
+severity = "E"
+status = "active"
+text = "ZXF.INIT LOAD PAGES OVERLAP THE INITIAL STACK"
+description = "An ELF load segment covers the initial stack or its guard page."
+solution = "Use an ELF linker script that leaves the root stack interval free."
+
+[[message]]
+number = 15
+severity = "I"
+status = "active"
+text = "ZXF.INIT THREAD {thread} READY"
+args = [{ name = "thread", ty = "u64", fmt = "dec", description = "Thread incarnation." }]
+description = "The first Thread has an owned address space, CSpace and Budget."
+solution = ""
+
+[[message]]
+number = 16
+severity = "I"
+status = "active"
+text = "THREAD {thread} EXITED WITH {value}"
+args = [
+    { name = "thread", ty = "u64", fmt = "dec", description = "Thread incarnation." },
+    { name = "value", ty = "u64", fmt = "hex", description = "Thread exit value." },
+]
+description = "The Thread's normal exit released its execution domain."
+solution = ""
+
+[[message]]
+number = 17
+severity = "E"
+status = "active"
+text = "THREAD {thread} PROGRAM INTERRUPTION {code} AT {address}"
+args = [
+    { name = "thread", ty = "u64", fmt = "dec", description = "Thread incarnation." },
+    { name = "code", ty = "u32", fmt = "hex", description = "Program interruption identifier." },
+    { name = "address", ty = "u64", fmt = "hex", description = "Saved PSW address." },
+]
+description = "The Thread stopped on an unhandled user program interruption."
+solution = "Inspect the user image at the saved address."
+
+[[message]]
+number = 18
+severity = "E"
+status = "active"
+text = "INVALID DEVELOPMENT EXECUTION OPTION"
+description = "The IPL parmfile value is malformed or repeated."
+solution = "Use afn.sys.execution.development=on or off once."
+
+[[message]]
+number = 19
+severity = "W"
+status = "active"
+text = "ZXF.INIT DEVELOPMENT EXECUTION ENABLED"
+description = "The operator explicitly permitted dispatch of the staged ELF without authenticating it."
+solution = ""
+
+[[message]]
+number = 20
+severity = "E"
+status = "retired"
+text = "INVALID ZXF.INIT IPL TEST IMAGE"
+description = "The packaged test image was absent, had a load segment other than read-execute, or lost its runnable Thread."
+solution = "Rebuild the packaged IPL test with cargo xtask test."
+
+[[message]]
+number = 21
+severity = "E"
+status = "active"
+text = "CANNOT PUBLISH ROOT CAPABILITY MANIFEST"
+description = "The root address space has no page for the manifest or the boot grants exceed its capacity."
+solution = "Check the root ELF virtual layout and the IPL memory map."
+
+[[message]]
+number = 22
+severity = "E"
+status = "active"
+text = "ZXF.INIT SIGNATURE VERIFICATION FAILED"
+description = "The staged root image has an invalid signature envelope or its Ed25519 signature failed under the configured trusted key."
+solution = "Check the signed ELF, detached signature and nucleus public key."
+
+[[message]]
+number = 23
+severity = "I"
+status = "active"
+text = "ZXF.INIT SIGNATURE VERIFIED"
+description = "The nucleus verified the exact staged ELF bytes against its trusted Ed25519 public key."
+solution = ""
+
+[[message]]
+number = 24
+severity = "E"
+status = "active"
+text = "ZXF.INIT SIGNATURE REQUIRED"
+description = "The nucleus has a trusted public key and the staged root image lacks a signed envelope."
+solution = "Package the root image with its detached Ed25519 signature."
+
+[[message]]
+number = 25
+severity = "E"
+status = "active"
+text = "DEVELOPMENT EXECUTION CONFLICTS WITH TRUSTED ROOT KEY"
+description = "The IPL parmfile requested development execution on a nucleus built with a trusted root public key."
+solution = "Use the signed root IPL profile with development execution off."
+
+[[message]]
+number = 26
+severity = "E"
+status = "active"
+text = "ZXF.INIT HAS NO VALID TRUSTED PUBLIC KEY"
+description = "A signed root image was staged but the nucleus lacks a valid Ed25519 public key for verification."
+solution = "Build the nucleus with the dedicated root public key."

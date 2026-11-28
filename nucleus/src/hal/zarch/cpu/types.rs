@@ -6,6 +6,7 @@
 pub const CACHE_LINE_SIZE: usize = 256;
 pub const STACK_FRAME_SIZE: usize = 160;
 pub const STACK_SIZE: usize = 0x4000;
+pub const IPL_STACK_SIZE: usize = 0x1_0000;
 pub const MCCK_STACK_SIZE: usize = STACK_SIZE;
 pub const ASYNC_STACK_SIZE: usize = 0x1000_0;
 pub const NODAT_STACK_SIZE: usize = 0x2000;
@@ -16,10 +17,10 @@ pub const SF_RETADDR: usize = 112;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StackFrame {
     backchain: u64,
-    eos:       u64,
-    glue:      [u64; 4],
-    gprs:      [u64; 10],
-    fp_area:   [u64; 4]
+    eos: u64,
+    glue: [u64; 4],
+    gprs: [u64; 10],
+    fp_area: [u64; 4],
 }
 
 #[repr(C)]
@@ -36,7 +37,7 @@ impl RegisterPair {
     }
 }
 
-const _ : () = {
+const _: () = {
     assert!(size_of::<RegisterPair>() == 16);
     assert!(size_of::<StackFrame>() == STACK_FRAME_SIZE);
 };

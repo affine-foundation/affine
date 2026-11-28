@@ -3,12 +3,6 @@
 
 #![allow(dead_code)]
 
+pub use affine_abi::address::{Hhdm, HhdmError};
+
 pub const KERNEL_VIRTUAL_OFFSET: u64 = 0xFFFF_8000_0000_0000;
-
-pub const fn to_phys(virt: u64) -> u64 {
-    virt - KERNEL_VIRTUAL_OFFSET
-}
-
-pub const fn to_virt(phys: u64) -> u64 {
-    phys + KERNEL_VIRTUAL_OFFSET
-}

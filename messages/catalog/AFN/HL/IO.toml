@@ -1,0 +1,56 @@
+[class]
+package = "AFN"
+subsystem = "HL"
+class = "IO"
+
+[[message]]
+number = 1
+severity = "I"
+status = "active"
+text = "CSS DISCOVERED {count} I/O DEVICES"
+args = [{ name = "count", ty = "u32", fmt = "dec", description = "Number of I/O subchannels with a valid device number." }]
+description = "The nucleus enumerated the I/O devices present at IPL."
+solution = ""
+
+[[message]]
+number = 2
+severity = "E"
+status = "active"
+text = "STSCH SET {set} SUBCHANNEL {number} RETURNED CC {condition}"
+args = [
+    { name = "set", ty = "u16", fmt = "dec", description = "Subchannel set." },
+    { name = "number", ty = "u16", fmt = "hex", description = "Subchannel number." },
+    { name = "condition", ty = "u16", fmt = "dec", description = "Unexpected instruction condition code." },
+]
+description = "The channel subsystem returned an undefined condition code during discovery."
+solution = "Check the machine or emulator's STORE SUBCHANNEL implementation."
+
+[[message]]
+number = 3
+severity = "E"
+status = "active"
+text = "CSS DEVICE GRANTS EXCEED ROOT MANIFEST CAPACITY"
+description = "The root manifest could not represent all discovered I/O devices."
+solution = "Reduce the attached device count until the root manifest supports additional pages."
+
+[[message]]
+number = 4
+severity = "E"
+status = "active"
+text = "CSS INTERRUPTION SUBCLASS REGISTRATION FAILED"
+description = "The nucleus could not register the channel-subsystem interrupt handler."
+solution = "Check the interruption subclass assignments and IPL initialization order."
+
+[[message]]
+number = 5
+severity = "E"
+status = "active"
+text = "CSS {set}.{number} OP {operation} FAILED {detail}"
+args = [
+    { name = "set", ty = "u16", fmt = "dec", description = "Subchannel set." },
+    { name = "number", ty = "u16", fmt = "hex", description = "Subchannel number." },
+    { name = "operation", ty = "u8", fmt = "dec", description = "1 lookup, 2 claim, 3 path selection, 4 enable, 5 start, 6 clear, 7 disable, 8 completion, 9 invalid command, 10 cancel, 11 readback, 12 test, 13 start rollback." },
+    { name = "detail", ty = "u64", fmt = "hex", description = "Condition code or subchannel status when available." },
+]
+description = "A CSS control operation or channel program failed."
+solution = "Check the subchannel state, available paths, and reported status before retrying."

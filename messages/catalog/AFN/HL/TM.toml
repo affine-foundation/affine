@@ -1,0 +1,170 @@
+[class]
+package = "AFN"
+subsystem = "HL"
+class = "TM"
+
+[[message]]
+number = 1
+severity = "C"
+status = "active"
+text = "TOD CLOCK REPORTED DAMAGE"
+description = "Store Clock or Store Clock Extended returned condition code 2."
+solution = "Collect the machine check record and check platform timing hardware."
+
+[[message]]
+number = 2
+severity = "W"
+status = "active"
+text = "TOD CLOCK STOPPED OR UNAVAILABLE"
+description = "Store Clock or Store Clock Extended returned condition code 3."
+solution = "Check the platform clock state and the preceding timing messages."
+
+[[message]]
+number = 3
+severity = "W"
+status = "active"
+text = "PTFF UNAVAILABLE"
+description = "The partition lacks the TOD-clock-steering facility or Query Available Functions failed."
+solution = "Check the partition facility list and emulator timing configuration."
+
+[[message]]
+number = 4
+severity = "W"
+status = "active"
+text = "PHYSICAL CLOCK QUERY UNAVAILABLE"
+description = "PTFF Query Physical Clock is unavailable or failed. Elapsed time cannot be established from this source."
+solution = "Check the timing function mask for the partition."
+
+[[message]]
+number = 5
+severity = "E"
+status = "active"
+text = "PHYSICAL CLOCK OUTSIDE EPOCH BASE {base} SAMPLE {sample}"
+args = [
+    { name = "base", ty = "u64", fmt = "hex", description = "Physical clock at the elapsed-time epoch." },
+    { name = "sample", ty = "u64", fmt = "hex", description = "Physical clock at the time of the read." },
+]
+description = "The physical-clock sample fell outside the signed half-range of the elapsed-time epoch."
+solution = "Check the physical clock for discontinuities and collect both clock values."
+
+[[message]]
+number = 6
+severity = "W"
+status = "active"
+text = "UTC UNAVAILABLE. TOD CLOCK IS UNSET"
+description = "Store Clock Extended returned condition code 1. The sample may be used for elapsed measurements."
+solution = "Initialize the partition wall clock."
+
+[[message]]
+number = 7
+severity = "W"
+status = "active"
+text = "UTC UNAVAILABLE. UTC INFORMATION QUERY FAILED"
+description = "PTFF Query UTC Information is unavailable or failed."
+solution = "Check which timing queries the partition or emulator provides."
+
+[[message]]
+number = 8
+severity = "W"
+status = "active"
+text = "UTC UNAVAILABLE. TOD EPOCH DIFFERENCE QUERY FAILED"
+description = "The applicable PTFF TOD offset query failed or returned an invalid extended epoch difference."
+solution = "Check the timing function mask and whether the platform implements the advertised TOD offset query."
+
+[[message]]
+number = 9
+severity = "W"
+status = "active"
+text = "UTC UNAVAILABLE. NO SYNCHRONIZED STP DATA"
+description = "The UTC information block did not provide synchronized Server Time Protocol timing parameters."
+solution = "Check whether the platform provides synchronized STP data. Log date and time fields display dashes while UTC is unavailable."
+
+[[message]]
+number = 10
+severity = "W"
+status = "active"
+text = "UTC UNAVAILABLE. INCONSISTENT LEAP SECOND DATA"
+description = "The UTC information block specifies different leap corrections without an effective date."
+solution = "Check the timing source and collect its UTC information block."
+
+[[message]]
+number = 11
+severity = "W"
+status = "active"
+text = "UTC UNAVAILABLE. PRT CORRECTION IS SCHEDULED"
+description = "The primary-reference-time offset requires a time-dependent correction before it can be used."
+solution = "Check the timing source and its correction schedule."
+
+[[message]]
+number = 12
+severity = "W"
+status = "active"
+text = "UTC UNAVAILABLE. CORRECTED TOD OUTSIDE EPOCH"
+description = "Applying the supplied offsets moved the sample outside the supported TOD epoch."
+solution = "Check the TOD epoch setting and collect the timing parameters."
+
+[[message]]
+number = 13
+severity = "W"
+status = "active"
+text = "UTC UNAVAILABLE. TIMING PARAMETERS CHANGED DURING READ"
+description = "Timing snapshots taken around the TOD read differed."
+solution = "Check the clock synchronization state if the condition persists."
+
+[[message]]
+number = 14
+severity = "W"
+status = "active"
+text = "USING HOST TOD FOR UTC LOG TIMESTAMPS"
+description = "The IPL parameters permit unshifted guest TOD as the UTC fallback when synchronized STP is unavailable. Its accuracy depends on the host clock."
+solution = "Keep the host clock synchronized and configure the guest TOD as unshifted POSIX-based time."
+
+[[message]]
+number = 15
+severity = "W"
+status = "active"
+text = "UNRECOGNIZED IPL CLOCK OPTION VALUE"
+description = "The afn.hal.zarch.clock option did not specify a supported value."
+solution = "Use afn.hal.zarch.clock=host-tod for the host TOD fallback."
+
+[[message]]
+number = 16
+severity = "W"
+status = "active"
+text = "IPL CLOCK OPTION HAS NO VALUE"
+description = "The afn.hal.zarch.clock option was present without a value."
+solution = "Specify afn.hal.zarch.clock=host-tod or remove the option."
+
+[[message]]
+number = 17
+severity = "W"
+status = "active"
+text = "IPL CLOCK OPTION APPEARS MORE THAN ONCE"
+description = "The afn.hal.zarch.clock option appears multiple times in the ZXFL parmfile."
+solution = "Keep a single afn.hal.zarch.clock option in ETC.ZXFOUNDATION.PARM."
+
+[[message]]
+number = 18
+severity = "E"
+status = "active"
+text = "LOCAL TIMER {code} IS ALREADY ARMED"
+args = [{ name = "code", ty = "u16", fmt = "hex", description = "External interruption code for the timer." }]
+description = "A CPU tried to arm a local timer with an outstanding callback."
+solution = "Cancel the current timer or wait for it to fire before arming it again."
+
+[[message]]
+number = 19
+severity = "E"
+status = "active"
+text = "INVALID CPU TIMER INTERVAL"
+description = "The CPU timer interval must be positive and fit in a signed 64-bit TOD counter."
+solution = "Check the timer interval and its conversion to TOD ticks."
+
+[[message]]
+number = 20
+severity = "E"
+status = "active"
+text = "LOCAL TIMER {code} INTERRUPTED WITHOUT A HANDLER"
+args = [{ name = "code", ty = "u16", fmt = "hex", description = "External interruption code for the timer." }]
+description = "A timer interrupt arrived without a callback armed on the receiving CPU."
+solution = "Check the local timer state and the CR0 subclass mask."

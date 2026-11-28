@@ -1,4 +1,5 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "xtask", about = "Affine build & packaging orchestrator")]
@@ -13,14 +14,56 @@ pub enum Commands {
     Bootstrap(BootstrapArgs),
     /// View or update xtask/.cache/config.toml
     Config(ConfigArgs),
-    /// Build nucleus (Rust) and/or ZXFL (CMake)
+    /// Build the nucleus, ZXFL or Rust root image
     Build(BuildArgs),
     /// Stage binaries + scripts into dist/ and generate CCKD via dasdload
     Package(PackageArgs),
     /// Launch Hercules in xtask/.cache/dist/
     Run,
+    /// Build and run the nucleus IPL tests in Hercules
+    Test(TestArgs),
+    /// Inspect the nucleus message catalog and console records
+    #[command(subcommand)]
+    Msg(MsgCommand),
     /// Clean build/cache/deps artifacts
     Clean(CleanArgs),
+}
+
+#[derive(Args)]
+pub struct TestArgs {
+    /// Number of Hercules CPUs participating in the tests
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(4..))]
+    pub cpus: u16,
+    /// Maximum time to wait for each Hercules IPL
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+    pub timeout_seconds: u64,
+    /// Validate a supplied ZXF.INIT ELF in place of running the built-in root workload
+    #[arg(long, value_name = "ELF")]
+    pub root_image: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+pub enum MsgCommand {
+    /// Validate the message catalog
+    Check,
+    /// Print the catalog fingerprint used by the nucleus
+    Digest,
+    /// Explain a message identifier
+    Lookup { id: String },
+    /// Decode a nucleus console record
+    Parse {
+        #[arg(allow_hyphen_values = true)]
+        line: String,
+    },
+    /// List message identifiers and templates
+    List {
+        #[arg(long)]
+        sub: Option<String>,
+        #[arg(long)]
+        sev: Option<char>,
+    },
+    /// Print the message reference as Markdown
+    Docs,
 }
 
 #[derive(Args)]
@@ -66,6 +109,8 @@ pub enum BuildTarget {
     All,
     Nucleus,
     Zxfl,
+    Init,
+    IpcBenchmark,
 }
 
 #[derive(Args)]
@@ -75,6 +120,12 @@ pub struct PackageArgs {
     pub no_build: bool,
     #[arg(long)]
     pub release: bool,
+    /// Stage a static s390x ELF as ZXF.INIT
+    #[arg(long, value_name = "ELF")]
+    pub root_image: Option<PathBuf>,
+    /// Attach a 64-byte Ed25519 signature over the exact root ELF
+    #[arg(long, value_name = "SIGNATURE", requires = "root_image")]
+    pub root_signature: Option<PathBuf>,
     #[command(flatten)]
     pub overrides: ConfigOverrides,
 }
@@ -119,17 +170,41 @@ pub struct ConfigOverrides {
 
 impl ConfigOverrides {
     pub fn apply_to(&self, cfg: &mut crate::config::UserConfig) {
-        if let Some(v) = &self.family { cfg.toolchain.family = v.clone(); }
-        if let Some(v) = &self.cc { cfg.toolchain.cc = v.clone(); }
-        if let Some(v) = &self.cxx { cfg.toolchain.cxx = v.clone(); }
-        if let Some(v) = &self.version { cfg.toolchain.version = v.clone(); }
-        if let Some(v) = &self.prefix { cfg.toolchain.prefix = v.clone(); }
-        if let Some(v) = &self.opt { cfg.zxfl.opt = v.clone(); }
-        if let Some(v) = &self.dsym { cfg.zxfl.dsym = v.clone(); }
-        if let Some(v) = &self.march { cfg.zxfl.march = v.clone(); }
-        if let Some(v) = &self.dasd_serial { cfg.zxfl.dasd_serial = v.clone(); }
-        if let Some(v) = &self.dasdload { cfg.dasd.dasdload_path = v.clone(); }
-        if let Some(v) = &self.compression { cfg.dasd.compression = v.clone(); }
-        if let Some(v) = &self.image_name { cfg.dasd.image_name = v.clone(); }
+        if let Some(v) = &self.family {
+            cfg.toolchain.family = v.clone();
+        }
+        if let Some(v) = &self.cc {
+            cfg.toolchain.cc = v.clone();
+        }
+        if let Some(v) = &self.cxx {
+            cfg.toolchain.cxx = v.clone();
+        }
+        if let Some(v) = &self.version {
+            cfg.toolchain.version = v.clone();
+        }
+        if let Some(v) = &self.prefix {
+            cfg.toolchain.prefix = v.clone();
+        }
+        if let Some(v) = &self.opt {
+            cfg.zxfl.opt = v.clone();
+        }
+        if let Some(v) = &self.dsym {
+            cfg.zxfl.dsym = v.clone();
+        }
+        if let Some(v) = &self.march {
+            cfg.zxfl.march = v.clone();
+        }
+        if let Some(v) = &self.dasd_serial {
+            cfg.zxfl.dasd_serial = v.clone();
+        }
+        if let Some(v) = &self.dasdload {
+            cfg.dasd.dasdload_path = v.clone();
+        }
+        if let Some(v) = &self.compression {
+            cfg.dasd.compression = v.clone();
+        }
+        if let Some(v) = &self.image_name {
+            cfg.dasd.image_name = v.clone();
+        }
     }
 }

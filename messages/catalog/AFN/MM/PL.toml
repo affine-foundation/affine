@@ -1,0 +1,60 @@
+[class]
+package = "AFN"
+subsystem = "MM"
+class = "PL"
+
+[[message]]
+number = 1
+severity = "E"
+status = "active"
+text = "POOL QUOTA EXHAUSTED"
+description = "The Pool cannot fund the requested allocation or delegation."
+solution = "Release a charge or use a Pool with sufficient uncommitted quota."
+
+[[message]]
+number = 2
+severity = "E"
+status = "active"
+text = "POOL CLOSED"
+description = "The operation requires a live Pool."
+solution = "Use a live Pool."
+
+[[message]]
+number = 3
+severity = "E"
+status = "active"
+text = "POOL MERGE REQUIRES A DIRECT CHILD"
+description = "The two Pools have no direct parent and child relationship."
+solution = "Use the parent that delegated quota to the child."
+
+[[message]]
+number = 4
+severity = "E"
+status = "active"
+text = "POOL HAS OUTSTANDING CHARGES OR CHILDREN"
+description = "The Pool still funds storage or a child and cannot be merged."
+solution = "Release the charges and retire the child Pools before retrying."
+
+[[message]]
+number = 5
+severity = "E"
+status = "active"
+text = "POOL REFERENCE LIMIT REACHED"
+description = "The Pool cannot represent another owning reference."
+solution = "Release unneeded references before retrying."
+
+[[message]]
+number = 6
+severity = "E"
+status = "active"
+text = "NO FRAME RUN SATISFIES ALLOCATION"
+description = "The Pool has quota, but the free frames cannot satisfy the allocation geometry."
+solution = "Check the requested size, alignment and physical ceiling."
+
+[[message]]
+number = 7
+severity = "E"
+status = "active"
+text = "OBJECT INCARNATION LIMIT REACHED"
+description = "The kernel exhausted the sequence used to assign unique object identities since IPL."
+solution = "Collect the incident record and plan a controlled IPL."

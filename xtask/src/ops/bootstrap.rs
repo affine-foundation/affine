@@ -2,7 +2,7 @@ use crate::cli::BootstrapArgs;
 use crate::config::{DepsManifest, UserConfig};
 use crate::paths::Paths;
 use crate::tools::{detect_compilers, find_in_path, run_checked};
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use std::io::{self, IsTerminal, Write};
 use std::process::Command;
 
@@ -64,10 +64,7 @@ fn fetch_affine_tools(paths: &Paths, update: bool) -> Result<()> {
         fetch.arg("-C").arg(dest).args(["fetch", "--all", "--tags"]);
         run_checked(&mut fetch, "git fetch affine-tools")?;
     } else {
-        eprintln!(
-            "Using existing {} (pass --update to fetch)",
-            dest.display()
-        );
+        eprintln!("Using existing {} (pass --update to fetch)", dest.display());
     }
 
     let mut sub = Command::new("git");

@@ -1,0 +1,56 @@
+[package.AFN]
+name = "Affine Nucleus"
+
+[subsystem.HL]
+name = "Hardware abstraction layer"
+
+[subsystem.MM]
+name = "Memory management"
+
+[subsystem.SY]
+name = "Kernel system services"
+
+[class.IN]
+name = "Initialization"
+
+[class.FE]
+name = "Fatal error"
+
+[class.HD]
+name = "Higher-half direct map"
+
+[class.BT]
+name = "Boot memory"
+
+[class.DT]
+name = "Dynamic address translation"
+
+[class.PL]
+name = "Pool accounting"
+
+[class.SF]
+name = "System Facility"
+
+[class.CP]
+name = "CPU management"
+
+[class.TM]
+name = "Timing"
+
+[class.AR]
+name = "Access-register translation"
+
+[class.LG]
+name = "Logging"
+
+[class.TS]
+name = "IPL testing"
+
+[class.SC]
+name = "System call entry"
+
+[class.EX]
+name = "Executable images"
+
+[class.IO]
+name = "Channel subsystem"

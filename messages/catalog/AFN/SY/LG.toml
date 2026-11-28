@@ -1,0 +1,12 @@
+[class]
+package = "AFN"
+subsystem = "SY"
+class = "LG"
+
+[[message]]
+number = 1
+severity = "W"
+status = "active"
+text = "INVALID TRACE OPTION. TRACING DISABLED"
+description = "The afn.sys.logging.trace IPL option was duplicated, had no value, or contained an unrecognized selector."
+solution = "Specify the option once with all, off, or a comma-separated list of HL, MM and SY."

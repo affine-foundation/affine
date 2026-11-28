@@ -1,0 +1,75 @@
+Milestones
+==========
+
+Each milestone ends with tests that cite rule identifiers.
+
+1. **Entry.** ZXFL hands off to the Rust entry. STFLE check runs. The
+   emergency console works under Hercules and QEMU.
+2. **Objects.** Pool, Region, Space, CSpace, handles, ``obj_create`` and the
+   generic capability operations. ``OBJ-*`` and ``POOL-*`` tests pass against
+   the model and the target. Exercise shared backing, rights attenuation,
+   stale handles, atomic quota return and frame reuse after references drain.
+3. **Execution.** Stage a static s390x ELF through ZXFL. Define the
+   handoff for its entry, loadable segments and permissions. The nucleus owns
+   the final backing, initializes the stack and dispatches the Thread on the
+   boot CPU through the production entry and return path. Switch between two
+   address spaces under the CPU timer. Verify register isolation, Budget
+   exhaustion and that a bad user instruction stops its Thread. Exercise
+   ``THR-*`` and ``BUD-*`` on the model and target. Build the root
+   capability manifest and have the packaged root task start a second
+   task through capability-checked operations (BOOT-3, BOOT-6, BOOT-7).
+4. **Run two isolated services.** Implement Port call and reply through the
+   ordinary scheduler, then Signals and fault Ports. Exercise cancellation,
+   timeout, stale replies, revocation and failed delivery. Run ``IPC-*``,
+   ``SIG-*``, ``FLT-*``, ``REV-*`` and ``FUT-*`` on the model and target.
+   Exercise bounded Budget donation against the reference scheduler before
+   enabling donated call chains.
+5. **Benchmark bulk data paths.** Compare reusable mappings, mapped lend and
+   ART lend. Test ALE publication, unbind and DUCT reuse on multiple CPUs.
+   Measure setup, throughput and tail latency for revocation and invalidation.
+   Run ``WIN-*`` and ``INV-*`` on the model and target.
+   Use the results to settle the window ABI and its hardware-profile checks.
+6. **Drive I/O from userspace.** Deliver discovered Device capabilities as
+   each class comes up. Start with the CSS console and DASD, then zPCI.
+   Exercise completion and fencing before enabling shared-ring submission.
+7. **Evaluate native extensions.** Test and benchmark the PC-ss gate
+   binding against Port rendezvous. Exercise ``GATE-*`` on the model and
+   target before advertising it. Evaluate a Guest (SIE) context once
+   memory and device delegation can support a guest. Measure per-Budget
+   counters independently of either feature. Compare strict software
+   Ed25519 verification with KDSA and qualify PRNO entropy delivery
+   against :doc:`../binding/z-crypto`.
+8. **Harden the runtime.** Stress invalidation and object teardown on SMP,
+   exercise the machine-check path, and run fault injection across the
+   kernel and I/O boundaries.
+
+Boot and memory ownership
+-------------------------
+
+Implement Region ownership before sharing physical backing across Spaces
+(MEM-9). Use 4 KiB leaves to exercise the ownership, invalidation and
+permission paths before promoting larger mappings. Use boot construction
+of the first context to exercise the same mapping and dispatch path
+(BOOT-7). That execution check can run during the Objects milestone.
+
+IPC and service resources
+-------------------------
+
+Use independently budgeted services and ordinary Port dispatch as the
+reference for donation and direct handoff (IPC-11, IPC-12, IPC-14, BUD-6).
+Exercise chunked CSpace growth and quota return under concurrent allocation
+before integrating a userspace quota broker (OBJ-5, POOL-5, POOL-6).
+Use existing mapped Regions and Signals for streaming (IPC-15).
+
+Service replacement uses a versioned state handoff, draining or fencing
+and a defined cutover for name lookup. Retry after ambiguous completion
+requires an idempotent operation or deduplication that survives the cutover.
+
+Program Call with space switching
+---------------------------------
+
+The instruction prototype can start once Thread dispatch is available. Use a
+trusted leaf routine and a preallocated linkage stack. Test authorization,
+stack exhaustion and return across preemption. Before enabling calls between
+mutually distrustful participants, test caller state and window isolation,
+entry reuse, in-flight revocation and fault unwind (GATE-1 to GATE-4).

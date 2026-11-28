@@ -3,7 +3,7 @@ use crate::cmake::generate_zxfl_cmake;
 use crate::config::UserConfig;
 use crate::paths::Paths;
 use crate::tools::run_checked;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -37,50 +37,108 @@ pub fn run(paths: &Paths, args: &BuildArgs) -> Result<BuildOutputs> {
         out.loader01 = Some(l1);
     }
 
+    if matches!(args.only, BuildTarget::Init | BuildTarget::IpcBenchmark) {
+        let image = build_init(paths, args.only == BuildTarget::IpcBenchmark)?;
+        eprintln!("Root image at {}", image.display());
+    }
     Ok(out)
 }
 
 pub fn build_nucleus(paths: &Paths, release: bool) -> Result<PathBuf> {
-    let manifest = paths.nucleus_dir.join("Cargo.toml");
+    build_rust_binary(&paths.nucleus_dir, "affine", release, None, None)
+}
+
+pub fn build_init(paths: &Paths, benchmark: bool) -> Result<PathBuf> {
+    let directory = paths.repo_root.join("user/init");
+    let target_dir = paths.cache_dir.join("ipc-benchmark-target");
+    let feature = benchmark.then_some(("ipc-benchmark", target_dir.as_path()));
+    let child = build_rust_binary(&directory, "affine-child", true, feature, None)?;
+    build_rust_binary(&directory, "affine-init", true, feature, Some(&child))
+}
+
+pub fn build_ipl_tests(paths: &Paths) -> Result<PathBuf> {
+    let target_dir = paths.cache_dir.join("ipl-test-target");
+    build_rust_binary(
+        &paths.nucleus_dir,
+        "affine",
+        true,
+        Some(("ipl-tests", &target_dir)),
+        None,
+    )
+}
+
+fn build_rust_binary(
+    directory: &Path,
+    name: &str,
+    release: bool,
+    feature: Option<(&str, &Path)>,
+    child: Option<&Path>,
+) -> Result<PathBuf> {
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(&paths.nucleus_dir)
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .arg("--message-format=json-render-diagnostics")
+    cmd.current_dir(directory)
+        .args([
+            "build",
+            "--bin",
+            name,
+            "--message-format=json-render-diagnostics",
+        ])
         .stdout(Stdio::piped());
     if release {
         cmd.arg("--release");
     }
-
-    eprintln!("+ {cmd:?}");
-    let output = cmd.output().context("failed to run cargo build for nucleus")?;
-    if !output.status.success() {
-        bail!("cargo build for nucleus failed ({})", output.status);
+    if let Some((feature, target_dir)) = feature {
+        cmd.args(["--features", feature, "--target-dir"])
+            .arg(target_dir);
     }
 
+    if let Some(child) = child {
+        cmd.env("AFFINE_CHILD_IMAGE", child);
+    }
+    if name == "affine"
+        && let Some(path) = std::env::var_os("AFFINE_ROOT_PUBLIC_KEY")
+    {
+        let path = PathBuf::from(path);
+        let key = path
+            .canonicalize()
+            .with_context(|| format!("resolve root public key {}", path.display()))?;
+        cmd.env("AFFINE_ROOT_PUBLIC_KEY", key);
+    }
+
+    eprintln!("+ {cmd:?}");
+    let output = cmd
+        .output()
+        .with_context(|| format!("failed to run cargo build for {name}"))?;
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut artifact: Option<PathBuf> = None;
     for line in stdout.lines() {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        let is_affine_bin =
-            val.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact")
-                && val.pointer("/target/name").and_then(|n| n.as_str()) == Some("affine")
-                && val
+        if let Some(rendered) = val
+            .pointer("/message/rendered")
+            .and_then(|value| value.as_str())
+        {
+            eprint!("{rendered}");
+        }
+        let is_binary = val.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact")
+            && val.pointer("/target/name").and_then(|n| n.as_str()) == Some(name)
+            && val
                 .pointer("/target/kind")
                 .and_then(|k| k.as_array())
                 .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("bin")));
 
-        if is_affine_bin {
+        if is_binary {
             if let Some(exe) = val.get("executable").and_then(|e| e.as_str()) {
                 artifact = Some(PathBuf::from(exe));
             }
         }
     }
 
-    artifact.context("could not determine nucleus output binary from cargo JSON output")
+    if !output.status.success() {
+        bail!("cargo build for {name} failed ({})", output.status);
+    }
+    artifact.with_context(|| format!("could not determine cargo output path for {name}"))
 }
 
 pub fn build_zxfl(
@@ -104,8 +162,14 @@ pub fn build_zxfl(
             .arg(&paths.zxfl_src_dir)
             .arg("-B")
             .arg(&paths.zxfl_build_dir)
-            .arg(format!("-DZX_TOOLCHAIN_FILE={}", generated.toolchain_file.display()))
-            .arg(format!("-DZX_CONFIG_FILE={}", generated.config_file.display()))
+            .arg(format!(
+                "-DZX_TOOLCHAIN_FILE={}",
+                generated.toolchain_file.display()
+            ))
+            .arg(format!(
+                "-DZX_CONFIG_FILE={}",
+                generated.config_file.display()
+            ))
             .arg("-G")
             .arg(&cfg.toolchain.generator);
         run_checked(&mut cmd, "cmake configure zxfl")?;
@@ -139,5 +203,8 @@ pub fn find_artifact(root: &Path, filename: &str) -> Result<PathBuf> {
             }
         }
     }
-    bail!("expected artifact `{filename}` not found under {}", root.display())
+    bail!(
+        "expected artifact `{filename}` not found under {}",
+        root.display()
+    )
 }

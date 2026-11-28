@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 assembler-0
+
+mod cmdline;
+mod cspace;
+mod dat;
+mod frames;
+mod memory;
+mod pool;
+mod qspinlock;
+mod scheduler;
+
+pub use qspinlock::before_qspinlock_link;
+
+use crate::{
+    hal::zarch::{cpu::{clock, interrupt, inventory::CPUS}, css},
+    mm::{boot, dat::Dat, frames::FrameAllocator, region::RootRegions},
+    sync::KernelContext,
+    sys::logging::{self, log},
+};
+use affine_messages::{Record, ids};
+use core::{
+    panic::PanicInfo,
+    sync::atomic::{AtomicU8, Ordering},
+};
+
+#[repr(u8)]
+enum Suite {
+    BootMemory = 1,
+    CommandLine,
+    Tod,
+    Timestamp,
+    Frames,
+    QSpinLock,
+    Interrupt,
+    Dat,
+    UserSyscall,
+    Pool,
+    CSpace,
+    Scheduler,
+    Memory,
+    Css,
+}
+
+static ACTIVE_SUITE: AtomicU8 = AtomicU8::new(0);
+
+fn run_suite(suite: Suite, test: impl FnOnce()) {
+    let suite = suite as u8;
+    ACTIVE_SUITE.store(suite, Ordering::Relaxed);
+    log!(AFNSYTS001I, suite);
+    test();
+}
+
+pub fn run(
+    context: &mut KernelContext<'_>,
+    frames: &FrameAllocator<'_>,
+    dat: &Dat,
+    roots: &mut RootRegions<'_>,
+    staged_root: bool,
+) {
+    run_suite(Suite::BootMemory, boot::ipl_tests::run);
+    run_suite(Suite::CommandLine, cmdline::run);
+    run_suite(Suite::Tod, || {
+        let timing = clock::TimingFacilities::detect(&context.cpu().facilities);
+        assert!(timing.read_tod().unwrap().is_set);
+        clock::ipl_tests::run();
+    });
+    run_suite(Suite::Timestamp, logging::ipl_tests::run);
+    run_suite(Suite::Memory, memory::run);
+    run_suite(Suite::Frames, || frames::run(context, frames, roots));
+    run_suite(Suite::Pool, || pool::run(context, frames, dat));
+    run_suite(Suite::CSpace, || cspace::run(context, frames));
+    run_suite(Suite::QSpinLock, || qspinlock::run(context, frames, dat));
+    run_suite(Suite::Interrupt, || interrupt::ipl_tests::run(context));
+    run_suite(Suite::Css, || css::ipl_test(context, &frames.root_pool()));
+    run_suite(Suite::Dat, || {
+        dat::run(context, frames, dat);
+        roots.with_test_page(|region| dat::check_shared_region(context, frames, dat, region));
+    });
+    run_suite(Suite::UserSyscall, || {
+        // This fixture tears down every Space and Region grant before return.
+        unsafe {
+            roots.with_test_extent(|extent| {
+                interrupt::ipl_user::run(context, frames, dat, extent, staged_root)
+            })
+        };
+    });
+    run_suite(Suite::Scheduler, || {
+        scheduler::run(context, frames, dat, roots)
+    });
+}
+
+pub fn finish() {
+    ACTIVE_SUITE.store(0, Ordering::Relaxed);
+    log!(AFNSYTS002I, CPUS.count() as u16);
+}
+
+pub fn secondary(context: &mut KernelContext<'_>) {
+    pool::secondary(context);
+    qspinlock::secondary(context);
+    interrupt::ipl_user::secondary(context);
+}
+
+pub fn failure(info: &PanicInfo<'_>) -> Option<Record> {
+    let suite = ACTIVE_SUITE.load(Ordering::Relaxed);
+    (suite != 0)
+        .then(|| ids::AFNSYTS003E(suite, info.location().map_or(0, |location| location.line())))
+}

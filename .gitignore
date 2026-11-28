@@ -2,3 +2,5 @@ target
 .idea
 deps
 .cache
+.plans
+_build
