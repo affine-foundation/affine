@@ -196,6 +196,57 @@ impl Region {
 
 pub type RegionRef<'a, 'ipl> = ObjectRef<'a, 'ipl, Region>;
 
+/// Holds initialized Region storage and excludes executable aliases for
+/// the lifetime of a device-write binding.
+#[must_use]
+pub(crate) struct DmaWritePin<'a, 'ipl> {
+    region: RegionRef<'a, 'ipl>,
+    range: PhysRange,
+}
+
+impl<'a, 'ipl> DmaWritePin<'a, 'ipl> {
+    pub(crate) fn acquire(
+        context: &mut KernelContext<'_>,
+        owner: &RegionRef<'a, 'ipl>,
+        offset: u64,
+        length: u64,
+    ) -> Result<Self, StatusCode> {
+        let region = owner.get();
+        let extent = region.physical();
+        let start = extent
+            .start()
+            .get()
+            .checked_add(offset)
+            .ok_or(StatusCode::INVALID_ADDRESS)?;
+        let range = PhysRange::from_start_len(PhysAddr::new(start), length)
+            .map_err(|_| StatusCode::INVALID_ARGUMENT)?;
+        if !extent.contains(range) || !region.initialized() {
+            return Err(StatusCode::INVALID_ADDRESS);
+        }
+        region.mappings.with(context, |aliases, _| {
+            if aliases.dma_writer || aliases.executable() {
+                return Err(StatusCode::BUSY);
+            }
+            let region = owner.try_clone()?;
+            aliases.dma_writer = true;
+            Ok(Self { region, range })
+        })
+    }
+
+    pub(crate) const fn range(&self) -> PhysRange {
+        self.range
+    }
+
+    /// The caller has excluded further hardware accesses covered by this pin.
+    pub(crate) unsafe fn release(self, context: &mut KernelContext<'_>) {
+        self.region
+            .get()
+            .mappings
+            .with(context, |aliases, _| aliases.dma_writer = false);
+        self.region.release(context, |_, _| {});
+    }
+}
+
 impl core::fmt::Debug for Region {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.backing.fmt(formatter)
@@ -207,11 +258,12 @@ pub(super) struct RegionMappings {
     readers: usize,
     writers: usize,
     executors: usize,
+    dma_writer: bool,
 }
 
 impl RegionMappings {
     fn is_empty(self) -> bool {
-        self.readers == 0 && self.writers == 0 && self.executors == 0
+        self.readers == 0 && self.writers == 0 && self.executors == 0 && !self.dma_writer
     }
 
     pub(super) fn executable(self) -> bool {
@@ -226,7 +278,7 @@ impl RegionMappings {
     pub(super) fn permits(self, permissions: Permissions) -> bool {
         match permissions {
             Permissions::ReadWrite => self.executors == 0,
-            Permissions::ReadExecute => self.writers == 0,
+            Permissions::ReadExecute => self.writers == 0 && !self.dma_writer,
             Permissions::ReadOnly => true,
         }
     }

@@ -1,41 +1,71 @@
-I/O: channel subsystem and zPCI
-===============================
+z/Architecture I/O
+==================
 
 Realizes :doc:`../devices`.
 
-Channel subsystem (CSS)
------------------------
+Guest-visible interfaces
+------------------------
 
-**Z-IO-1.** The kernel starts I/O with START SUBCHANNEL and an operation
-request block (ORB). The channel program is built by the kernel from a logical
-descriptor (XFR-5) in kernel memory. Userspace never supplies a channel
-command word (CCW) chain. ``[Design]``
+A PCIe I/O drawer can carry adapters that the machine presents through the
+channel subsystem (CSS) as well as native PCIe functions. For example, an
+IBM z17 Network Express port can expose an OSH channel path for EQDIO
+alongside a native PCIe function. The guest-visible interface determines
+how Affine discovers the endpoint, confines DMA, routes interrupts, and
+establishes quiescence.
+
+* **CSS subchannels.** Native FICON supports CCW command mode and zHPF
+  transport mode. OSA-Express and HiperSockets use QDIO for their queued
+  data paths. FCP channels also use QDIO queues, carrying FCP requests
+  for SCSI devices. Network Express adds the OSH channel type for EQDIO.
+* **zPCI functions.** Native PCIe functions use a separate programming
+  interface with function handles and DMA translation. See
+  `zPCI profile`_.
+* **Other machine interfaces.** Synchronous zHyperLink I/O bypasses CSS
+  and operates alongside FICON. Coupling links for Parallel Sysplex and
+  internal shared memory for SMC-D have their own interfaces.
+
+Affine discovers I/O subchannels at IPL and implements mediated
+command-mode I/O for its console and read-only 3390 path. Transport mode,
+queued I/O, zPCI, and the other machine interfaces listed above have no
+runtime backend in this tree. The *IBM Z Connectivity Handbook*
+(SG24-5444-24, chapters 1–5 and 7–9) describes how the platform presents
+these interfaces. The z/Architecture Principles of Operation describes
+the architectural channel instructions and their operands.
+
+Mediated command-mode CSS
+-------------------------
+
+**Z-IO-1.** The kernel starts a command-mode program with START
+SUBCHANNEL and an operation request block (ORB). The kernel translates
+the logical descriptor (XFR-5) into a channel command word (CCW) chain
+in private storage. ``[Design]``
 
 **Z-IO-2.** Format-1 CCWs carry a 31-bit data address. ``[PoP]`` Above 2 GiB the
 kernel uses indirect data addressing. The format-2 IDAW holds a 64-bit
 address, selected by an ORB control, and the modified IDAW (MIDAW) is also
-64-bit. ``[PoP]`` The kernel builds the IDAW lists itself, so the previous
-design's ban on indirect addressing in the *descriptor schema* costs nothing and
-protects nothing. It is dropped. Userspace still cannot supply CCWs or
-IDAWs.
+64-bit. ``[PoP]`` The kernel builds the address lists from the authorized
+DMA binding. The current backend emits format-2 IDAWs.
 
 **Z-IO-3.** *Naming caution.* The "PCI" flag in a CCW is the
 program-controlled-interruption flag. It has nothing to do with the PCI bus.
 ``[PoP]``
 
-**Z-IO-4.** The kernel emits TIC (transfer in channel) itself where a class
-needs it. Search loops used by direct-access devices need it. Class
-descriptors (below) express them logically. ``[Design]``
+**Z-IO-4.** If a mediated command requires TIC (transfer in channel),
+the kernel constructs the branch and controls its target. The current
+3390 read uses DEFINE EXTENT and LOCATE RECORD. ``[Design]``
 
-**Z-IO-5.** The ORB key separates descriptor staging from user frames.
-It is defense in depth. Storage keys do not separate user frames from each
-other. ``[Design]``
+**Z-IO-5.** With storage keys installed, the ORB key matches kernel
+staging and the DMA pages granted to CSS. The kernel restores data-page
+keys after unbinding and retains them during quarantine. Storage keys
+are defense in depth. The CCW counts and IDAW lists enforce each transfer
+range. ``[Design]``
 
 Logical descriptor
 ------------------
 
-A descriptor has a common header (``class``, ``op``, ``flags``, ``count``) and
-a class-specific body:
+A possible descriptor format for additional mediated commands has a
+common header (``class``, ``op``, ``flags``, ``count``) and a class-specific
+body. The currently supported ABI is specified below.
 
 .. code-block:: rust
 
@@ -50,20 +80,24 @@ a class-specific body:
        pub segments: [DmaSegment; N],  // bounded by the DMA binding
    }
 
-Device classes define their own bodies and the kernel program shape that each
-produces. The ``Dasd`` class is specified first because its search loops
-(SEARCH ID, TIC) decide whether the device works at all. That class
-specification is a separate chapter (milestone 6).
+Each supported command defines its descriptor and the kernel program
+it produces.
 
-Command-mode console ABI
-------------------------
+Command-mode CSS ABI
+--------------------
 
 The IPL manifest supplies Device capabilities for the I/O subchannels
-discovered by STORE SUBCHANNEL. The command-mode console path currently
-accepts requests from the IPL CPU. One request per Device may be in flight
-or awaiting result collection. The kernel stages the command and its data
-in a private frame below 2 GiB and uses a dedicated ORB storage key where
-storage keys are installed.
+discovered by STORE SUBCHANNEL. Command-mode CSS accepts requests from
+the IPL CPU. One request per Device may be in flight or awaiting result
+collection. The kernel stages the channel program in a private frame
+below 2 GiB. Console payloads use the staging frame and 3390 reads use
+format-2 IDAWs to reach the DMA binding.
+
+The command-mode backend owns subchannel routing, the completion and
+DMA bindings, and quarantined transfers. Its command validator identifies
+supported devices, checks any ECKD extent grant, and resolves DMA offsets
+against the bound Region. Device capability storage and revocation use the
+same object and lineage rules as other kernel capabilities.
 
 R2 names a Device capability in all calls. Zero all unused arguments.
 
@@ -101,11 +135,56 @@ R2 names a Device capability in all calls. Zero all unused arguments.
      - MANAGE
      - Requests cancellation if a transfer is active and returns
        ``not_quiescent`` until quiescence is proven. Success releases the
-       Port binding and discards any unclaimed result.
+       Port and DMA bindings and discards any unclaimed result.
+   * - ``0x186`` device_map_dma
+     - MANAGE
+     - R3 names an initialized Region with WRITE. R4 and R5 give its
+       byte offset and length (1–65,535). R6 is direction 1
+       (device writes). R3 returns a binding token scoped to the caller's
+       CSpace. Descriptors express destination addresses as offsets from
+       the start of the binding. One binding per Device is supported.
+   * - ``0x187`` device_unmap_dma
+     - MANAGE
+     - R3 supplies the binding token. Returns ``busy`` while a request
+       uses it. Once quiescent, unmapping invalidates the token and releases
+       the Region pin.
+   * - ``0x188`` device_reset
+     - MANAGE
+     - R3–R6 are zero. Returns ``busy`` while a request is active. An
+       unquarantined Device is unchanged. Returns ``not_quiescent`` while
+       recovery is unconfirmed. Success on a quarantined transfer releases
+       its command storage and DMA pin, detaches its bindings, and discards
+       any uncollected result.
+   * - ``0x189`` device_derive_extent
+     - DUP
+     - R3 is a vacant slot in the current CSpace, R4 the rights for the
+       new Device capability, R5 the first linear track, and R6 the
+       number of tracks. Success returns the new handle in R3.
+       The child inherits the parent's revocation lineage. A scoped
+       parent can only derive an extent it contains.
 
 A completion sends a Signal with the binding's badge and bit 0 set. The
 ticket returned by submit identifies the result even if the Port binding
 has since been revoked.
+
+Cancellation uses CANCEL SUBCHANNEL for a queued start. A running
+operation drains to ending status. If the kernel cannot obtain ending
+status within its deadline, it reports unknown outcome and quarantines the
+staging frame and any DMA Region pin. This also covers Hyperion
+configurations that can publish a clear response while a device worker
+still owns the request. Late ending status is accepted only for the original
+subchannel and interruption parameter. It permits an explicit reset to issue
+CLEAR SUBCHANNEL. The kernel waits for the matching clear result and
+verifies disablement before releasing resources. The driver must bind a
+Port again and obtain a fresh DMA token before submitting another read.
+If ending status never arrives, the quarantine retains its resources.
+A subchannel whose initial routing could not be verified remains unavailable.
+
+Revoking either capability that authorized the
+binding stops further submissions and drains accepted work. Existing
+CPU mappings may be invalidated independently. A device-write pin
+excludes executable mappings of its entire Region and blocks Region
+split and merge. An idle, detached Region can be mapped executable again.
 
 Logical operation 1, SENSE ID, takes no buffer. Its result gives the number
 of bytes transferred in R3 and the first 16 bytes of the response in R4–R5,
@@ -115,9 +194,115 @@ names the source in the caller's Space and R5 gives its length. A
 successful SENSE ID must identify a supported 1052 or 3215 console before
 this operation is admitted. The result gives the byte count in R3.
 
-The console path uses a CPU copy into kernel-owned staging. Region DMA
-bindings, general CCW chains, MIDAWs, and transport-mode operations are
-future parts of the CSS implementation.
+Logical operation 3 reads one 3390 ECKD data record into a DMA binding.
+R4 points to a 24-byte big-endian descriptor and R5 equals 24. A successful
+SENSE ID must identify a supported 3390 control-unit and device pair
+before this operation is admitted.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Byte offset
+     - Field
+   * - 0
+     - 64-bit binding token
+   * - 8
+     - 64-bit byte offset from the start of the binding
+   * - 16
+     - 16-bit conventional cylinder (0–32767)
+   * - 18
+     - 8-bit head (0–14)
+   * - 19
+     - 8-bit record (1–255)
+   * - 20
+     - 16-bit byte count (1–65,535)
+   * - 22
+     - 16 reserved zero bits
+
+At discovery a Device grants whole-device authority. A derived ECKD
+extent counts conventional tracks from zero as ``cylinder * 15 + head``.
+Its length must be positive and its exclusive end may be at most 491,520.
+The range attaches to the capability and survives ordinary copy and move.
+On a scoped capability the kernel allows SENSE ID and ECKD reads within
+the extent. Scope violations return ``missing_right`` before a channel
+program starts. A scoped capability manages only its own CSpace's
+bindings and requests. Device reset requires a whole-device capability.
+
+The nucleus validates the destination against the binding, then builds
+DEFINE EXTENT for the requested track with writes inhibited, LOCATE
+RECORD, and READ DATA. On success R3 is the byte count and R4–R5 are zero.
+Operation 4 uses the same descriptor with byte 22 holding a count from
+1 through 16. Byte 23 remains zero. The read starts at the supplied
+record and covers consecutive equal-sized records on that one track.
+The final record number must fit in eight bits. The total byte count
+must fit in the DMA binding and be at most 65,535 bytes. The kernel
+builds one counted LOCATE RECORD and one chained READ DATA CCW per
+record, each with its own format-2 IDAW list. Success for a multi-record
+read requires normal ending status, the address after the final CCW, and zero
+residual. A failed chain may leave a partial result in the buffer.
+
+The userspace service owns volume policy, layout, and retries. MIDAWs
+and transport mode are future work.
+
+Read-only DASD service
+----------------------
+
+The root task launches the ``affine-dasd`` ELF in its own Space and CSpace
+and assigns it a Budget on the IPL CPU. Its startup registers R2–R6 name
+the request Port (READ), the completion Port (READ), the 3390 Device
+(READ, WRITE, MANAGE), the initialized DMA Region (WRITE), and the
+buffer length. The driver's CSpace reserves slot 4 for the detached
+reply while it waits for I/O. The client receives only a send capability
+for the request Port and a read-only mapping of the buffer. The supervisor
+retains authority to revoke the driver's grants and recover the subchannel.
+
+The userspace protocol in ``affine_zx::dasd`` uses a register Port call.
+The request words are operation 1, the packed cylinder/head/record
+address, and the byte count. The reply carries the status code, the
+transferred byte count on success, and a reserved zero word. Each
+session has one client. The next read can overwrite the buffer. The
+service waits for CSS completion before replying to a successful read.
+Operation 2 requests a multi-record read and packs the record count
+into bits 16–23 of the count word, numbered from the least significant
+bit. Bits 24–63 are reserved zero.
+
+CSS verification
+----------------
+
+``cargo xtask test --css-stress`` runs the Rust driver workload against
+a read-only 3390 fixture. It compares direct DMA into the final buffer
+with DMA into a scratch buffer followed by a guest CPU copy. Both paths
+read the same cached 4 KiB record and use the same completion mechanism.
+The reported latency is the median of nine batch means per path. The
+timing includes submit, completion and result collection. The reported
+rate is serialized record throughput on Hercules.
+The chained comparison uses the same two cached 4 KiB records and DMA
+addresses for both paths. It measures an 8 KiB pair as two independent
+submissions with two completions or one chain with one completion.
+
+The workload then delays ending status past the kernel's DMA deadline.
+It checks the terminal result, retained Pool charge, executable mapping
+exclusion and Region ownership at timeout. It repeats the Region
+checks after the matching late interrupt and verifies that CSS
+sent a single terminal notification. It then resets the Device, checks that
+the command charge and DMA pin were released and the old token was invalidated,
+and binds again to complete a new DMA read.
+
+The isolated service workload reads the fixture's volume label and a
+two-record chain through a Port from a separate client Space and
+CSpace. The driver holds a capability for track zero. The workload
+checks that duplicate grants preserve the limit, larger extents are
+rejected, foreign bindings stay intact, and out-of-extent and
+end-of-track reads fail. The CSS stress workload also verifies a
+two-record DMA write starting one byte into a Region, with guard bytes
+on both sides of the transfer. With ``--css-stress``,
+the supervisor kills a replacement driver during a delayed read.
+The client receives ``server_gone``. Destruction of the driver's CSpace
+retires the binding, and the DMA pin survives the matching late interrupt.
+The test then resets the Device, starts a fresh driver, and checks that
+its client can read again. The normal workload kills an idle driver and
+checks that CSpace teardown releases its pin. Both workloads check that
+their Pool charges are returned.
 
 zPCI profile
 ------------

@@ -5,7 +5,8 @@ use crate::{
     hal::zarch::cpu::{
         clock::TimingFacilities,
         dat::Granule,
-        user::{Context, Event},
+        facility::Facility,
+        user::{Context, Event, PortOperation},
     },
     mm::{
         dat::{Dat, Permissions, Root, SpaceRef},
@@ -16,6 +17,7 @@ use crate::{
     sync::KernelContext,
     sys::{
         budget::{BoundBudget, Budget, Error as BudgetError},
+        logging::log,
         objects::ObjectSpace,
         scheduler::Scheduler,
     },
@@ -25,9 +27,10 @@ use affine_abi::{
     object::Rights,
     status::StatusCode,
     syscall::{
-        CAP_DROP, CAP_REVOKE, FUTEX_WAIT, OBJ_CLOSE, OBJ_INFO, PORT_RECV, SIGNAL_WAIT, THREAD_EXIT,
-        THREAD_YIELD,
+        CAP_DROP, CAP_REVOKE, FUTEX_WAIT, OBJ_CLOSE, OBJ_INFO, PORT_RECV, SIGNAL_RAISE,
+        SIGNAL_WAIT, THREAD_CONFIG, THREAD_EXIT, THREAD_SET_PRIORITY, THREAD_YIELD,
     },
+    thread::InitialRegisters,
 };
 use core::{arch::global_asm, slice};
 
@@ -42,21 +45,51 @@ unsafe extern "C" {
     static scheduler_fault_end: u8;
     static scheduler_revoked_wait_start: u8;
     static scheduler_revoked_wait_end: u8;
+    static scheduler_syscall_start: u8;
+    static scheduler_syscall_end: u8;
+    static scheduler_call_start: u8;
+    static scheduler_call_end: u8;
+    static scheduler_callee_start: u8;
+    static scheduler_callee_end: u8;
 }
+
+const CALL_RESULT: u64 = 0x5052;
+const SIGNAL_BITS: u64 = 0x42;
 
 global_asm!(
     include_str!("scheduler.S"),
     yield_selector = const THREAD_YIELD,
     exit_selector = const THREAD_EXIT,
     obj_info = const OBJ_INFO,
+    signal_wait = const SIGNAL_WAIT,
+    signal_bits = const SIGNAL_BITS,
+    call_result = const CALL_RESULT,
+    preempt = const CallTest::Preempt as u64,
+    unused_entry = const CallTest::UnusedEntry as u64,
+    invalid_asn = const CallTest::InvalidAsn as u64,
+    thread_config = const THREAD_CONFIG,
+    configuration_version = const InitialRegisters::VERSION,
+    configuration_rest = const InitialRegisters::BYTES - size_of::<u64>(),
+    invalid_handle = const StatusCode::INVALID_HANDLE.raw(),
 );
 
 const ENTRY: VirtAddr = VirtAddr::new(0x0010_0000);
+const CALLEE_ENTRY: VirtAddr = VirtAddr::new(0x0020_0000);
 
 fn program_space<'a, 'ipl>(
     context: &mut KernelContext<'_>,
     frames: &'a FrameAllocator<'ipl>,
     dat: &'a Dat,
+    program: [*const u8; 2],
+) -> SpaceRef<'a, 'ipl> {
+    program_space_at(context, frames, dat, ENTRY, program)
+}
+
+fn program_space_at<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    dat: &'a Dat,
+    entry: VirtAddr,
     program: [*const u8; 2],
 ) -> SpaceRef<'a, 'ipl> {
     let [start, end] = program;
@@ -69,7 +102,7 @@ fn program_space<'a, 'ipl>(
         space
             .get_mut()
             .unwrap()
-            .map(context, ENTRY, backing, Permissions::ReadExecute)
+            .map(context, entry, backing, Permissions::ReadExecute)
             .is_ok()
     );
     space
@@ -481,4 +514,388 @@ pub fn run<'a, 'ipl>(
     );
     scheduler.destroy(context);
     assert_eq!(frames.root_usage(context).charged_bytes, baseline);
+    check_local_wakeup(context, frames, dat, &timing, budget);
+    check_priority_preemption(context, frames, dat, &timing, budget);
+    if context.cpu().facilities.has(Facility::AsnLxReuse) {
+        check_program_call(context, frames, dat, &timing, budget);
+    }
+}
+
+fn check_local_wakeup<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    dat: &'a Dat,
+    timing: &TimingFacilities,
+    budget: impl Fn(&mut KernelContext<'_>, u64, u64) -> BoundBudget<'a, 'ipl>,
+) {
+    let pool = frames.root_pool();
+    let baseline = pool.usage(context).unwrap();
+    let mut scheduler = Scheduler::new(context.cpu().logical_id, frames);
+    let (mut publisher_objects, funding) =
+        ObjectSpace::bootstrap(context, frames.root_pool(), dat, 2, 2).unwrap();
+    let signal = publisher_objects
+        .access()
+        .create_signal(
+            context,
+            funding,
+            1,
+            Rights::READ | Rights::WRITE | Rights::DUP,
+        )
+        .unwrap();
+    let read = publisher_objects
+        .access()
+        .prepare_ipc_capability(context, signal, Rights::READ)
+        .unwrap();
+    let (mut waiter_objects, _) =
+        ObjectSpace::bootstrap(context, frames.root_pool(), dat, 2, 2).unwrap();
+    let wait_handle = {
+        let mut objects = waiter_objects.access();
+        let mut slots = objects.reserve_ipc_slots([Some(1)]).unwrap();
+        let location = slots.location(0).unwrap();
+        read.lineage().set_slot(context, Some(location));
+        slots.install(&mut [Some(read)]);
+        location.handle
+    };
+    let code = syscall_space(context, frames, dat);
+    let mut launch = |context: &mut KernelContext<'_>, objects, space, priority, args| {
+        let bound = budget(context, 1_000_000_000, 1_000_000_000);
+        scheduler
+            .spawn(
+                context,
+                &pool,
+                Context::new(ENTRY, VirtAddr::new(0), args),
+                space,
+                objects,
+                priority,
+                bound,
+            )
+            .unwrap()
+    };
+    let waiter = launch(
+        context,
+        waiter_objects,
+        code.try_clone().unwrap(),
+        4,
+        [wait_handle.raw(), 0, SIGNAL_WAIT, 0, 0],
+    );
+    let publisher = launch(
+        context,
+        publisher_objects,
+        code,
+        3,
+        [signal.raw(), SIGNAL_BITS, SIGNAL_RAISE, 0, 0],
+    );
+    let peer_code = program_space(
+        context,
+        frames,
+        dat,
+        [
+            &raw const scheduler_second_start,
+            &raw const scheduler_second_end,
+        ],
+    );
+    let peer_budget = budget(context, 1_000_000_000, 1_000_000_000);
+    let peer = spawn(
+        &mut scheduler,
+        context,
+        frames,
+        dat,
+        peer_code,
+        3,
+        peer_budget,
+    );
+
+    // The raise must dispatch the higher-priority waiter at SVC return.
+    // The publisher then finishes its turn ahead of its equal-priority peer.
+    for expected in [
+        (
+            waiter,
+            Event::Port {
+                handle: wait_handle,
+                operation: PortOperation::SignalWait { deadline: 0 },
+            },
+        ),
+        (publisher, Event::Interrupted),
+        (waiter, Event::Exit(SIGNAL_BITS)),
+        (publisher, Event::Exit(0)),
+        (peer, Event::Yield),
+        (peer, Event::Exit(2)),
+    ] {
+        let dispatch = scheduler.step(context, timing).unwrap().unwrap();
+        assert_eq!((dispatch.thread, dispatch.event), expected);
+    }
+    assert!(scheduler.step(context, timing).unwrap().is_none());
+    scheduler.destroy(context);
+    assert_eq!(pool.usage(context).unwrap(), baseline);
+}
+
+fn check_priority_preemption<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    dat: &'a Dat,
+    timing: &TimingFacilities,
+    budget: impl Fn(&mut KernelContext<'_>, u64, u64) -> BoundBudget<'a, 'ipl>,
+) {
+    let pool = frames.root_pool();
+    let baseline = pool.usage(context).unwrap();
+    let mut scheduler = Scheduler::new(context.cpu().logical_id, frames);
+    let (mut controller_objects, funding) =
+        ObjectSpace::bootstrap(context, frames.root_pool(), dat, 2, 2).unwrap();
+    let (handle, identity) = {
+        let mut objects = controller_objects.access();
+        let handle = objects
+            .create_thread(context, funding, 1, Rights::MANAGE)
+            .unwrap();
+        (
+            handle,
+            objects.take_scheduler_identity(context, handle).unwrap(),
+        )
+    };
+    let code = syscall_space(context, frames, dat);
+    let peer_code = program_space(
+        context,
+        frames,
+        dat,
+        [
+            &raw const scheduler_second_start,
+            &raw const scheduler_second_end,
+        ],
+    );
+    let controller_budget = budget(context, 1_000_000_000, 1_000_000_000);
+    let controller = scheduler
+        .spawn(
+            context,
+            &pool,
+            Context::new(
+                ENTRY,
+                VirtAddr::new(0),
+                [handle.raw(), 4, THREAD_SET_PRIORITY, 0, 0],
+            ),
+            code,
+            controller_objects,
+            3,
+            controller_budget,
+        )
+        .unwrap();
+    let peer_budget = budget(context, 1_000_000_000, 1_000_000_000);
+    let peer = spawn(
+        &mut scheduler,
+        context,
+        frames,
+        dat,
+        peer_code.try_clone().unwrap(),
+        3,
+        peer_budget,
+    );
+    let (target_objects, target_funding) =
+        ObjectSpace::bootstrap(context, frames.root_pool(), dat, 1, 1).unwrap();
+    let target_budget = budget(context, 1_000_000_000, 1_000_000_000);
+    let target = scheduler
+        .spawn_with_identity(
+            context,
+            &pool,
+            Context::new(ENTRY, VirtAddr::new(0), [target_funding.raw(), 0, 0, 0, 0]),
+            peer_code,
+            target_objects,
+            Some(identity),
+            2,
+            target_budget,
+            None,
+        )
+        .unwrap();
+
+    // The newly promoted Thread preempts the controller. The controller
+    // still owns the rest of its turn ahead of the equal-priority peer.
+    for expected in [
+        (controller, Event::Interrupted),
+        (target, Event::Yield),
+        (target, Event::Exit(2)),
+        (controller, Event::Exit(0)),
+        (peer, Event::Yield),
+        (peer, Event::Exit(2)),
+    ] {
+        let dispatch = scheduler.step(context, timing).unwrap().unwrap();
+        assert_eq!((dispatch.thread, dispatch.event), expected);
+    }
+    assert!(scheduler.step(context, timing).unwrap().is_none());
+    scheduler.destroy(context);
+    assert_eq!(pool.usage(context).unwrap(), baseline);
+}
+
+fn syscall_space<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    dat: &'a Dat,
+) -> SpaceRef<'a, 'ipl> {
+    program_space(
+        context,
+        frames,
+        dat,
+        [
+            &raw const scheduler_syscall_start,
+            &raw const scheduler_syscall_end,
+        ],
+    )
+}
+
+#[repr(u64)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CallTest {
+    Wait,
+    Preempt,
+    UnusedEntry,
+    InvalidAsn,
+}
+
+fn check_program_call<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    dat: &'a Dat,
+    timing: &TimingFacilities,
+    budget: impl Fn(&mut KernelContext<'_>, u64, u64) -> BoundBudget<'a, 'ipl>,
+) {
+    let cpu = context.cpu().logical_id;
+    let pool = frames.root_pool();
+    let baseline = pool.usage(context).unwrap();
+    for case in [
+        CallTest::Wait,
+        CallTest::Preempt,
+        CallTest::UnusedEntry,
+        CallTest::InvalidAsn,
+    ] {
+        let mut scheduler = Scheduler::new(cpu, frames);
+        let caller = program_space(
+            context,
+            frames,
+            dat,
+            [
+                &raw const scheduler_call_start,
+                &raw const scheduler_call_end,
+            ],
+        );
+        let callee = program_space_at(
+            context,
+            frames,
+            dat,
+            CALLEE_ENTRY,
+            [
+                &raw const scheduler_callee_start,
+                &raw const scheduler_callee_end,
+            ],
+        );
+        let (mut objects, funding) =
+            ObjectSpace::bootstrap(context, frames.root_pool(), dat, 2, 2).unwrap();
+        let handle = objects
+            .access()
+            .create_signal(context, funding, 1, Rights::READ)
+            .unwrap();
+        let signal = objects
+            .access()
+            .signal(handle, Rights::READ)
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        let registers = Context::new(
+            ENTRY,
+            VirtAddr::new(0),
+            [handle.raw(), 0, 0, 0, case as u64],
+        );
+        let caller_budget = budget(context, 1_000_000_000, 1_000_000_000);
+        let caller_id = scheduler
+            .spawn_with_identity(
+                context,
+                &pool,
+                registers,
+                caller,
+                objects,
+                None,
+                u8::MAX,
+                caller_budget,
+                Some((&callee, CALLEE_ENTRY)),
+            )
+            .unwrap();
+        callee.close(context);
+
+        let next = |scheduler: &mut Scheduler<'a, 'ipl>, context: &mut KernelContext<'_>| {
+            for _ in 0..64 {
+                let dispatch = scheduler.step(context, timing).unwrap().unwrap();
+                if !matches!(dispatch.event, Event::Interrupted | Event::SliceExpired) {
+                    return dispatch;
+                }
+            }
+            panic!("PROGRAM CALL THREAD MADE NO PROGRESS");
+        };
+        match case {
+            CallTest::Wait => {
+                let peer_space = program_space(
+                    context,
+                    frames,
+                    dat,
+                    [
+                        &raw const scheduler_second_start,
+                        &raw const scheduler_second_end,
+                    ],
+                );
+                let peer_budget = budget(context, 1_000_000_000, 1_000_000_000);
+                let peer = spawn(
+                    &mut scheduler,
+                    context,
+                    frames,
+                    dat,
+                    peer_space,
+                    3,
+                    peer_budget,
+                );
+                let parked = next(&mut scheduler, context);
+                assert_eq!(parked.thread, caller_id);
+                assert_eq!(
+                    parked.event,
+                    Event::Port {
+                        handle,
+                        operation: PortOperation::SignalWait { deadline: 0 },
+                    }
+                );
+                let ran = next(&mut scheduler, context);
+                assert_eq!((ran.thread, ran.event), (peer, Event::Yield));
+                signal.raise(context, SIGNAL_BITS, timing);
+                let exited = next(&mut scheduler, context);
+                assert_eq!(
+                    (exited.thread, exited.event),
+                    (caller_id, Event::Exit(CALL_RESULT))
+                );
+            }
+            CallTest::Preempt => {
+                let entered = next(&mut scheduler, context);
+                assert_eq!((entered.thread, entered.event), (caller_id, Event::Yield));
+                let mut preempted = false;
+                for _ in 0..64 {
+                    let dispatch = scheduler.step(context, timing).unwrap().unwrap();
+                    assert_eq!(dispatch.thread, caller_id);
+                    if dispatch.event == Event::SliceExpired {
+                        preempted = true;
+                        break;
+                    }
+                    assert_eq!(dispatch.event, Event::Interrupted);
+                }
+                assert!(preempted, "CPU TIMER DID NOT PREEMPT THE CALLEE");
+            }
+            CallTest::UnusedEntry | CallTest::InvalidAsn => {
+                let rejected = next(&mut scheduler, context);
+                let Event::Fault(fault) = rejected.event else {
+                    panic!("INVALID LINKAGE DID NOT FAULT");
+                };
+                let expected = if case == CallTest::UnusedEntry {
+                    0x0002
+                } else {
+                    0x0021
+                };
+                assert_eq!(rejected.thread, caller_id);
+                assert_eq!(fault.interruption as u16, expected);
+            }
+        }
+        scheduler.destroy(context);
+        signal.close(context);
+        assert_eq!(pool.usage(context).unwrap(), baseline);
+    }
+    log!(AFNSYTS011I);
 }

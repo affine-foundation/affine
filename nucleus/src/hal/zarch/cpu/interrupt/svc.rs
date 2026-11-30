@@ -18,6 +18,7 @@ pub(super) extern "C" fn svc(frame: &mut InterruptFrame) {
     let lc = lowcore::current();
     let code = unsafe { ptr::addr_of!((*lc).svc_interruption_code).read_volatile() };
     let user = unsafe { UserEntry::capture(cpu, frame) };
+    let signal_deadline = cpu.signal_timers.deadline();
     let (result, event) = if code == 0 {
         let [_, selector, handle, arg0, arg1, arg2, arg3, ..] = frame.gprs;
         let call = syscall::Call {
@@ -43,6 +44,6 @@ pub(super) extern "C" fn svc(frame: &mut InterruptFrame) {
     frame.gprs[2] = u64::from(status.raw());
     frame.gprs[3..=5].copy_from_slice(&values);
     if let Some(user) = user {
-        user.finish_svc(frame, event);
+        user.finish_svc(frame, event, cpu, signal_deadline);
     }
 }

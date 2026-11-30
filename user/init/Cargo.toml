@@ -12,8 +12,13 @@ path = "src/main.rs"
 name = "affine-child"
 path = "src/bin/child.rs"
 
+[[bin]]
+name = "affine-dasd"
+path = "src/bin/dasd.rs"
+
 [features]
 ipc-benchmark = []
+css-stress = []
 
 [dependencies]
 affine-abi = { path = "../../abi" }

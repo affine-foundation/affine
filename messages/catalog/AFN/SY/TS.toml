@@ -45,3 +45,64 @@ args = [
 ]
 description = "All CPUs completed the lock and DAT stress workload and the root Pool returned to its original accounting."
 solution = ""
+
+[[message]]
+number = 5
+severity = "I"
+status = "active"
+text = "PRNO CONDITIONED OUTPUT CHECKS PASSED"
+description = "The seed and reseed buffers were filled without overwriting their guards."
+solution = ""
+
+[[message]]
+number = 6
+severity = "I"
+status = "active"
+text = "PRNO CONDITIONED OUTPUT UNAVAILABLE"
+description = "The processor does not expose PRNO function 114."
+solution = ""
+
+[[message]]
+number = 7
+severity = "I"
+status = "active"
+text = "KDSA ED25519 PARITY CHECKS PASSED"
+description = "KDSA and the strict software verifier agreed on the IPL test vectors."
+solution = ""
+
+[[message]]
+number = 8
+severity = "I"
+status = "active"
+text = "KDSA ED25519 UNAVAILABLE"
+description = "The processor does not expose KDSA function 32."
+solution = ""
+
+[[message]]
+number = 9
+severity = "I"
+status = "active"
+text = "PC-SS {gate} MEDIAN {median} NS MAX {maximum} NS"
+args = [
+    { name = "gate", ty = "u8", fmt = "dec", description = "0 for stacking PC/PR, 1 for basic PC/PTI, 2 for stacking PC/PR under scheduler dispatch." },
+    { name = "median", ty = "u64", fmt = "dec", description = "Median of the batch means." },
+    { name = "maximum", ty = "u64", fmt = "dec", description = "Maximum of the batch means." },
+]
+description = "The dedicated PC-ss fixture validated the reply in each round and measured elapsed TOD."
+solution = ""
+
+[[message]]
+number = 10
+severity = "I"
+status = "active"
+text = "PC-SS BENCHMARK FACILITIES UNAVAILABLE"
+description = "The fixture requires ASN-and-LX reuse and instruction-execution protection."
+solution = ""
+
+[[message]]
+number = 11
+severity = "I"
+status = "active"
+text = "SCHEDULED PC-SS WAIT, RETURN AND PREEMPTION VERIFIED"
+description = "A scheduled callee resumed after a Signal wait and returned with PROGRAM RETURN. A separate invocation was preempted and retired. Tests also rejected unused ETE and ASTE indices."
+solution = ""

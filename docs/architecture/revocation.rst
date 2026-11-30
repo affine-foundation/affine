@@ -24,7 +24,13 @@ threshold sources retain the lineage of the capabilities that authorized them.
 A CSS transfer retains its Device authority until completion, cancellation,
 or quarantine. A revoker requests cancellation through the IPL scheduler and
 waits for the transfer to leave the hardware path or retain its staging in
-quarantine.
+quarantine. The DMA binding also registers its Device and Region lineages.
+Revoking either unbinds the Region after the accepted transfer reaches a
+terminal state, with its Region pin retained on quarantine.
+Destroying the CSpace also retires its CSS bindings and requests. An idle
+DMA binding releases its pin during teardown. An accepted request keeps
+its command storage and DMA pin until completion, cancellation, or
+quarantine. The kernel discards the departing CSpace's uncollected results.
 Parked Port, Signal and futex operations retain it through completion
 or cancellation. A received or detached reply retains the receive
 authority through reply or abandonment.

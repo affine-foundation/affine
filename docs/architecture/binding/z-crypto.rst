@@ -52,6 +52,12 @@ domain. Native HMAC is part of MSA extension 11. ``[PoP]``
 Hardware and software comparison
 --------------------------------
 
+Run ``cargo xtask test --root-authentication`` to exercise signed IPL and
+rejection through the production image loader. The test generates an
+ephemeral Ed25519 key using OpenSSL. The nucleus IPL tests exercise the
+PRNO conditioned and KDSA query paths and compare KDSA with strict software
+verification when function 32 is available.
+
 Exercise a signed root image, the same image with one signed byte
 changed, an unsigned image in a verified profile, and invalid key and
 signature encodings. Compare the same cases on both verification

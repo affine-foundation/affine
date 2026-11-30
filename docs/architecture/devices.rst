@@ -1,8 +1,12 @@
 Devices
 =======
 
-The kernel exposes safe device operations. It builds all hardware command
-programs itself. Userspace never submits a raw hardware program.
+The kernel owns device authority, interrupt routing, and DMA lifetime.
+Each hardware binding defines its submission interface and how it
+confines device access to authorized memory. In mediated command-mode CSS
+the kernel builds the channel program from a logical descriptor. A profile
+with hardware-enforced DMA translation can give a userspace driver access
+to native queues once the kernel can also revoke access and fence the device.
 
 Binding
 -------
@@ -22,6 +26,11 @@ device-visible address and a binding. It is always bounded by the Region view.
 A device that cannot be bounded (it can address memory outside the binding) is
 rejected for untrusted drivers and ``unsupported`` is returned.
 
+For mediated CSS, a device-visible address is a binding token and a
+byte offset. The nucleus resolves it into channel addresses when it
+builds the program. A zPCI binding can instead return an address in a
+per-function DMA address space.
+
 **DEV-4.** A DMA binding pins its pages. Pinning follows INV-4 for CPU-side
 changes and the Transfer rules below for device-side changes.
 
@@ -31,9 +40,11 @@ device-write binding cannot also be executable.
 Transfers
 ---------
 
-``device_submit(device, descriptor)`` copies and validates a *logical*
-descriptor, creates a Transfer that pins the pages, and completes through the
-bound Port.
+For mediated I/O, ``device_submit(device, descriptor)`` copies and
+validates a *logical* descriptor, creates a Transfer that retains its DMA
+pins, and completes through the bound Port. For native queues, the
+hardware binding must keep the backing pinned for the entire interval
+in which the adapter can access it.
 
 **XFR-1.** States: ``accepted``, ``running``, then one of the terminal states.
 Failure goes through ``fencing`` and may end in ``quarantined``.
@@ -43,8 +54,9 @@ Failure goes through ``fencing`` and may end in ``quarantined``.
 a proven memory-safe fence. It never claims that earlier external effects were
 rolled back.
 
-**XFR-3.** A ``quarantined`` Transfer never releases its pins. The memory is
-held until the device is reset or the machine restarts.
+**XFR-3.** A ``quarantined`` Transfer holds its pins until device recovery
+verifies quiescence or the machine restarts. The hardware binding defines
+which status permits recovery and how the reset is scoped.
 
 **XFR-4.** ``transfer_cancel`` requests cancellation and returns immediately.
 The terminal result arrives on the Port.

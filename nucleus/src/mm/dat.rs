@@ -298,7 +298,7 @@ impl Dat {
     ) -> Option<Mapping> {
         self.direct_map.with(context, |_, _| {
             self.lookup(self.home_table(), address)
-                .map(|slot| slot.mapping(address, self.iep))
+                .map(|slot| slot.mapping(address, !self.iep || slot.entry.executable()))
         })
     }
 
@@ -696,13 +696,13 @@ struct Slot {
 }
 
 impl Slot {
-    fn mapping(self, address: VirtAddr, iep: bool) -> Mapping {
+    fn mapping(self, address: VirtAddr, executable: bool) -> Mapping {
         Mapping {
             base: VirtAddr::new(address.get() & !(self.granule.bytes() - 1)),
             physical: self.entry.physical(self.granule),
             granule: self.granule,
             writable: self.entry.writable(),
-            executable: !iep || self.entry.executable(),
+            executable,
         }
     }
 }
@@ -876,10 +876,11 @@ impl<'a, 'ipl> SpaceOwner<'a, 'ipl> {
     }
 
     pub fn translate(&self, context: &mut KernelContext<'_>, address: VirtAddr) -> Option<Mapping> {
-        let space = self.0.get();
-        space
-            .edit
-            .with(context, |_, _| space.lookup_mapping(address))
+        self.0.get().mapping(context, address)
+    }
+
+    pub(crate) fn has_execute_protection(&self) -> bool {
+        self.0.get().has_execute_protection()
     }
 
     #[cfg(feature = "ipl-tests")]
@@ -986,9 +987,9 @@ impl<'a, 'ipl> SpaceOwner<'a, 'ipl> {
                 self.mapping_authority(lineage, address),
                 permissions,
                 |held, retained, seal| {
-                    space.check_leaf(held, address, Granule::Page, permissions)?;
+                    space.check_leaf(held, address, Granule::Page)?;
                     let physical = owner.get().physical();
-                    if seal {
+                    if seal && space.dat.iep {
                         space.dat.seal_direct(space.frames, held, physical)?;
                     }
                     let replacement =
@@ -1156,11 +1157,23 @@ pub struct AddressSpace<'a, 'ipl> {
 }
 
 impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
-    fn asce(&self) -> Asce {
+    pub(crate) fn asce(&self) -> Asce {
         self.root
             .level
             .asce(self.root.origin)
             .with_private_space_ctl(true)
+    }
+
+    pub(crate) fn mapping(
+        &self,
+        context: &mut KernelContext<'_>,
+        address: VirtAddr,
+    ) -> Option<Mapping> {
+        self.edit.with(context, |_, _| self.lookup_mapping(address))
+    }
+
+    pub(crate) fn has_execute_protection(&self) -> bool {
+        self.dat.iep
     }
 
     /// Copy from this space into a kernel buffer. On a fault, `copied`
@@ -1257,6 +1270,19 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         context: &mut KernelContext<'_>,
         operation: impl FnOnce() -> R,
     ) -> Result<R, DatError> {
+        self.record_execution(context)?;
+        // The borrow pins the root. A writer can detach leaves only after
+        // draining the affected hardware translations.
+        Ok(irq::with_disabled(|| {
+            let restore = RestorePrimary(unsafe { Cr1::read() });
+            unsafe { Cr1::from(self.asce()).write() };
+            let value = operation();
+            drop(restore);
+            value
+        }))
+    }
+
+    pub(crate) fn record_execution(&self, context: &KernelContext<'_>) -> Result<(), DatError> {
         if (self.segment_leaves != 0 && !context.cpu().facilities.has(Facility::Edat1))
             || (self.region_leaves != 0 && !context.cpu().facilities.has(Facility::Edat2))
         {
@@ -1270,17 +1296,8 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         {
             return Err(DatError::ExecuteProtectionUnavailable);
         }
-        // The local CR1 change is scoped to ordinary supervisor execution
-        // in home space. The borrow pins the root. A writer can detach
-        // leaves only after draining the affected hardware translations.
         self.history.record(context.cpu().logical_id);
-        Ok(irq::with_disabled(|| {
-            let restore = RestorePrimary(unsafe { Cr1::read() });
-            unsafe { Cr1::from(self.asce()).write() };
-            let value = operation();
-            drop(restore);
-            value
-        }))
+        Ok(())
     }
 
     fn check_leaf<const HELD: u8>(
@@ -1288,7 +1305,6 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         context: &KernelContext<'_, HELD>,
         address: VirtAddr,
         granule: Granule,
-        permissions: Permissions,
     ) -> Result<(), DatError> {
         self.check_address(address, granule)?;
         let facilities = &context.cpu().facilities;
@@ -1298,9 +1314,6 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
             Granule::Region => !self.dat.edat || !facilities.has(Facility::Edat2),
         } {
             return Err(DatError::UnsupportedGranule);
-        }
-        if permissions != Permissions::ReadExecute && !self.dat.iep {
-            return Err(DatError::ExecuteProtectionUnavailable);
         }
         Ok(())
     }
@@ -1321,7 +1334,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
     fn lookup_mapping(&self, address: VirtAddr) -> Option<Mapping> {
         self.dat
             .lookup(self.root, address)
-            .map(|slot| slot.mapping(address, self.dat.iep))
+            .map(|slot| slot.mapping(address, self.is_executable(slot.entry)))
     }
 
     pub fn map(
@@ -1485,7 +1498,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         region: &mut Option<RegionMapping<'a, 'ipl>>,
         seal_direct: bool,
     ) -> Result<(), DatError> {
-        self.check_leaf(context, address, granule, rights)?;
+        self.check_leaf(context, address, granule)?;
         let target = granule.level();
         let mut parent = self.root;
         loop {
@@ -1518,7 +1531,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
                 branch[count] = child;
                 bottom = child;
             }
-            if seal_direct {
+            if seal_direct && self.dat.iep {
                 self.dat.seal_direct(self.frames, context, physical)?;
             }
             Ok(())
@@ -1579,17 +1592,17 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         let scope = self.invalidation_scope(context);
         let base = slot.entry.physical(slot.granule);
         let replacement = slot.table.level.leaf(base, permissions, self.dat.iep);
-        self.check_leaf(context, address, slot.granule, permissions)?;
+        self.check_leaf(context, address, slot.granule)?;
         if replacement == slot.entry {
             return Ok(());
         }
         let backing = physical_range(base, slot.granule.bytes())?;
         let was_executable = self.is_executable(slot.entry);
-        if permissions == Permissions::ReadExecute && !was_executable {
+        if self.dat.iep && permissions == Permissions::ReadExecute && !was_executable {
             self.dat.seal_direct(self.frames, context, backing)?;
         }
         self.invalidate(context, slot, address, scope);
-        if was_executable && permissions != Permissions::ReadExecute {
+        if self.dat.iep && was_executable && permissions != Permissions::ReadExecute {
             self.dat.open_direct(self.frames, context, backing);
         }
         self.dat.store(slot.table, slot.index, replacement);
@@ -1616,9 +1629,9 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
             if !others.permits(permissions) {
                 return Err(DatError::MappingPermissions);
             }
-            self.check_leaf(held, address, slot.granule, permissions)?;
+            self.check_leaf(held, address, slot.granule)?;
             let next = others.with(permissions).ok_or(DatError::MappingLimit)?;
-            if next.executable() && !aliases.executable() {
+            if self.dat.iep && next.executable() && !aliases.executable() {
                 self.dat.seal_direct(self.frames, held, physical)?;
             }
             let leaf = |rights| {
@@ -1643,7 +1656,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
             // CSPG keeps the entry valid and drains old accesses before return.
             self.dat
                 .replace_attached(slot.table, slot.index, expected, leaf(permissions), address);
-            if aliases.executable() && !next.executable() {
+            if self.dat.iep && aliases.executable() && !next.executable() {
                 self.dat.open_direct(self.frames, held, physical);
             }
             *aliases = next;
@@ -1675,7 +1688,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         let base = slot.entry.physical(slot.granule);
         let physical = physical_range(base, slot.granule.bytes())?;
         self.invalidate(context, slot, address, scope);
-        if self.is_executable(slot.entry) {
+        if self.dat.iep && self.is_executable(slot.entry) {
             self.dat.open_direct(self.frames, context, physical);
         }
         match slot.granule {
@@ -1725,7 +1738,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         let region = mapping.owner.get();
         region.mappings.with(context, |aliases, held| {
             let next = aliases.without(permissions);
-            if aliases.executable() && !next.executable() {
+            if self.dat.iep && aliases.executable() && !next.executable() {
                 self.dat.open_direct(self.frames, held, mapping.physical);
             }
             *aliases = next;
@@ -1891,7 +1904,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
                         PoolId::Root,
                     )
                 };
-                if self.is_executable(entry) {
+                if self.dat.iep && self.is_executable(slot.entry) {
                     self.dat.open_direct(self.frames, context, run.physical());
                 }
                 unsafe { run.release(context) };

@@ -40,6 +40,15 @@ pub struct TestArgs {
     /// Validate a supplied ZXF.INIT ELF in place of running the built-in root workload
     #[arg(long, value_name = "ELF")]
     pub root_image: Option<PathBuf>,
+    /// Run the staged/direct CSS comparison and force a late 3390 completion
+    #[arg(long, conflicts_with = "root_image")]
+    pub css_stress: bool,
+    /// Measure Port IPC, both PC-ss round trips and ART versus mapped reads
+    #[arg(long, conflicts_with_all = ["root_image", "css_stress", "root_authentication"])]
+    pub ipc_benchmark: bool,
+    /// Exercise verified IPL with signed, tampered and unsigned root images
+    #[arg(long, conflicts_with_all = ["root_image", "css_stress"])]
+    pub root_authentication: bool,
 }
 
 #[derive(Subcommand)]

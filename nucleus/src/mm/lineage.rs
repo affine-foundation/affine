@@ -86,6 +86,7 @@ pub(crate) enum PublishedUse {
     Signal(PublishedSignal, SignalUseKind),
     FaultPort(PublishedThread),
     DeviceTransfer(NonNull<()>),
+    DeviceDma(NonNull<()>),
     Mapping(PublishedSpace, VirtAddr),
     Reply(
         NonNull<()>,
@@ -107,6 +108,7 @@ pub(super) enum UseOwner<'a, 'ipl> {
     Signal(SignalRef<'a, 'ipl>, SignalUseKind),
     FaultPort(ThreadRef<'a, 'ipl>),
     DeviceTransfer(crate::sys::device::DeviceRef<'a, 'ipl>),
+    DeviceDma(crate::sys::device::DeviceRef<'a, 'ipl>),
     Mapping(super::dat::SpaceRef<'a, 'ipl>, VirtAddr),
     Reply(crate::sys::port::PortRef<'a, 'ipl>, usize),
     PortWait(crate::sys::port::PortRef<'a, 'ipl>, usize),
@@ -968,6 +970,11 @@ impl<'a, 'ipl> Lineage<'a, 'ipl> {
             UseOwner::FaultPort(thread) => {
                 let detached = thread.get().revoke_fault_port(context, descendant);
                 crate::sys::objects::close_thread(context, thread);
+                detached
+            }
+            UseOwner::DeviceDma(device) => {
+                let detached = crate::sys::device::revoke_dma(&device, context, descendant);
+                crate::sys::device::release(device, context);
                 detached
             }
             UseOwner::DeviceTransfer(device) => {

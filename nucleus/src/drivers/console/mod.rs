@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
-use crate::hal::zarch::cpu::diag;
+use crate::hal::zarch::cpu::{diag, sclp};
 use crate::libk::charconv;
 use crate::mm::boot::PAGE_SIZE;
 
@@ -17,11 +17,15 @@ const _: () = assert!(
         && (PAGE_SIZE as usize).is_multiple_of(align_of::<CommandBuffer>())
 );
 
-/// Write an ASCII record to the emergency DIAG 8 console.
-///
-/// The fixed buffer supports the panic and IPL paths without allocation or
-/// a lock. Its alignment keeps the command within a single DAT page.
+/// Write an ASCII record to the configured console.
 pub fn write_ascii(ascii: &[u8]) {
+    if !sclp::write_ascii(ascii) {
+        write_emergency_ascii(ascii);
+    }
+}
+
+/// The DIAG 8 buffer fits within one DAT page and needs no lock.
+pub(crate) fn write_emergency_ascii(ascii: &[u8]) {
     let mut command = CommandBuffer([0; MAX_COMMAND_LEN]);
     command.0[..PREFIX.len()].copy_from_slice(PREFIX);
     let payload = &ascii[..ascii.len().min(MAX_RECORD_LEN)];

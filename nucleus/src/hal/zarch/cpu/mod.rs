@@ -1,5 +1,7 @@
 pub mod art;
 pub mod clock;
+#[cfg(feature = "ipl-tests")]
+pub(crate) mod cpacf;
 pub(crate) mod crash;
 pub mod ctlreg;
 pub mod dat;
@@ -11,15 +13,17 @@ pub mod inventory;
 pub(crate) mod ipi;
 pub mod irq;
 mod lowcore;
+pub(crate) mod program_call;
 pub(crate) mod program_fault;
 pub mod psw;
 pub(crate) use lowcore::{crash_record_saved, save_crash_record};
 pub mod percpu;
+pub mod sclp;
 pub mod sigp;
 pub(crate) mod spin;
+pub(in crate::hal::zarch) mod storage_key;
 pub mod translate;
 pub mod types;
-pub(in crate::hal::zarch) mod storage_key;
 pub mod uaccess;
 pub(crate) mod user;
 

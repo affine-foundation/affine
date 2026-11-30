@@ -21,8 +21,9 @@ Sections
 * :doc:`z-windows` -- how windows (``WIN-*``) are done, using access-register
   translation.
 * :doc:`z-time-copy` -- CPU timer budgets, user-memory copies, vector state.
-* :doc:`z-io` -- channel subsystem and the zPCI profile.
+* :doc:`z-io` -- guest-visible I/O interfaces and the mediated CSS ABI.
 * :doc:`z-entry-boot` -- the syscall register ABI, kernel modes, IPL.
+* :doc:`z-sclp` -- SCLP firmware commands, SCCBs, service signals and line mode.
 * :doc:`z-crypto` -- CPACF discovery, verification, entropy and service cryptography.
 * :doc:`z-diagnostics` -- terminal crash records and emulator decoding.
 

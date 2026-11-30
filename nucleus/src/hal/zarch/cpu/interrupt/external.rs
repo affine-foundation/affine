@@ -6,7 +6,7 @@ use crate::hal::zarch::cpu::{
     clock::timer::TimerInterrupt,
     interrupt::wait,
     inventory::CpuAddress,
-    ipi, lowcore,
+    ipi, lowcore, sclp,
     user::{Event, UserEntry},
 };
 use crate::sys::panic::terminate;
@@ -15,6 +15,7 @@ use core::ptr;
 
 enum ExternalInterruption {
     Call(CpuAddress),
+    ServiceSignal(u32),
     Timer(TimerInterrupt),
     Unsupported(u16),
 }
@@ -28,6 +29,11 @@ impl ExternalInterruption {
         match code {
             TimerInterrupt::CLOCK_COMPARATOR_CODE => Self::Timer(TimerInterrupt::ClockComparator),
             TimerInterrupt::CPU_TIMER_CODE => Self::Timer(TimerInterrupt::CpuTimer),
+            sclp::SERVICE_SIGNAL_CODE => {
+                let parameter =
+                    unsafe { ptr::addr_of!((*lc).external_int_parameter).read_volatile() };
+                Self::ServiceSignal(parameter)
+            }
             Self::EXTERNAL_CALL => {
                 let sender = unsafe { ptr::addr_of!((*lc).cpu_addr).read_volatile() };
                 Self::Call(CpuAddress::new(sender))
@@ -40,6 +46,10 @@ impl ExternalInterruption {
         match self {
             Self::Call(sender) => {
                 ipi::handle_external_call(context, sender);
+                false
+            }
+            Self::ServiceSignal(parameter) => {
+                sclp::handle_service_signal(parameter);
                 false
             }
             Self::Timer(source) => source.handle(context),

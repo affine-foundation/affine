@@ -1547,12 +1547,39 @@ fn call(selector: u64, handle: u64, args: [u64; 4], other_svc: bool) -> [u64; 4]
     initial.gprs[2] = handle;
     initial.gprs[3..=6].copy_from_slice(&args);
     // R15 deliberately names no user mapping. Entry must use its kernel stack.
+    let returned = enter(&initial, code_address(saved));
+    assert_eq!(returned.psw.mask, initial.psw.mask);
+    assert_eq!(returned.access_regs, initial.access_regs);
+    assert_eq!(returned.gprs[..2], initial.gprs[..2]);
+    assert_eq!(returned.gprs[6..], initial.gprs[6..]);
+    [
+        returned.gprs[2],
+        returned.gprs[3],
+        returned.gprs[4],
+        returned.gprs[5],
+    ]
+}
+
+/// Run a problem-state fixture with its primary address space installed.
+pub(crate) fn run_program(entry: u64, gprs: [u64; 16], saved_address: u64) -> [u64; 16] {
+    let initial = InterruptFrame {
+        psw: ZPsw {
+            mask: USER_PSW,
+            address: entry,
+        },
+        gprs,
+        access_regs: [0; 16],
+    };
+    enter(&initial, saved_address).gprs
+}
+
+fn enter(initial: &InterruptFrame, saved_address: u64) -> InterruptFrame {
     let mut run = Run {
         supervisor: SupervisorState {
             stack: 0,
             access_regs: [0; 16],
         },
-        saved_address: code_address(saved),
+        saved_address,
         returned: None,
     };
     let run_ptr = &raw mut run;
@@ -1568,20 +1595,11 @@ fn call(selector: u64, handle: u64, args: [u64; 4], other_svc: bool) -> [u64; 4]
     // The BSP owns this run, with external and I/O interrupts masked and
     // CR1 scoped to its RX test program. Assembly records the continuation
     // before loading the problem-state PSW.
-    unsafe { ipl_enter_user(&initial, &raw mut (*run_ptr).supervisor) };
+    unsafe { ipl_enter_user(initial, &raw mut (*run_ptr).supervisor) };
 
     let returned = run.returned.unwrap();
     assert!(RUN.load(Ordering::Relaxed).is_null());
-    assert_eq!(returned.psw.mask, initial.psw.mask);
-    assert_eq!(returned.access_regs, initial.access_regs);
-    assert_eq!(returned.gprs[..2], initial.gprs[..2]);
-    assert_eq!(returned.gprs[6..], initial.gprs[6..]);
-    [
-        returned.gprs[2],
-        returned.gprs[3],
-        returned.gprs[4],
-        returned.gprs[5],
-    ]
+    returned
 }
 
 pub(super) fn complete(frame: &mut InterruptFrame, code: u16) -> bool {

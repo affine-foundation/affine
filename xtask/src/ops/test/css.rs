@@ -1,0 +1,259 @@
+use anyhow::{Context, Result, ensure};
+use std::{io::Write, process::ChildStdin};
+
+const BENCH_READY: &str = "/ZXF.INIT CSS BENCH READY";
+const TIMEOUT_READY: &str = "/ZXF.INIT CSS TIMEOUT READY";
+const QUARANTINE_VERIFIED: &str = "/ZXF.INIT CSS QUARANTINE VERIFIED";
+const RESET_VERIFIED: &str = "/ZXF.INIT CSS RESET VERIFIED";
+const CRASH_READY: &str = "/ZXF.INIT DASD DRIVER CRASH READY";
+const DRIVER_KILLED: &str = "/ZXF.INIT DASD DRIVER KILLED";
+const PIN_VERIFIED: &str = "/ZXF.INIT DASD CRASH PIN VERIFIED";
+const RESTART_VERIFIED: &str = "/ZXF.INIT DASD DRIVER RESTART VERIFIED";
+const CLEAR: &str = "0:0110 CHAN: clear subchannel";
+const CLEAR_COMPLETE: &str = "0:0110 CHAN: clear completed";
+const IO_DELAY_US: u32 = 1_250_000;
+
+#[derive(Default, Eq, PartialEq)]
+pub(super) enum Stress {
+    #[default]
+    Preparing,
+    Benchmarking,
+    Delaying,
+    Recovering,
+    DriverDelaying,
+    DriverRestarting,
+}
+
+impl Stress {
+    pub(super) fn advance(&mut self, console: &str, input: &mut ChildStdin) -> Result<()> {
+        match self {
+            Self::Preparing if console.lines().any(|line| line.ends_with(BENCH_READY)) => {
+                writeln!(input, "t-0110")?;
+                *self = Self::Benchmarking;
+            }
+            Self::Benchmarking if console.lines().any(|line| line.ends_with(TIMEOUT_READY)) => {
+                writeln!(input, "t+0110 (06)\niodelay {IO_DELAY_US}\niodelay")?;
+                *self = Self::Delaying;
+            }
+            Self::Delaying
+                if console.split_once(TIMEOUT_READY).is_some_and(|(_, tail)| {
+                    tail.lines()
+                        .any(|line| line.contains("AFNHLIO005E") && line.contains(" OP 14 FAILED "))
+                }) =>
+            {
+                // The delayed worker is already sleeping. Restore normal
+                // timing for the replacement request.
+                writeln!(input, "iodelay 0")?;
+                *self = Self::Recovering;
+            }
+            Self::Recovering if console.lines().any(|line| line.ends_with(CRASH_READY)) => {
+                writeln!(input, "iodelay {IO_DELAY_US}\niodelay")?;
+                *self = Self::DriverDelaying;
+            }
+            Self::DriverDelaying
+                if console.split_once(DRIVER_KILLED).is_some_and(|(_, tail)| {
+                    tail.lines()
+                        .any(|line| line.contains("AFNHLIO005E") && line.contains(" OP 14 FAILED "))
+                }) =>
+            {
+                writeln!(input, "iodelay 0")?;
+                *self = Self::DriverRestarting;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify(&self, console: &str) -> Result<()> {
+        let after_ready = |marker| {
+            console
+                .split_once(marker)
+                .map(|(_, tail)| tail)
+                .context("missing CSS stress marker")
+        };
+        let bench = after_ready(BENCH_READY)?;
+        let (before, bench) = bench
+            .split_once("/ZXF.INIT CSS BENCH 4096 B 576 OPS EACH ")
+            .context("missing timing results for the CSS benchmark")?;
+        ensure!(
+            before
+                .lines()
+                .any(|line| line.contains("CCW trace for 0:0110 set to OFF"))
+                && !before.contains("0:0110 CHAN: idaw "),
+            "3390 CCW tracing was active during the benchmark"
+        );
+        let (direct, staged) = timings(bench, "DIRECT", "STAGED")?;
+        let (bench, _) = bench
+            .split_once(TIMEOUT_READY)
+            .context("missing timeout marker after benchmarks")?;
+        ensure!(
+            !bench.contains("0:0110 CHAN: idaw "),
+            "3390 CCW trace was active during the chain benchmark"
+        );
+        let (_, chain) = bench
+            .split_once("/ZXF.INIT CSS CHAIN BENCH 8192 B 576 PAIRS EACH ")
+            .context("missing timing results for the CSS chain benchmark")?;
+        let (separate, chained) = timings(chain, "SEPARATE", "CHAINED")?;
+
+        let timeout = after_ready(TIMEOUT_READY)?;
+        let (before, timeout) = timeout
+            .split_once("AFNHLIO005E")
+            .context("no CSS timeout diagnostic after the delay was armed")?;
+        ensure!(
+            before
+                .lines()
+                .any(|line| line.contains("0:0110 CHAN: idaw ") && line.contains(", len 1000=>")),
+            "3390 did not transfer the DMA record before timeout"
+        );
+        let parameter = before
+            .lines()
+            .find_map(|line| {
+                let (_, rest) = line.split_once("0:0110 CHAN: ORB: IntP:")?;
+                rest.split_ascii_whitespace().next()
+            })
+            .context("no 3390 request after the timeout marker")?;
+        ensure!(
+            before
+                .lines()
+                .any(|line| line.contains("IODELAY") && line.ends_with(&IO_DELAY_US.to_string())),
+            "Hercules did not confirm the CSS fault-injection delay"
+        );
+        let (late, recovery) = timeout
+            .split_once(QUARANTINE_VERIFIED)
+            .context("guest did not confirm that DMA remained pinned")?;
+        let matching_irq = |line: &str| {
+            line.contains("I/O interrupt code ") && line.contains(&format!(" parm {parameter} "))
+        };
+        ensure!(
+            late.lines()
+                .next()
+                .is_some_and(|line| line.contains(" OP 14 FAILED "))
+                && late.lines().any(matching_irq),
+            "Hercules did not deliver matching late status after the DMA timeout"
+        );
+        ensure!(
+            !before.contains(CLEAR) && !late.contains(CLEAR),
+            "the kernel cleared the subchannel before DMA retention was verified"
+        );
+        let (recovery, _) = recovery
+            .split_once(RESET_VERIFIED)
+            .context("guest did not verify reset and a new DMA request")?;
+        let (_, recovery) = recovery
+            .split_once(CLEAR)
+            .context("the kernel did not issue a scoped clear")?;
+        let (_, recovery) = recovery
+            .split_once(CLEAR_COMPLETE)
+            .context("Hercules did not complete the scoped clear")?;
+        ensure!(
+            recovery.lines().any(matching_irq),
+            "Hercules did not deliver matching clear status"
+        );
+        self.verify_driver_crash(console)?;
+        println!("3390 cached 4096-byte reads, median batch mean over 576 operations per path");
+        let mib_per_second = |ns: u64| 1_000_000_000_f64 / (256.0 * ns as f64);
+        println!(
+            "  Direct DMA           {direct} ns/record, {:.2} MiB/s",
+            mib_per_second(direct)
+        );
+        println!(
+            "  Staged + guest copy  {staged} ns/record, {:.2} MiB/s",
+            mib_per_second(staged)
+        );
+        println!("3390 cached 8192-byte pairs, median batch mean over 576 pairs per path");
+        for (name, ns) in [("Two requests", separate), ("One chain", chained)] {
+            println!(
+                "  {name:20} {ns} ns/pair, {:.2} MiB/s",
+                2.0 * mib_per_second(ns)
+            );
+        }
+        println!(
+            "DMA quarantine held after late completion. Device reset released it and a new DMA read succeeded."
+        );
+        println!(
+            "The isolated DASD client's call ended with SERVER_GONE. DMA stayed pinned until reset and a new driver completed the read."
+        );
+        Ok(())
+    }
+
+    fn verify_driver_crash(&self, console: &str) -> Result<()> {
+        let (_, crash) = console
+            .split_once(CRASH_READY)
+            .context("missing DASD crash setup")?;
+        let (running, crash) = crash
+            .split_once(DRIVER_KILLED)
+            .context("missing DASD driver kill")?;
+        let parameter = running
+            .lines()
+            .find_map(|line| {
+                line.split_once("0:0110 CHAN: ORB: IntP:")?
+                    .1
+                    .split_ascii_whitespace()
+                    .next()
+            })
+            .context("no 3390 request before the driver was killed")?;
+        let parameter = format!(" parm {parameter} ");
+        let ending = |line: &str| line.contains("I/O interrupt code ") && line.contains(&parameter);
+        ensure!(
+            running
+                .lines()
+                .any(|line| line.contains("IODELAY") && line.ends_with(&IO_DELAY_US.to_string()))
+                && running.lines().any(
+                    |line| line.contains("0:0110 CHAN: idaw ") && line.contains(", len 0050=>")
+                )
+                && !running.lines().any(ending),
+            "the DASD driver was killed outside the delayed read"
+        );
+        let (retained, recovery) = crash
+            .split_once(PIN_VERIFIED)
+            .context("guest did not verify the DMA pin after the driver died")?;
+        let (before_timeout, late) = retained
+            .split_once(" OP 14 FAILED ")
+            .context("no timeout after the DASD driver died")?;
+        ensure!(
+            !before_timeout.lines().any(ending)
+                && late.lines().any(ending)
+                && !retained.contains(CLEAR),
+            "the DASD driver recovery did not wait for late ending status"
+        );
+        let (reset, _) = recovery
+            .split_once(RESTART_VERIFIED)
+            .context("the replacement DASD driver did not finish the read")?;
+        let (_, cleared) = reset
+            .split_once(CLEAR_COMPLETE)
+            .context("no clear after DASD driver death")?;
+        ensure!(
+            cleared.lines().any(ending),
+            "no matching clear IRQ after DASD driver death"
+        );
+        Ok(())
+    }
+}
+
+fn timings(output: &str, first: &str, second: &str) -> Result<(u64, u64)> {
+    let line = output
+        .lines()
+        .next()
+        .context("missing CSS benchmark result line")?;
+    let mut words = line.split_ascii_whitespace();
+    let mut parse = |name| -> Result<u64> {
+        ensure!(
+            words.next() == Some(name),
+            "missing CSS benchmark measurement"
+        );
+        let value = words
+            .next()
+            .context("missing CSS benchmark timing")?
+            .parse()?;
+        ensure!(
+            value > 0 && words.next() == Some("NS"),
+            "invalid CSS benchmark timing"
+        );
+        Ok(value)
+    };
+    let result = (parse(first)?, parse(second)?);
+    ensure!(
+        words.next().is_none(),
+        "extra words on CSS benchmark result line"
+    );
+    Ok(result)
+}

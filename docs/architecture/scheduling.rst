@@ -104,16 +104,20 @@ stack and returns to the dispatcher before a Thread switch. Program entry
 uses the CPU's emergency stack unless already on a kernel entry stack.
 
 Dispatch caps the CPU timer at the remaining quota, the remaining 2 ms
-turn, the end of the current Budget window and the next queued
-replenishment. The scheduler charges the difference between the
-programmed timer and the timer observed on return. The charge includes
-dispatch overhead and SVC work. A long SVC can defer preemption until its
-return. Excess consumption reduces later windows. An exhausted Thread
-is held in an intrusive red-black tree keyed by its next eligible time.
+turn, the end of the current Budget window and the next scheduler
+deadline. Idle waits and running slices use the same deadlines for Budget
+replenishment, Port waits, Signal timers and device timeouts. The scheduler
+charges the difference between the programmed timer and the timer observed
+on return, including dispatch overhead and SVC work. A long SVC can defer
+preemption until its return. Excess consumption reduces later windows. An
+exhausted Thread is held in an intrusive red-black tree keyed by its next
+eligible time.
 Insertion and removal take logarithmic time and use a link embedded in the
 Thread. An idle CPU waits on a relative timer and checks the monotonic clock
 on delivery. After making due Threads runnable, the scheduler refreshes its
-time sample before setting another slice.
+time sample before setting another slice. Starting, resuming or reprioritizing
+another Thread leaves the caller's remaining turn available. The highest
+eligible priority still determines who runs next.
 
 An unhandled program interruption stops only the owning Thread and
 retains its interruption code and saved PSW address. User ``thread_yield``

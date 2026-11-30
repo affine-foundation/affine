@@ -166,7 +166,7 @@ pub(crate) unsafe fn start(ipl: IplState<'static>) -> ! {
                     log!(AFNSYEX015I, thread);
                     dispatch(context, scheduler);
                 } else {
-                    log!(AFNSYEX012E);
+
                 }
             }
         });
@@ -405,6 +405,7 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
                             Some(identity),
                             PRIORITY,
                             budget,
+                            None,
                         )
                         .map_err(|error| error.record())
                 }

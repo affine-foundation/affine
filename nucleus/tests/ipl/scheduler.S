@@ -94,4 +94,109 @@ scheduler_revoked_wait_start:
     .short  0
 scheduler_revoked_wait_end:
 
+    .globl scheduler_syscall_start
+    .globl scheduler_syscall_end
+scheduler_syscall_start:
+    lgr     %r1,%r4
+    lghi    %r4,0
+    lghi    %r5,0
+    lghi    %r6,0
+    svc     0
+    ltgr    %r2,%r2
+    jnz     .Lsyscall_failed
+    lghi    %r1,{exit_selector}
+    svc     0
+.Lsyscall_failed:
+    .short  0
+scheduler_syscall_end:
+
+    .globl scheduler_call_start
+    .globl scheduler_call_end
+scheduler_call_start:
+    cghi    %r6,{unused_entry}
+    je      .Lunused_entry
+    cghi    %r6,{invalid_asn}
+    je      .Linvalid_asn
+    lghi    %r7,17
+    pc      0
+    cghi    %r0,{call_result}
+    jne     .Lcall_failed
+    cghi    %r7,17
+    jne     .Lcall_failed
+    lghi    %r1,{exit_selector}
+    lghi    %r2,0
+    lgr     %r3,%r0
+    lghi    %r4,0
+    lghi    %r5,0
+    lghi    %r6,0
+    svc     0
+.Lcall_failed:
+    .short  0
+.Lunused_entry:
+    pc      1
+    j       .Lcall_failed
+.Linvalid_asn:
+    lghi    %r7,63
+    ssair   %r7
+    j       .Lcall_failed
+scheduler_call_end:
+
+    .globl scheduler_callee_start
+    .globl scheduler_callee_end
+scheduler_callee_start:
+    cghi    %r6,{preempt}
+    je      .Lcallee_yield
+    // THREAD_CONFIG must copy from this Space before rejecting handle zero.
+    lgr     %r8,%r2
+    lghi    %r1,{thread_config}
+    lghi    %r2,0
+    lghi    %r3,0
+    lghi    %r4,0
+    lghi    %r5,0
+    larl    %r6,.Lcallee_configuration
+    svc     0
+    cghi    %r2,{invalid_handle}
+    jne     .Lcallee_failed
+    lgr     %r2,%r8
+    lghi    %r7,29
+    vlvgg   %v31,%r7,0
+    sar     %a2,%r7
+    lghi    %r1,{signal_wait}
+    lghi    %r3,0
+    lghi    %r4,0
+    lghi    %r5,0
+    lghi    %r6,0
+    svc     0
+    ltgr    %r2,%r2
+    jnz     .Lcallee_failed
+    cghi    %r3,{signal_bits}
+    jne     .Lcallee_failed
+    cghi    %r7,29
+    jne     .Lcallee_failed
+    ear     %r8,%a2
+    chi     %r8,29
+    jne     .Lcallee_failed
+    vlgvg   %r8,%v31,0
+    cghi    %r8,29
+    jne     .Lcallee_failed
+    lghi    %r0,{call_result}
+    pr
+.Lcallee_failed:
+    .short  0
+.Lcallee_yield:
+    lghi    %r1,{yield_selector}
+    lghi    %r2,0
+    lghi    %r3,0
+    lghi    %r4,0
+    lghi    %r5,0
+    lghi    %r6,0
+    svc     0
+.Lcallee_spin:
+    j       .Lcallee_spin
+    .balign 8
+.Lcallee_configuration:
+    .quad   {configuration_version}
+    .zero   {configuration_rest}
+scheduler_callee_end:
+
     .section .note.GNU-stack,"",@progbits

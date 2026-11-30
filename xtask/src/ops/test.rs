@@ -1,3 +1,6 @@
+mod css;
+mod root;
+
 use crate::{
     cli::TestArgs,
     config::UserConfig,
@@ -6,23 +9,24 @@ use crate::{
         package::{self, RootFiles},
     },
     paths::Paths,
+    tools::{find_in_path, run_checked},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::{self, File},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
+const DASD_FIXTURE: &str = "affine-eckd.cckd";
 const DEVELOPMENT_OPTION: &str = "afn.sys.execution.development";
 
 pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
     paths.ensure_cache_dirs()?;
     let cfg = UserConfig::load_or_default(&paths.config_file)?;
     cfg.validate()?;
-    let nucleus = build::build_ipl_tests(paths)?;
     let (l0, l1) = build::build_zxfl(paths, &cfg, false)?;
     let test_dir = paths
         .cache_dir
@@ -38,6 +42,18 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
     let parmfile = fs::read_to_string(paths.scripts_dir.join("affine.parm"))?;
     let timeout = Duration::from_secs(args.timeout_seconds);
 
+    let fixture = root::Fixture {
+        paths,
+        cfg: &cfg,
+        config: &config,
+        parmfile: &parmfile,
+        loaders: [&l0, &l1],
+        timeout,
+    };
+    if args.root_authentication {
+        return root::authenticate(&fixture, &test_dir.join("root-authentication"), args.cpus);
+    }
+    let nucleus = build::build_ipl_tests(paths)?;
     package::stage(
         paths,
         &cfg,
@@ -53,7 +69,7 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
         }),
     )?;
     let passed = format!("AFNSYTS002I IPL TESTS PASSED ON {} CPUS", args.cpus);
-    run_ipl(&cfg, &test_dir, timeout, |console| {
+    run_ipl(&cfg, &test_dir, timeout, |console, _| {
         ensure!(!console.contains("AFNSYTS003E"), "nucleus IPL suite failed");
         if !console.contains(&passed) || !console.contains("AFNHLIN003I") {
             return Ok(false);
@@ -81,9 +97,18 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
         return Ok(());
     }
 
+    if args.ipc_benchmark {
+        return root::benchmark(&fixture, &test_dir, args.cpus);
+    }
     let nucleus = build::build_nucleus(paths, true)?;
-    let init = build::build_init(paths, false)?;
-    let test_dir = test_dir.join("userspace");
+    let (init, test_dir) = if args.css_stress {
+        (
+            build::build_css_stress_init(paths)?,
+            test_dir.join("css-stress"),
+        )
+    } else {
+        (build::build_init(paths, false)?, test_dir.join("userspace"))
+    };
     let parmfile = development_parmfile(&parmfile);
     package::stage(
         paths,
@@ -99,8 +124,17 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
             signature: None,
         }),
     )?;
-    run_ipl(&cfg, &test_dir, timeout, |console| {
-        userspace_passed(console, args.cpus)
+    stage_dasd_fixture(&cfg, &test_dir, &config)?;
+    let mut stress = args.css_stress.then(css::Stress::default);
+    run_ipl(&cfg, &test_dir, timeout, |console, input| {
+        if let Some(stress) = &mut stress {
+            stress.advance(console, input)?;
+        }
+        let passed = userspace_passed(console, args.cpus)?;
+        if passed && let Some(stress) = &stress {
+            stress.verify(console)?;
+        }
+        Ok(passed)
     })?;
     println!(
         "Rust ZXF.INIT tests passed on {} Hercules CPUs. {}",
@@ -110,11 +144,58 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
     Ok(())
 }
 
+fn stage_dasd_fixture(cfg: &UserConfig, test_dir: &Path, config: &str) -> Result<()> {
+    let fixture = test_dir.join(DASD_FIXTURE);
+    if fixture.exists() {
+        fs::remove_file(&fixture)?;
+    }
+    let dasdload =
+        find_in_path(&cfg.dasd.dasdload_path).context("locate the configured dasdload")?;
+    let sibling = dasdload.with_file_name("dasdinit64");
+    let dasdinit = if sibling.is_file() {
+        sibling
+    } else {
+        find_in_path("dasdinit64").context("locate dasdinit64 for the CSS fixture")?
+    };
+    let mut create = Command::new(dasdinit);
+    create
+        .args(["-z", "-linux", DASD_FIXTURE, "3390", "AFNDMA", "2"])
+        .current_dir(test_dir);
+    run_checked(&mut create, "create read-only CSS test volume")?;
+
+    let mut fixture_config = String::new();
+    for line in config.lines() {
+        if line
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|key| key.eq_ignore_ascii_case("IPL"))
+        {
+            fixture_config.push_str(&format!(
+                "0110 3390 {DASD_FIXTURE} cu=2107 ro\nt+0110 (06)\n"
+            ));
+        }
+        fixture_config.push_str(line);
+        fixture_config.push('\n');
+    }
+    fs::write(test_dir.join("hercules.cnf"), fixture_config)?;
+    Ok(())
+}
+
 fn run_ipl(
     cfg: &UserConfig,
     test_dir: &Path,
     timeout: Duration,
-    passed: impl Fn(&str) -> Result<bool>,
+    passed: impl FnMut(&str, &mut ChildStdin) -> Result<bool>,
+) -> Result<()> {
+    run_ipl_until(cfg, test_dir, timeout, None, passed)
+}
+
+fn run_ipl_until(
+    cfg: &UserConfig,
+    test_dir: &Path,
+    timeout: Duration,
+    expected_abend: Option<&str>,
+    passed: impl FnMut(&str, &mut ChildStdin) -> Result<bool>,
 ) -> Result<()> {
     let log = test_dir.join("hercules.log");
     let output = File::create(&log)?;
@@ -127,7 +208,8 @@ fn run_ipl(
         .stderr(output)
         .spawn()
         .context("start Hercules for IPL tests")?;
-    let result = wait_for_result(&mut child, &log, timeout, passed);
+    let mut input = child.stdin.take().context("open Hercules command pipe")?;
+    let result = wait_for_result(&mut child, &mut input, &log, timeout, expected_abend, passed);
     if child.try_wait()?.is_none() {
         if let Err(error) = child.kill() {
             if child.try_wait()?.is_none() {
@@ -177,12 +259,32 @@ fn development_parmfile(parmfile: &str) -> String {
 }
 
 fn userspace_passed(console: &str, cpus: u16) -> Result<bool> {
+    let Some(status) = root_exit_status(console)? else {
+        return Ok(false);
+    };
+    ensure!(status == 0, "ZXF.INIT exited with {status:#x}");
+    ensure!(
+        console.lines().any(|line| line.ends_with("/ZXF.INIT CSS CONSOLE WRITE")),
+        "Hercules did not receive the ZXF.INIT CSS console record",
+    );
+    ensure!(
+        console.lines().any(|line| line.ends_with("/ZXF.INIT DASD SERVICE VERIFIED")),
+        "the isolated DASD client did not verify its read",
+    );
+    ensure!(
+        console.lines().any(|line| line.ends_with("/ZXF.INIT DASD IDLE DMA RELEASE VERIFIED")),
+        "driver teardown did not release its idle DMA binding",
+    );
+    require_high_dma(console)?;
+    Ok(console.contains(&format!("AFNHLCP046I CPUS ONLINE {cpus} OF {cpus}")))
+}
+
+fn root_exit_status(console: &str) -> Result<Option<u64>> {
     ensure!(
         !console.contains("AFNSYEX012E") && !console.contains("AFNSYEX018E"),
         "ZXF.INIT dispatch refused",
     );
     let mut root = None;
-    let mut root_exited = false;
     for line in console.lines() {
         if let Some((_, message)) = line.split_once("AFNSYEX015I ZXF.INIT THREAD ") {
             let (thread, _) = message
@@ -191,6 +293,7 @@ fn userspace_passed(console: &str, cpus: u16) -> Result<bool> {
             root = Some(thread);
         }
         if let Some((_, message)) = line.split_once("AFNSYEX017E THREAD ")
+            && root.is_some()
             && message.split_ascii_whitespace().next() == root
         {
             bail!("ZXF.INIT faulted");
@@ -200,26 +303,40 @@ fn userspace_passed(console: &str, cpus: u16) -> Result<bool> {
                 .split_once(" EXITED WITH ")
                 .context("malformed Thread exit record")?;
             if Some(thread) == root {
-                let status = u64::from_str_radix(status.trim(), 16)?;
-                ensure!(status == 0, "ZXF.INIT exited with {status:#x}");
-                root_exited = true;
+                return Ok(Some(u64::from_str_radix(status.trim(), 16)?));
             }
         }
     }
-    if root_exited {
-        ensure!(
-            console.lines().any(|line| line.ends_with("/ZXF.INIT CSS CONSOLE WRITE")),
-            "Hercules did not receive the ZXF.INIT CSS console record",
-        );
+    Ok(None)
+}
+
+fn require_high_dma(console: &str) -> Result<()> {
+    let high_segments = console.lines().filter_map(|line| {
+        let (_, data) = line.split_once("0:0110 CHAN: idaw ")?;
+        let (address, data) = data.split_once(", len ")?;
+        if address.len() != 16 || !data.starts_with("0028=>") {
+            return None;
+        }
+        let address = u64::from_str_radix(address, 16).ok()?;
+        (address >= 1 << 31).then_some(address)
+    });
+    let mut previous = None;
+    for address in high_segments {
+        if previous.is_some_and(|first| first + 40 == address) && address.is_multiple_of(4096) {
+            return Ok(());
+        }
+        previous = Some(address);
     }
-    Ok(root_exited && console.contains(&format!("AFNHLCP046I CPUS ONLINE {cpus} OF {cpus}")))
+    bail!("3390 transfer did not use two format-2 IDAW segments above 2 GiB");
 }
 
 fn wait_for_result(
     child: &mut Child,
+    input: &mut ChildStdin,
     log: &Path,
     timeout: Duration,
-    passed: impl Fn(&str) -> Result<bool>,
+    expected_abend: Option<&str>,
+    mut passed: impl FnMut(&str, &mut ChildStdin) -> Result<bool>,
 ) -> Result<()> {
     let started = Instant::now();
     loop {
@@ -229,11 +346,19 @@ fn wait_for_result(
         let complete = console
             .rsplit_once('\n')
             .map_or("", |(complete, _)| complete);
-        ensure!(
-            !complete.contains("AFNSYFE001X") && !complete.contains("program interrupt loop"),
-            "nucleus failed during IPL",
-        );
-        if passed(complete)? {
+        ensure!(!complete.contains("program interrupt loop"), "program interrupt loop during IPL");
+        if complete.contains("AFNSYFE001X") {
+            ensure!(
+                expected_abend.is_some_and(|diagnostic| {
+                    complete.lines().any(|line| {
+                        line.split_once(" C000 ")
+                            .is_some_and(|(_, record)| record.split_ascii_whitespace().next() == Some(diagnostic))
+                    })
+                }),
+                "nucleus failed during IPL",
+            );
+        }
+        if passed(complete, input)? {
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {

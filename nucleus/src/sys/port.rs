@@ -117,6 +117,13 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
             .with(context, |state, _| !state.receivers.is_empty())
     }
 
+    pub(super) fn can_receive<const RANK: u8>(
+        &self,
+        context: &mut KernelContext<'_, RANK>,
+    ) -> bool {
+        self.state.with(context, |state, _| state.receive_caps != 0)
+    }
+
     /// The index lookup must have retained the owner of this exact queue.
     pub(crate) unsafe fn revoke_wait(
         &self,

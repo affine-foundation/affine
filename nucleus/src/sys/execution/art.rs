@@ -81,8 +81,8 @@ fn probe<'a, 'ipl>(
         [alet, PRIMARY_ALIAS.get(), expected, 0, replacement],
     );
     let art = core::ptr::from_mut(art);
-    let slice = syscall::with_user_art(context, space, objects, art, Some(thread), || unsafe {
-        Context::run_raw(&raw mut registers, cpu, art, PROBE_SLICE)
+    let slice = syscall::with_user_art(context, space, None, objects, art, Some(thread), || unsafe {
+        Context::run_raw(&raw mut registers, cpu, art, PROBE_SLICE, None)
     })
     .map_err(|error| error.record())?
     .map_err(|error| error.record())?;

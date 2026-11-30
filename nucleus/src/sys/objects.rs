@@ -4,7 +4,7 @@
 use super::{
     budget::{BoundBudget, Budget, BudgetRef},
     cspace::{CSpace, SlotReservation},
-    device::DeviceRef,
+    device::{DeviceRef, Scope as DeviceScope},
     fault::Binding,
     port::{Port, PortRef, Reply},
     scheduler::{Inbox, Thread},
@@ -29,13 +29,14 @@ use crate::{
 };
 use affine_abi::{
     address::VirtAddr,
+    device::EckdExtent,
     fault::Actions,
     object::{CSpaceSize, Handle, ObjectType, Rights},
     status::StatusCode,
     thread::{InitialRegisters, ThreadExit, ThreadState},
 };
 use core::{
-    cell::UnsafeCell,
+    cell::{RefCell, UnsafeCell},
     marker::PhantomPinned,
     ops::{Deref, DerefMut},
     pin::Pin,
@@ -78,7 +79,10 @@ enum Object<'a, 'ipl> {
         receive_closed: bool,
     },
     Signal(SignalRef<'a, 'ipl>),
-    Device(DeviceRef<'a, 'ipl>),
+    Device {
+        device: DeviceRef<'a, 'ipl>,
+        scope: DeviceScope,
+    },
     Reply(Reply<'a, 'ipl>),
     Thread(ThreadRef<'a, 'ipl>),
     CSpace(OwnedCSpace<'a, 'ipl>),
@@ -172,9 +176,12 @@ impl<'a, 'ipl> Capability<'a, 'ipl> {
                 self.require(required)?;
                 Object::Signal(signal.try_clone()?)
             }
-            Object::Device(device) => {
+            Object::Device { device, scope } => {
                 self.require(required)?;
-                Object::Device(device.try_clone()?)
+                Object::Device {
+                    device: device.try_clone()?,
+                    scope: *scope,
+                }
             }
             _ => return Err(StatusCode::UNSUPPORTED),
         };
@@ -224,7 +231,7 @@ impl<'a, 'ipl> Capability<'a, 'ipl> {
                 port.release(context, |_, _| {});
             }
             Object::Signal(signal) => signal.close(context),
-            Object::Device(device) => super::device::release(device, context),
+            Object::Device { device, .. } => super::device::release(device, context),
             Object::Reply(reply) => reply.abandon(context),
             Object::Thread(thread) => retire_thread(context, thread, pending),
             Object::CSpace(cspace) => pending.push_front(cspace.into_closing()),
@@ -600,6 +607,10 @@ struct CSpaceRecord<'a, 'ipl> {
     frame: Option<FrameRun<'a, 'ipl>>,
     busy: AtomicBool,
     slots: UnsafeCell<Option<CSpace<'a, 'ipl, Capability<'a, 'ipl>>>>,
+    // All Devices come from the IPL manifest. Retain each used Device
+    // through teardown even if the driver moves or closes its handle.
+    // Access to this list is serialized by the CSpace gate.
+    devices: RefCell<heapless::Vec<DeviceRef<'a, 'ipl>, { affine_abi::bootstrap::MAX_GRANTS }>>,
     incarnation: u64,
     _pinned: PhantomPinned,
 }
@@ -649,6 +660,7 @@ impl<'a, 'ipl> OwnedCSpace<'a, 'ipl> {
                 frame: Some(frame),
                 busy: AtomicBool::new(false),
                 slots: UnsafeCell::new(Some(slots)),
+                devices: RefCell::new(heapless::Vec::new()),
                 incarnation,
                 _pinned: PhantomPinned,
             });
@@ -778,6 +790,12 @@ fn drain_cspaces<'a, 'ipl>(
         let record = unsafe { UnsafeRef::into_raw(Pin::into_inner_unchecked(node)) };
         let access = unsafe { &*record }.access();
         let slots = unsafe { (&mut *access.0.slots.get()).take().unwrap() };
+        let mut devices = access.0.devices.borrow_mut();
+        while let Some(device) = devices.pop() {
+            super::device::close_cspace(&device, context, slots.incarnation());
+            super::device::release(device, context);
+        }
+        drop(devices);
         // Keep the gate held until every published location is cleared.
         // A revoker tries the gate and retries after releasing the index lock.
         slots.destroy(context, |cap, context| cap.retire(context, pending));

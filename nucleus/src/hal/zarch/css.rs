@@ -3,15 +3,21 @@
 
 //! Channel subsystem discovery and command-mode I/O.
 
+mod dma;
+mod eckd;
 mod instruction;
 mod program;
 mod transfer;
 
+pub(crate) use dma::DmaBuffer;
+pub(crate) use eckd::RecordAddress;
 pub(crate) use program::Command;
-pub(crate) use transfer::{Completion, Error, ROUTES, Transfer, ready_routes};
+pub(crate) use transfer::{
+    Completion, Error, Quarantined, ROUTES, ResetError, Transfer, ready_routes,
+};
 
 #[cfg(feature = "ipl-tests")]
-pub(crate) use transfer::ipl_test;
+pub(crate) use transfer::ipl::run as ipl_test;
 
 pub(crate) fn initialize(context: &mut KernelContext<'_>) {
     if transfer::initialize(context).is_err() {

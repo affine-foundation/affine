@@ -12,6 +12,7 @@ use super::{
     ipi::purge_local_alb,
     lowcore::Lowcore,
     percpu::PerCpu,
+    program_call::ProgramCall,
     program_fault::ProgramFault,
     psw::{PswMask, ZPsw},
     types,
@@ -265,6 +266,7 @@ impl Context {
         cpu: &PerCpu,
         access: *mut A,
         ticks: TodTicks,
+        program_call: Option<&ProgramCall<'_, '_>>,
     ) -> Result<Slice, DispatchError> {
         let cr0 = unsafe { Cr0::read() };
         if !cr0.afp_register_control() || !cr0.vector_enablement_control() {
@@ -316,7 +318,12 @@ impl Context {
 
         let result = TimerInterrupt::arm_user_slice(cpu, ticks);
         if result.is_ok() {
-            unsafe { enter_user(&(*context).frame, &raw mut (*run_ptr).supervisor) };
+            let enter = || unsafe { enter_user(&(*context).frame, &raw mut (*run_ptr).supervisor) };
+            if let Some(program_call) = program_call {
+                unsafe { program_call.run(enter) };
+            } else {
+                enter();
+            }
             TimerInterrupt::CpuTimer.cancel_local(cpu);
             unsafe { (*context).vector.read() };
         }
@@ -394,12 +401,22 @@ impl UserEntry<'_> {
         frame.access_regs = self.run.supervisor.access_regs;
     }
 
-    pub(super) fn finish_svc(mut self, frame: &mut InterruptFrame, event: Event) {
+    pub(super) fn finish_svc(
+        mut self,
+        frame: &mut InterruptFrame,
+        event: Event,
+        cpu: &PerCpu,
+        signal_deadline: u64,
+    ) {
         self.remaining = TimerInterrupt::store_cpu_timer();
         if event != Event::Interrupted {
             self.finish(frame, event);
         } else if self.remaining <= 0 {
             self.finish(frame, Event::SliceExpired);
+        } else if cpu.wakes.pending() || cpu.signal_timers.deadline() < signal_deadline {
+            // Local work needs a scheduling decision before user return.
+            // An interruption preserves the rest of the running thread's turn.
+            self.finish(frame, Event::Interrupted);
         }
     }
 }

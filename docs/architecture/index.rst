@@ -48,6 +48,7 @@ satisfies the Standard. It may not add observable behavior.
    binding/z-time-copy
    binding/z-io
    binding/z-entry-boot
+   binding/z-sclp
    binding/z-crypto
    binding/z-diagnostics
 

@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
+mod recovery;
+
+pub(crate) use recovery::{Quarantined, ResetError};
+
 use super::{
     instruction::{self, Condition, Schib, Scsw, SubchannelId, Test},
-    program::{Addressing, Command, SENSE_ID_BYTES, Storage},
+    program::{Addressing, Command, Kind, SENSE_ID_BYTES, Storage},
 };
 use crate::{
     hal::zarch::cpu::{
@@ -44,6 +48,7 @@ pub(crate) enum Error {
     Rollback(u8),
     Disable(u8),
     DeviceStatus(u64),
+    Timeout,
 }
 
 impl Error {
@@ -63,6 +68,7 @@ impl Error {
             Self::Readback => (11, 0),
             Self::Test(cc) => (12, u64::from(cc)),
             Self::Rollback(cc) => (13, u64::from(cc)),
+            Self::Timeout => (14, 0),
             Self::DeviceStatus(status) => (8, status),
         };
         ids::AFNHLIO005E(u16::from(device.set), device.subchannel, operation, detail)
@@ -80,30 +86,29 @@ struct Route {
 enum State {
     Running(Status),
     Complete(Status),
-    Clearing,
-    Cleared,
     Cancelled,
-    Unreachable(Condition),
-    Quarantined,
+    Unreachable(Condition, Status),
+    Quarantined(recovery::State),
+    UnverifiedConfiguration,
 }
 
 impl State {
     fn ready(self) -> bool {
         matches!(
             self,
-            Self::Complete(_) | Self::Cleared | Self::Cancelled | Self::Unreachable(_)
+            Self::Complete(_) | Self::Cancelled | Self::Unreachable(..)
         )
     }
 
     fn accept(&mut self, scsw: Scsw) {
         match self {
-            Self::Running(status) if scsw.solicited_start() => {
+            Self::Running(status) | Self::Unreachable(_, status) if scsw.solicited_start() => {
                 status.accumulate(scsw);
                 if scsw.start_ended() {
                     *self = Self::Complete(*status);
                 }
             }
-            Self::Clearing if scsw.cleared() => *self = Self::Cleared,
+            Self::Quarantined(recovery) => recovery.accept(scsw),
             _ => {}
         }
     }
@@ -114,7 +119,7 @@ struct Status {
     device: u8,
     channel: u8,
     deferred: u8,
-    residual: Option<u16>,
+    primary: Option<(u16, u32)>,
     last: u64,
 }
 
@@ -123,16 +128,24 @@ impl Status {
         self.device |= scsw.device_status();
         self.channel |= scsw.channel_status();
         self.deferred |= scsw.deferred_condition();
-        self.residual = scsw.residual().or(self.residual);
+        if let Some(residual) = scsw.residual() {
+            self.primary = Some((residual, scsw.command_address()));
+        }
         self.last = scsw.raw();
     }
 
-    fn byte_count(self, requested: u16) -> Result<u16, Error> {
+    fn byte_count(self, requested: u16, batch_end: Option<u32>) -> Result<u16, Error> {
         let valid = self.device == Scsw::CHANNEL_END | Scsw::DEVICE_END
             && self.channel == 0
             && self.deferred == 0;
-        if valid && let Some(residual) = self.residual.and_then(|n| requested.checked_sub(n)) {
-            return Ok(residual);
+        if valid && let Some((residual, address)) = self.primary {
+            match batch_end {
+                // For primary status on normal completion, PoP Figure 16-6
+                // gives the last executed CCW's address plus eight.
+                Some(end) if address == end && residual == 0 => return Ok(requested),
+                None if residual <= requested => return Ok(requested - residual),
+                _ => {}
+            }
         }
         Err(Error::DeviceStatus(self.last))
     }
@@ -203,8 +216,8 @@ fn handle(context: &IrqContext, interruption: IoInterruption) -> DispatchResult 
             Test::Pending(status) => route.state.accept(status),
             Test::Snapshot(_) => {}
             Test::Unavailable(cc) => {
-                if matches!(route.state, State::Running(_) | State::Clearing) {
-                    route.state = State::Unreachable(cc);
+                if let State::Running(status) = route.state {
+                    route.state = State::Unreachable(cc, status);
                 }
             }
         }
@@ -270,16 +283,22 @@ fn configure(
         return Err(ConfigureError::Rejected(result));
     }
 
-    let mut readback = Schib::new();
-    if instruction::store(id, &mut readback) != Condition::Accepted
-        || readback
-            .device(id)
-            .is_none_or(|info| info.device_number != device_number)
-        || !readback.routing_matches(configuration)
-    {
+    let readback = read_configuration(id, device_number).ok_or(ConfigureError::Readback)?;
+    if !readback.routing_matches(configuration) {
         return Err(ConfigureError::Readback);
     }
     Ok(())
+}
+
+fn read_configuration(id: SubchannelId, device_number: u16) -> Option<Schib> {
+    let mut schib = Schib::new();
+    if instruction::store(id, &mut schib) != Condition::Accepted {
+        return None;
+    }
+    schib
+        .device(id)
+        .filter(|info| info.device_number == device_number)?;
+    Some(schib)
 }
 
 pub(crate) struct Transfer<'a, 'ipl> {
@@ -291,7 +310,9 @@ pub(crate) struct Transfer<'a, 'ipl> {
 }
 
 impl<'a, 'ipl> Transfer<'a, 'ipl> {
-    pub(crate) fn start(
+    /// For an ECKD read the caller holds the destination binding until
+    /// finish verifies quiescence or quarantine retains the DMA pin.
+    pub(crate) unsafe fn start(
         context: &mut KernelContext<'_>,
         pool: &Pool<'a, 'ipl>,
         device: CssDeviceInfo,
@@ -351,7 +372,7 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
                         .route
                         .as_mut()
                         .unwrap()
-                        .state = State::Quarantined;
+                        .state = State::UnverifiedConfiguration;
                     return Err(Error::Readback);
                 }
             }
@@ -366,7 +387,7 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
             if configure(id, device.device_number, &disable).is_ok() {
                 slot.route = None;
             } else {
-                slot.route.as_mut().unwrap().state = State::Quarantined;
+                slot.route.as_mut().unwrap().state = State::UnverifiedConfiguration;
                 return Err(Error::Rollback(result.code()));
             }
             Err(Error::Start(result.code()))
@@ -398,28 +419,17 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
         ready_routes(context) & (1 << self.slot()) != 0
     }
 
-    pub(crate) fn quarantine(self, context: &KernelContext<'_>) {
-        assert_eq!(context.cpu().logical_id, CPUS.bsp_id());
-        irq::with_disabled(|| {
-            let mut slots = TABLE.0.borrow_mut();
-            let slot = checked_slot(&mut slots, self.token);
-            slot.route.as_mut().unwrap().state = State::Quarantined;
-            READY.fetch_and(!(1 << self.slot()), Ordering::Relaxed);
-        });
-        // Leaving the FrameRun charged keeps it out of the allocator until reset.
-    }
-
-    /// Try to cancel a start before issuing an asynchronous clear. Status
-    /// pending leaves completion to the IRQ path, unless the deadline expires.
+    /// Cancel a queued request. If CSS has begun execution, the engine
+    /// waits for ending status or quarantines on timeout. Hyperion can
+    /// publish a clear response before the host worker has stopped.
     pub(crate) fn cancel<const RANK: u8>(
         &self,
         context: &KernelContext<'_, RANK>,
-        deadline_expired: bool,
-    ) -> Result<bool, Error> {
+    ) -> Result<(), Error> {
         assert_eq!(context.cpu().logical_id, CPUS.bsp_id());
         irq::with_disabled(|| {
             if self.ready(context) {
-                return Ok(false);
+                return Ok(());
             }
             let condition = instruction::cancel(self.id);
             match condition {
@@ -431,40 +441,15 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
                         .unwrap()
                         .state = State::Cancelled;
                     READY.fetch_or(1 << self.slot(), Ordering::Relaxed);
-                    Ok(false)
+                    Ok(())
                 }
-                Condition::StatusPending if !deadline_expired => Ok(false),
-                Condition::StatusPending | Condition::Busy => self.clear(context).map(|()| true),
+                Condition::StatusPending | Condition::Busy => Ok(()),
                 Condition::NotOperational => Err(Error::Cancel(condition.code())),
             }
         })
     }
 
-    pub(crate) fn clear<const RANK: u8>(
-        &self,
-        context: &KernelContext<'_, RANK>,
-    ) -> Result<(), Error> {
-        assert_eq!(context.cpu().logical_id, CPUS.bsp_id());
-        irq::with_disabled(|| {
-            let mut slots = TABLE.0.borrow_mut();
-            let route = checked_slot(&mut slots, self.token).route.as_mut().unwrap();
-            match route.state {
-                State::Clearing | State::Cleared | State::Cancelled => return Ok(()),
-                State::Unreachable(cc) => return Err(Error::Test(cc.code())),
-                State::Quarantined => return Err(Error::Offline),
-                State::Running(_) | State::Complete(_) => {}
-            }
-            let condition = instruction::clear(self.id);
-            if condition != Condition::Accepted {
-                return Err(Error::Clear(condition.code()));
-            }
-            route.state = State::Clearing;
-            READY.fetch_and(!(1 << self.slot()), Ordering::Relaxed);
-            Ok(())
-        })
-    }
-
-    /// Consumes the transfer only after completed status or a clear response.
+    /// Consumes the transfer after ending status or cancellation of a queued start.
     /// If proof is missing the owner can retry or quarantine the allocation.
     pub(crate) fn finish(
         self,
@@ -476,18 +461,14 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
             let slot = checked_slot(&mut slots, self.token);
             let state = slot.route.unwrap().state;
             match state {
-                State::Running(_) | State::Clearing => return Err(Error::Busy),
-                State::Unreachable(cc) => return Err(Error::Test(cc.code())),
-                State::Quarantined => return Err(Error::Offline),
-                State::Complete(_) | State::Cleared | State::Cancelled => {}
+                State::Running(_) => return Err(Error::Timeout),
+                State::Unreachable(cc, _) => return Err(Error::Test(cc.code())),
+                State::Quarantined(_) | State::UnverifiedConfiguration => {
+                    return Err(Error::Offline);
+                }
+                State::Complete(_) | State::Cancelled => {}
             }
-            let configuration = Schib::routing(0, SUBCLASS, false, self.paths);
-            configure(self.id, self.device_number, &configuration).map_err(
-                |error| match error {
-                    ConfigureError::Rejected(cc) => Error::Disable(cc.code()),
-                    ConfigureError::Readback => Error::Readback,
-                },
-            )?;
+            disable(self.id, self.device_number, self.paths)?;
             slot.route = None;
             READY.fetch_and(!(1 << self.slot()), Ordering::Relaxed);
             Ok(state)
@@ -497,21 +478,30 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
             Err(error) => return Err((self, error)),
         };
         let result = match state {
-            State::Complete(status) => status.byte_count(self.storage.count).map(|length| {
-                if self.storage.sense_id {
-                    let data = unsafe { self.storage.identity() };
-                    Completion::SenseId { data, length }
-                } else {
-                    Completion::Written(length)
-                }
-            }),
-            State::Cleared => Ok(Completion::Cleared),
+            State::Complete(status) => status
+                .byte_count(self.storage.count, self.storage.batch_end)
+                .map(|length| match self.storage.kind {
+                    Kind::SenseId => {
+                        let data = unsafe { self.storage.identity() };
+                        Completion::SenseId { data, length }
+                    }
+                    Kind::Write => Completion::Written(length),
+                    Kind::Read => Completion::Read(length),
+                }),
             State::Cancelled => Ok(Completion::Cancelled),
             _ => unreachable!(),
         };
         unsafe { self.storage.release(context) };
         Ok(result)
     }
+}
+
+fn disable(id: SubchannelId, device_number: u16, paths: u8) -> Result<(), Error> {
+    let configuration = Schib::routing(0, SUBCLASS, false, paths);
+    configure(id, device_number, &configuration).map_err(|error| match error {
+        ConfigureError::Rejected(cc) => Error::Disable(cc.code()),
+        ConfigureError::Readback => Error::Readback,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -521,76 +511,10 @@ pub(crate) enum Completion {
         length: u16,
     },
     Written(u16),
-    Cleared,
+    Read(u16),
     Cancelled,
 }
 
 #[cfg(feature = "ipl-tests")]
-pub(crate) fn ipl_test(context: &mut KernelContext<'_>, pool: &Pool<'_, '_>) {
-    use crate::hal::zarch::cpu::clock::{TimingFacilities, TodTicks, timer::TimerInterrupt};
-
-    let mut console = None;
-    super::discover(context, |_, device| {
-        if device.device_number == 0x0009 {
-            console = Some(device);
-        }
-        console.is_none()
-    })
-    .unwrap();
-    let console = console.expect("MISSING CSS TEST CONSOLE");
-    let timing = TimingFacilities::detect(&context.cpu().facilities);
-    let await_status = |context: &mut KernelContext<'_>, transfer: &Transfer<'_, '_>| {
-        const TIMEOUT: TodTicks = TodTicks::from_ns_ceil(500_000_000).unwrap();
-        let start = timing.read_tod().unwrap().value.0;
-        irq::with_disabled(|| {
-            while !transfer.ready(context) {
-                let elapsed = timing.read_tod().unwrap().value.0.wrapping_sub(start);
-                let remaining = TIMEOUT.0.saturating_sub(elapsed);
-                assert!(remaining != 0, "CSS COMPLETION TIMED OUT");
-                TimerInterrupt::wait(context, TodTicks(remaining)).unwrap();
-            }
-        });
-    };
-    let before = pool.usage(context).unwrap();
-    let run = |context: &mut KernelContext<'_>, addressing, clear, cancel| {
-        let check =
-            |error: Error| -> ! { crate::sys::panic::terminate(Some(error.record(console))) };
-        let transfer =
-            Transfer::start_with_addressing(context, pool, console, Command::SenseId, addressing)
-                .unwrap_or_else(|error| check(error));
-        if cancel {
-            transfer
-                .cancel(context, false)
-                .unwrap_or_else(|error| check(error));
-        }
-        if clear {
-            await_status(context, &transfer);
-            transfer.clear(context).unwrap_or_else(|error| check(error));
-        }
-        await_status(context, &transfer);
-        match transfer.finish(context) {
-            Ok(result) => result.unwrap_or_else(|error| check(error)),
-            Err((_, error)) => check(error),
-        }
-    };
-    let id = run(context, Addressing::Direct, false, false);
-    let Completion::SenseId { data, length } = id else {
-        panic!("SENSE ID WAS CLEARED");
-    };
-    assert!(length >= 7);
-    assert_eq!(&data[..3], &[0xFF, 0x32, 0x15]);
-    assert_eq!(run(context, Addressing::Format2Idaw, false, false), id);
-    assert_eq!(
-        run(context, Addressing::Direct, true, false),
-        Completion::Cleared
-    );
-    let cancelled = run(context, Addressing::Direct, false, true);
-    assert!(
-        cancelled == Completion::Cancelled || cancelled == Completion::Cleared || cancelled == id
-    );
-    assert_eq!(run(context, Addressing::Direct, false, false), id);
-    assert_eq!(
-        pool.usage(context).unwrap().charged_bytes,
-        before.charged_bytes
-    );
-}
+#[path = "../../../../tests/ipl/css.rs"]
+pub(crate) mod ipl;

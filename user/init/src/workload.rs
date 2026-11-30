@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
-pub const CHILD_REQUEST: [u64; 3] = [7, 11, 13];
-pub const CHILD_REPLY: [u64; 3] = [13, 11, 7];
+#[path = "../../../tools/ipc-benchmark/workload.rs"]
+mod benchmark;
+pub use benchmark::*;
 pub const CHILD_SUCCESS: u64 = 0xAFF1;
 pub const EXIT: u64 = 0;
 pub const SPIN: u64 = 1;
@@ -17,9 +18,6 @@ pub const RECEIVE_SIGNAL: u64 = 10;
 pub const ARM_SIGNAL: u64 = 11;
 pub const SIGNAL_BADGE: u64 = 0xA510;
 pub const SIGNAL_BITS: u64 = 0x8000_0000_0000_0040;
-pub const BENCH_WARMUP: u64 = 32;
-pub const BENCH_ROUNDS: u64 = 128;
-pub const BENCH_BATCHES: usize = 9;
 
 pub const PAGE_FAULT: u64 = 12;
 pub const INSTRUCTION_FAULT: u64 = 13;
@@ -55,3 +53,9 @@ pub const LEND_REVOKE: u64 = 5;
 pub const LEND_CANCEL: u64 = 6;
 pub const CALL_LEND: u64 = 32;
 pub const LEND_DATA: [u8; 4] = *b"LEND";
+pub const DASD_READ: u64 = 33;
+pub const DASD_SERVER_GONE: u64 = 34;
+pub const ECHO_REPLY_RECEIVE: u64 = 35;
+pub const DASD_RECORD_BYTES: u16 = 80;
+pub const DASD_LABEL: [u8; 10] = [0xE5, 0xD6, 0xD3, 0xF1, 0xC1, 0xC6, 0xD5, 0xC4, 0xD4, 0xC1];
+pub const DASD_OWNER: [u8; 8] = [0xC8, 0xC5, 0xD9, 0xC3, 0xE4, 0xD3, 0xC5, 0xE2];

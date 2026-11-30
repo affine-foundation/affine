@@ -2,18 +2,31 @@
 // Copyright (C) 2026 assembler-0
 
 use crate::syscall;
+use affine_zx::css::{receive, submit};
+
+mod console;
+#[cfg(feature = "css-stress")]
+mod css_stress;
+mod eckd;
+mod service;
 use affine_abi::{
     bootstrap::Manifest,
-    device::{CONSOLE_WRITE_MAX, CSS_CONSOLE_WRITE, CSS_SENSE_ID, CssDeviceInfo, DEVICE_COMPLETE},
+    device::{CONSOLE_WRITE_MAX, CSS_CONSOLE_WRITE, CSS_SENSE_ID, CssDeviceInfo},
     object::{Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
         CAP_DUP, CAP_REVOKE, DEVICE_BIND, DEVICE_CSS_INFO, DEVICE_FENCE, DEVICE_SUBMIT, OBJ_CLOSE,
-        OBJ_CREATE, OBJ_INFO, PORT_RECV, SIGNAL_LABEL, TIME_NOW, TRANSFER_CANCEL, TRANSFER_QUERY,
+        OBJ_CREATE, OBJ_INFO, POOL_USAGE, TRANSFER_CANCEL, TRANSFER_QUERY,
     },
 };
 
-pub(super) fn check(manifest: &Manifest<'_>, funding: Handle) -> Result<(), StatusCode> {
+pub(super) fn check(
+    manifest: &Manifest<'_>,
+    funding: Handle,
+    space: Handle,
+    page: u64,
+    client_cpu: u64,
+) -> Result<(), StatusCode> {
     let query = |handle| syscall::call(DEVICE_CSS_INFO, handle, [0; 4]);
     if query(funding) != Err(StatusCode::WRONG_TYPE) {
         return Err(StatusCode::INTERNAL_FAILURE);
@@ -21,6 +34,7 @@ pub(super) fn check(manifest: &Manifest<'_>, funding: Handle) -> Result<(), Stat
 
     let mut previous = None;
     let mut console = None;
+    let mut disk = None;
     for grant in manifest
         .grants()
         .filter(|grant| grant.kind() == Some(ObjectType::Device))
@@ -44,8 +58,12 @@ pub(super) fn check(manifest: &Manifest<'_>, funding: Handle) -> Result<(), Stat
             return Err(StatusCode::INTERNAL_FAILURE);
         }
         previous = Some(identity);
-        if info.device_number == 0x0009 && info.set == 0 {
-            console = Some(handle);
+        if info.set == 0 {
+            match info.device_number {
+                0x0009 => console = Some(handle),
+                0x0110 => disk = Some(handle),
+                _ => {}
+            }
         }
 
         let index = u64::from(manifest.header.first_vacant);
@@ -60,7 +78,65 @@ pub(super) fn check(manifest: &Manifest<'_>, funding: Handle) -> Result<(), Stat
     if let Some(console) = console {
         check_console(console, funding, manifest.header.first_vacant)?;
     }
+    if let Some(disk) = disk {
+        eckd::check(disk, manifest, funding, space, page)?;
+    }
+    #[cfg(feature = "css-stress")]
+    css_stress::run(
+        disk.ok_or(StatusCode::DEVICE_ERROR)?,
+        console.ok_or(StatusCode::DEVICE_ERROR)?,
+        manifest,
+        funding,
+        space,
+        page,
+    )?;
+    if let Some(disk) = disk {
+        service::check(disk, console, manifest, funding, space, page, client_cpu)?;
+    }
     Ok(())
+}
+
+pub(super) fn report_benchmark(
+    manifest: &Manifest<'_>,
+    funding: Handle,
+    slot: u32,
+    results: crate::benchmark::Results,
+) -> Result<(), StatusCode> {
+    let mut device = None;
+    for grant in manifest.grants().filter(|grant| grant.kind() == Some(ObjectType::Device)) {
+        let words = syscall::call(DEVICE_CSS_INFO, grant.handle, [0; 4])?;
+        let info = CssDeviceInfo::from_words(words).ok_or(StatusCode::INTERNAL_FAILURE)?;
+        if info.set == 0 && info.device_number == 0x0009 {
+            device = Some(grant.handle);
+            break;
+        }
+    }
+    let console = console::Console::open(device.ok_or(StatusCode::DEVICE_ERROR)?, funding, slot.into())?;
+    let report = |label, sample: crate::benchmark::Samples| {
+        console.write(format_args!(
+            "ZXF.INIT {label} MEDIAN {} NS MAX {} NS", sample.median, sample.maximum
+        ))
+    };
+    for (label, sample) in ["MACHINE INFO", "THREAD YIELD"].into_iter().zip(results.dispatch) {
+        report(label, sample)?;
+    }
+    for (label, sample) in ["PORT CALL REPLY", "PORT CALL REPLY RECEIVE"].into_iter().zip(results.ports) {
+        report(label, sample)?;
+    }
+    if let Some(sample) = results.remote {
+        report("PORT REMOTE REPLY RECEIVE", sample)?;
+    }
+    if let Some(samples) = results.art {
+        for (label, sample) in ["ART WINDOW", "PRIMARY MAPPING", "PRIMARY MVCOS"]
+            .into_iter()
+            .zip(samples)
+        {
+            report(label, sample)?;
+        }
+    } else {
+        console.write(format_args!("ZXF.INIT ART UNAVAILABLE"))?;
+    }
+    console.close()
 }
 
 fn check_console(device: Handle, funding: Handle, slot: u32) -> Result<(), StatusCode> {
@@ -70,6 +146,7 @@ fn check_console(device: Handle, funding: Handle, slot: u32) -> Result<(), Statu
         0xe9, 0xe7, 0xc6, 0x4b, 0xc9, 0xd5, 0xc9, 0xe3, 0x40, 0xc3, 0xe2, 0xe2, 0x40, 0xc3, 0xd6,
         0xd5, 0xe2, 0xd6, 0xd3, 0xc5, 0x40, 0xe6, 0xd9, 0xc9, 0xe3, 0xc5,
     ];
+    let usage = || syscall::call(POOL_USAGE, funding, [0; 4]);
     let [port, ..] = syscall::call(
         OBJ_CREATE,
         funding,
@@ -81,20 +158,9 @@ fn check_console(device: Handle, funding: Handle, slot: u32) -> Result<(), Statu
         ],
     )?;
     let port = Handle::from_raw(port);
-    let submit = |operation, address, length| {
-        syscall::call(DEVICE_SUBMIT, device, [operation, address, length, 0])
-            .map(|[ticket, _, _]| ticket)
-    };
+    let submit = |operation, address, length| submit(device, operation, address, length);
+    let receive = |ticket| receive(port, device, ticket, BADGE);
     let result = |ticket| syscall::call(TRANSFER_QUERY, device, [ticket, 0, 0, 0]);
-    let receive = || {
-        let [now, ..] = syscall::call(TIME_NOW, Handle::from_raw(0), [0; 4])?;
-        let signal =
-            syscall::call_registers(PORT_RECV, port.raw(), [0, 0, 0, now + 2_000_000_000])?;
-        if signal != [SIGNAL_LABEL, BADGE, DEVICE_COMPLETE, 0] {
-            return Err(StatusCode::INTERNAL_FAILURE);
-        }
-        Ok(())
-    };
     let bind = || syscall::call(DEVICE_BIND, device, [port.raw(), BADGE, 0, 0]);
     let fence = || syscall::call(DEVICE_FENCE, device, [0; 4]);
 
@@ -102,9 +168,9 @@ fn check_console(device: Handle, funding: Handle, slot: u32) -> Result<(), Statu
         return Err(StatusCode::INTERNAL_FAILURE);
     }
     bind()?;
+    let before = usage()?;
     let ticket = submit(CSS_SENSE_ID, 0, 0)?;
-    receive()?;
-    let [length, first, _] = result(ticket)?;
+    let [length, first, _] = receive(ticket)??;
     if length < 7 || first.to_be_bytes()[..3] != [0xFF, 0x32, 0x15] {
         return Err(StatusCode::INTERNAL_FAILURE);
     }
@@ -121,17 +187,16 @@ fn check_console(device: Handle, funding: Handle, slot: u32) -> Result<(), Statu
         RECORD.as_ptr() as u64,
         RECORD.len() as u64,
     )?;
-    receive()?;
-    if result(ticket)? != [RECORD.len() as u64, 0, 0] {
+    if receive(ticket)?? != [RECORD.len() as u64, 0, 0] {
         return Err(StatusCode::INTERNAL_FAILURE);
     }
 
+    let after_write = usage()?;
     fence()?;
     bind()?;
     let ticket = submit(CSS_SENSE_ID, 0, 0)?;
     syscall::call(TRANSFER_CANCEL, device, [ticket, 0, 0, 0])?;
-    receive()?;
-    match result(ticket) {
+    match receive(ticket)? {
         Ok([length, first, _]) if length >= 7 && first.to_be_bytes()[..3] == [0xFF, 0x32, 0x15] => {
         }
         Err(StatusCode::ABORTED | StatusCode::CANCELLED) => {}
@@ -150,13 +215,15 @@ fn check_console(device: Handle, funding: Handle, slot: u32) -> Result<(), Statu
     {
         return Err(StatusCode::INTERNAL_FAILURE);
     }
-    receive()?;
-    match result(ticket) {
+    match receive(ticket)? {
         Ok([length, ..]) if length >= 7 => {}
         Err(StatusCode::ABORTED | StatusCode::CANCELLED) => {}
         _ => return Err(StatusCode::INTERNAL_FAILURE),
     }
     fence()?;
     syscall::call(OBJ_CLOSE, port, [0; 4])?;
+    if after_write != before {
+        return Err(StatusCode::INTERNAL_FAILURE);
+    }
     Ok(())
 }

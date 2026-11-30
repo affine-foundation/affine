@@ -196,6 +196,7 @@ The selector numbering is by group. A group has 64 numbers.
      - Device
      - ``device_css_info``, ``device_bind``, ``device_map_dma``, ``device_submit``,
        ``transfer_query``, ``transfer_cancel``, ``device_fence``,
+       ``device_unmap_dma``, ``device_reset``, ``device_derive_extent``,
        ``device_mmio``
    * - 0x1C0--0x1FF
      - Machine

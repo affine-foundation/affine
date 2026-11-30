@@ -228,3 +228,12 @@ status = "active"
 text = "ZXF.INIT HAS NO VALID TRUSTED PUBLIC KEY"
 description = "A signed root image was staged but the nucleus lacks a valid Ed25519 public key for verification."
 solution = "Build the nucleus with the dedicated root public key."
+
+[[message]]
+number = 27
+severity = "E"
+status = "active"
+text = "PROGRAM CALL SETUP FAILED WITH STATUS {status}"
+args = [{ name = "status", ty = "u32", fmt = "hex", description = "Affine status code returned by linkage setup." }]
+description = "The scheduler could not prepare a Thread's program-call linkage."
+solution = "Check address-space configuration, processor facilities and Pool availability."

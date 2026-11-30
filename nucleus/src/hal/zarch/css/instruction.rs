@@ -94,6 +94,7 @@ impl Schib {
     pub(super) fn status(&self) -> Scsw {
         Scsw {
             control: self.0[7],
+            command_address: self.0[8],
             status: self.0[9],
         }
     }
@@ -110,6 +111,7 @@ pub(super) struct CommandOrb {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Scsw {
     control: u32,
+    command_address: u32,
     status: u32,
 }
 
@@ -119,7 +121,9 @@ impl Scsw {
     const SECONDARY: u32 = 1 << 1;
     const START: u32 = 1 << 14;
     const CLEAR: u32 = 1 << 12;
+    const FUNCTION: u32 = 0x7000;
     const ACTIVITY: u32 = 0x0000_0FE0;
+    const CLEAR_PENDING: u32 = 1 << 8;
     const INTERMEDIATE: u32 = 1 << 3;
     const PRIMARY: u32 = 1 << 2;
     const PENDING: u32 = 1;
@@ -132,8 +136,12 @@ impl Scsw {
         self.control & (Self::ACTIVITY | Self::PENDING) == 0
     }
 
-    pub(super) fn cleared(self) -> bool {
-        self.control & (Self::CLEAR | Self::ACTIVITY | Self::PENDING) == Self::CLEAR | Self::PENDING
+    /// Clear-function ending status. The clear-pending bit in the IRB
+    /// reports that the channel could not confirm issuing a clear signal.
+    pub(super) fn clear_result(self) -> Option<bool> {
+        let fields = Self::FUNCTION | Self::ACTIVITY | Self::STATUS;
+        (self.control & (fields & !Self::CLEAR_PENDING) == Self::CLEAR | Self::PENDING)
+            .then_some(self.control & Self::CLEAR_PENDING == 0)
     }
 
     pub(super) fn solicited_start(self) -> bool {
@@ -144,7 +152,8 @@ impl Scsw {
 
     pub(super) fn start_ended(self) -> bool {
         let status = self.control & Self::STATUS;
-        self.solicited_start()
+        self.control & Self::FUNCTION == Self::START
+            && self.solicited_start()
             && self.control & (Self::ACTIVITY | Self::INTERMEDIATE) == 0
             && (status & Self::SECONDARY != 0
                 || status == Self::PENDING
@@ -165,6 +174,10 @@ impl Scsw {
 
     pub(super) fn residual(self) -> Option<u16> {
         (self.control & Self::PRIMARY != 0).then_some(self.status as u16)
+    }
+
+    pub(super) fn command_address(self) -> u32 {
+        self.command_address & 0x7FFF_FFFF
     }
 
     pub(super) fn raw(self) -> u64 {
@@ -228,6 +241,7 @@ pub(super) fn test(id: SubchannelId) -> Test {
     );
     let status = Scsw {
         control: irb.0[0],
+        command_address: irb.0[1],
         status: irb.0[2],
     };
     match cc {

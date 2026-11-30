@@ -3,6 +3,7 @@
 
 //! z/Architecture access-register translation for bounded Thread windows.
 
+use super::program_call::ProgramCall;
 use crate::{
     mm::{
         dat::{Dat, Permissions, Root, SpaceOwner},
@@ -45,6 +46,13 @@ struct ArtStorage {
     ale_generations: [u16; ACCESS_LIST_ENTRIES],
     primary_ales: [Ale; 8],
     astes: [Aste; MAX_WINDOWS + 1],
+}
+
+#[repr(C)]
+struct AddressSpaceStorage<'a, 'ipl> {
+    art: ArtStorage,
+    // Keep software ownership outside the hardware table layout.
+    program_call: Option<ProgramCall<'a, 'ipl>>,
 }
 
 #[repr(C)]
@@ -134,7 +142,8 @@ const _: () = {
     assert!(offset_of!(ArtStorage, primary_ales).is_multiple_of(128));
     assert!(offset_of!(ArtStorage, astes) % 128 == 0);
     assert!(offset_of!(ArtStorage, astes) % ASTE_BYTES as usize == 0);
-    assert!(size_of::<ArtStorage>() <= STORAGE_BYTES);
+    assert!(offset_of!(AddressSpaceStorage<'_, '_>, art) == 0);
+    assert!(size_of::<AddressSpaceStorage<'_, '_>>() <= STORAGE_BYTES);
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -270,6 +279,7 @@ impl<'a, 'ipl> ArtContext<'a, 'ipl> {
             uses: core::array::from_fn(|_| LiveUse::new()),
             lend_slots: 0,
         };
+        unsafe { context.program_call_slot().write(None) };
         Ok(context)
     }
 
@@ -280,6 +290,9 @@ impl<'a, 'ipl> ArtContext<'a, 'ipl> {
         // not rely on callers to remember a separate detach step in that
         // path, and never drop a live mapping without unregistering it.
         self.detach_all(context);
+        if let Some(call) = unsafe { self.program_call_slot().replace(None) } {
+            call.release(context);
+        }
         self.pool.close(context);
         unsafe { self.backing.release(context) };
     }
@@ -290,6 +303,24 @@ impl<'a, 'ipl> ArtContext<'a, 'ipl> {
 
     pub const fn primary_origin(&self) -> u32 {
         ((self.physical.get() + offset_of_astes()) >> 6) as u32
+    }
+
+    fn program_call_slot(&self) -> *mut Option<ProgramCall<'a, 'ipl>> {
+        let storage = self
+            .storage
+            .cast::<AddressSpaceStorage<'a, 'ipl>>()
+            .as_ptr();
+        unsafe { &raw mut (*storage).program_call }
+    }
+
+    pub(crate) fn install_program_call(&mut self, call: ProgramCall<'a, 'ipl>) {
+        let slot = unsafe { &mut *self.program_call_slot() };
+        assert!(slot.is_none(), "PROGRAM CALL LINKAGE ALREADY INSTALLED");
+        *slot = Some(call);
+    }
+
+    pub(crate) fn program_call(&self) -> Option<&ProgramCall<'a, 'ipl>> {
+        unsafe { &*self.program_call_slot() }.as_ref()
     }
 
     pub fn prepare_primary(&mut self, asce: u64) {

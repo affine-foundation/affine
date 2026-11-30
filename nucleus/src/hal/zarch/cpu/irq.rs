@@ -53,12 +53,21 @@ pub fn disable() {
 
 /// All enabled external subclasses must have initialized local handlers.
 pub(crate) unsafe fn with_external_enabled<R>(operation: impl FnOnce() -> R) -> R {
+    with_enabled::<EXTERNAL_MASK, _>(operation)
+}
+
+/// All enabled external and I/O subclasses must have initialized handlers.
+pub(crate) unsafe fn with_async_enabled<R>(operation: impl FnOnce() -> R) -> R {
+    with_enabled::<EXTERNAL_AND_IO_MASKS, _>(operation)
+}
+
+fn with_enabled<const MASK: u8, R>(operation: impl FnOnce() -> R) -> R {
     let mut saved = 0u8;
     unsafe {
         asm!(
             "stosm 0({ptr}), {mask}",
             ptr = in(reg_addr) &mut saved,
-            mask = const EXTERNAL_MASK,
+            mask = const MASK,
             options(nostack),
         );
     }

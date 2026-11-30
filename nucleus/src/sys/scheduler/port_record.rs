@@ -40,8 +40,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
             return Err(StatusCode::INVALID_ARGUMENT);
         }
         let mut bytes = [0; MESSAGE_RECORD_MAX_BYTES];
-        self.space
-            .get()
+        Self::primary_space(&self.space, &self.art)
             .copy_from_user(context, &mut bytes[..length], VirtAddr::new(address))
             .map_err(user_copy_status)?;
         let message =
@@ -128,8 +127,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
             [None; MESSAGE_TRANSFERS_MAX]
         } else {
             let mut bytes = [[0_u8; size_of::<u32>()]; MESSAGE_TRANSFERS_MAX];
-            self.space
-                .get()
+            Self::primary_space(&self.space, &self.art)
                 .copy_from_user(
                     context,
                     bytes.as_flattened_mut(),
@@ -341,8 +339,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
         // The CSpace gate excludes other handle users and revocation's slot
         // removal until the whole delivery commits or rolls back.
         reservation.expose();
-        self.space
-            .get()
+        Self::primary_space(&self.space, &self.art)
             .copy_to_user(
                 context,
                 VirtAddr::new(receive.address),

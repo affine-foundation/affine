@@ -30,8 +30,12 @@ Each milestone ends with tests that cite rule identifiers.
    Run ``WIN-*`` and ``INV-*`` on the model and target.
    Use the results to settle the window ABI and its hardware-profile checks.
 6. **Drive I/O from userspace.** Deliver discovered Device capabilities as
-   each class comes up. Start with the CSS console and DASD, then zPCI.
-   Exercise completion and fencing before enabling shared-ring submission.
+   each hardware binding comes up. Exercise completion and fencing with
+   mediated CSS console and DASD. Qualify one zPCI function by testing DMA
+   confinement, interrupt routing, and driver restart with outstanding I/O.
+   For QDIO, establish queue and buffer ownership and verify both survive
+   driver exit until the adapter is fenced. Expose native queues only on
+   profiles with proven confinement and teardown.
 7. **Evaluate native extensions.** Test and benchmark the PC-ss gate
    binding against Port rendezvous. Exercise ``GATE-*`` on the model and
    target before advertising it. Evaluate a Guest (SIE) context once
@@ -68,8 +72,15 @@ requires an idempotent operation or deduplication that survives the cutover.
 Program Call with space switching
 ---------------------------------
 
-The instruction prototype can start once Thread dispatch is available. Use a
-trusted leaf routine and a preallocated linkage stack. Test authorization,
-stack exhaustion and return across preemption. Before enabling calls between
-mutually distrustful participants, test caller state and window isolation,
-entry reuse, in-flight revocation and fault unwind (GATE-1 to GATE-4).
+The scheduler can install one stacking entry on a kernel-created Thread.
+The caller and callee use distinct Spaces with one shared CSpace and
+Budget. The IPL suite exercises a syscall that copies from callee memory,
+Signal wait and wake, PROGRAM RETURN, timer preemption, retirement,
+and rejected linkage indices. The echo benchmark measures dispatch with
+the same linkage code.
+
+User registration requires the authority checks and lifecycle in GATE-1
+to GATE-4. Qualify bounded nesting, caller register and window exposure,
+stale entry rejection, fault unwind and in-flight revocation before
+advertising a gate convention. Port IPC continues to provide independently
+scheduled servers and capability transfer.

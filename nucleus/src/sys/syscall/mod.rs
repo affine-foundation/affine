@@ -9,6 +9,7 @@ use crate::{
     hal::zarch::cpu::art::ArtContext,
     hal::zarch::cpu::clock::{ClockError, MONOTONIC_CLOCK, TimingFacilities},
     hal::zarch::cpu::{
+        ctlreg::Cr1,
         inventory::CPUS,
         user::{Event, PortOperation, ThreadOperation},
     },
@@ -22,16 +23,19 @@ use affine_abi::{
     status::StatusCode,
     syscall::{
         BUDGET_CONFIG, CAP_DROP, CAP_DUP, CAP_MINT, CAP_MOVE, CAP_REVOKE, CPU_SUMMARY,
-        CPU_TOPOLOGY, CSPACE_GROW, DEVICE_BIND, DEVICE_CSS_INFO, DEVICE_FENCE, TRANSFER_QUERY, DEVICE_SUBMIT, TRANSFER_CANCEL, FAULT_INFO, FAULT_REPLY, FUTEX_WAIT, FUTEX_WAKE, MACHINE_INFO,
-        MACHINE_INFO_RESTART_LIMITS, MACHINE_INFO_WINDOW_LIMITS, OBJ_CLOSE, OBJ_CREATE, OBJ_INFO,
-        POOL_MERGE, POOL_SPLIT, POOL_USAGE, PORT_CALL, PORT_CALL_INFO, PORT_CALL_RECORD, PORT_RECV,
-        PORT_RECV_RECORD, PORT_REPLY, PORT_REPLY_RECV, PORT_SEND, REGION_INFO, REGION_LOAD,
-        REGION_MERGE, REGION_SPLIT, REGION_ZERO, REPLY_DETACH, REPLY_SEND, SIGNAL_ARM, SIGNAL_BIND,
-        SIGNAL_CLEAR, SIGNAL_RAISE, SIGNAL_SOURCE, SIGNAL_WAIT, SPACE_MAP, SPACE_PROTECT,
-        SPACE_QUERY, SPACE_REPLACE, SPACE_UNMAP, THREAD_CANCEL_WAIT, THREAD_CONFIG, THREAD_EXIT,
+        CPU_TOPOLOGY, CSPACE_GROW, DEVICE_BIND, DEVICE_CSS_INFO, DEVICE_DERIVE_EXTENT,
+        DEVICE_FENCE, DEVICE_MAP_DMA, DEVICE_RESET, DEVICE_SUBMIT, DEVICE_UNMAP_DMA, FAULT_INFO,
+        FAULT_REPLY, FUTEX_WAIT, FUTEX_WAKE, MACHINE_INFO, MACHINE_INFO_RESTART_LIMITS,
+        MACHINE_INFO_WINDOW_LIMITS, OBJ_CLOSE, OBJ_CREATE, OBJ_INFO, POOL_MERGE, POOL_SPLIT,
+        POOL_USAGE, PORT_CALL, PORT_CALL_INFO, PORT_CALL_RECORD, PORT_RECV, PORT_RECV_RECORD,
+        PORT_REPLY, PORT_REPLY_RECV, PORT_SEND, REGION_INFO, REGION_LOAD, REGION_MERGE,
+        REGION_SPLIT, REGION_ZERO, REPLY_DETACH, REPLY_SEND, SIGNAL_ARM, SIGNAL_BIND, SIGNAL_CLEAR,
+        SIGNAL_RAISE, SIGNAL_SOURCE, SIGNAL_WAIT, SPACE_MAP, SPACE_PROTECT, SPACE_QUERY,
+        SPACE_REPLACE, SPACE_UNMAP, THREAD_CANCEL_WAIT, THREAD_CONFIG, THREAD_EXIT,
         THREAD_EXIT_INFO, THREAD_FAULT_STATUS, THREAD_KILL, THREAD_REGS, THREAD_RESUME,
         THREAD_SET_FAULT, THREAD_SET_PRIORITY, THREAD_START, THREAD_STOP, THREAD_WAIT_INFO,
-        THREAD_YIELD, TIME_NOW, WINDOW_BIND, WINDOW_INFO, WINDOW_UNBIND,
+        THREAD_YIELD, TIME_NOW, TRANSFER_CANCEL, TRANSFER_QUERY, WINDOW_BIND, WINDOW_INFO,
+        WINDOW_UNBIND,
     },
     thread::InitialRegisters,
 };
@@ -149,7 +153,13 @@ pub unsafe fn dispatch(
     }
     if scheduled && let Some(operation) = device_operation(call) {
         return match operation {
-            Ok(operation) => (Ok([0; 3]), Event::Device { handle: call.handle, operation }),
+            Ok(operation) => (
+                Ok([0; 3]),
+                Event::Device {
+                    handle: call.handle,
+                    operation,
+                },
+            ),
             Err(status) => (Err(status), Event::Interrupted),
         };
     }
@@ -197,18 +207,7 @@ pub unsafe fn dispatch(
         };
         return (Ok([0; 3]), event);
     }
-    let result = unsafe { dispatch_call(context, call) };
-    // A newly armed local timer can be earlier than the current user slice.
-    let event = if scheduled
-        && (call.selector == SIGNAL_ARM && result.is_ok()
-            || call.selector == FUTEX_WAKE && result.is_ok_and(|words| words[0] != 0)
-            || call.selector == REPLY_SEND && result.is_ok())
-    {
-        Event::Yield
-    } else {
-        Event::Interrupted
-    };
-    (result, event)
+    (unsafe { dispatch_call(context, call) }, Event::Interrupted)
 }
 
 fn thread_operation(call: Call) -> Result<Option<ThreadOperation>, StatusCode> {
@@ -301,6 +300,7 @@ unsafe fn dispatch_call(context: &mut KernelContext<'_>, call: Call) -> Reply {
         OBJ_CREATE => object_create,
         OBJ_INFO => object_info,
         DEVICE_CSS_INFO => css_device_info,
+        DEVICE_DERIVE_EXTENT => device_derive_extent,
         CAP_MOVE => cap_move,
         CAP_DUP | CAP_MINT => cap_derive,
         CSPACE_GROW => cspace_grow,
@@ -337,14 +337,31 @@ unsafe fn dispatch_call(context: &mut KernelContext<'_>, call: Call) -> Reply {
 fn device_operation(call: Call) -> Option<Result<device::Operation, StatusCode>> {
     use device::Operation;
     let operation = match (call.selector, call.args) {
-        (DEVICE_BIND, [port, badge, 0, 0]) => Operation::Bind { port: Handle::from_raw(port), badge },
-        (DEVICE_SUBMIT, [operation, address, length, 0]) => Operation::Submit { operation, address, length },
+        (DEVICE_BIND, [port, badge, 0, 0]) => Operation::Bind {
+            port: Handle::from_raw(port),
+            badge,
+        },
+        (DEVICE_SUBMIT, [operation, address, length, 0]) => Operation::Submit {
+            operation,
+            address,
+            length,
+        },
+        (DEVICE_MAP_DMA, [region, offset, length, direction]) => Operation::MapDma {
+            region: Handle::from_raw(region),
+            offset,
+            length,
+            direction,
+        },
+        (DEVICE_UNMAP_DMA, [binding, 0, 0, 0]) => Operation::UnmapDma(binding),
         (TRANSFER_QUERY, [ticket, 0, 0, 0]) => Operation::Result(ticket),
         (TRANSFER_CANCEL, [ticket, 0, 0, 0]) => Operation::Cancel(ticket),
         (DEVICE_FENCE, [0, 0, 0, 0]) => Operation::Fence,
-        (DEVICE_BIND | DEVICE_SUBMIT | TRANSFER_QUERY | TRANSFER_CANCEL | DEVICE_FENCE, _) => {
-            return Some(Err(StatusCode::INVALID_ARGUMENT));
-        }
+        (DEVICE_RESET, [0, 0, 0, 0]) => Operation::Reset,
+        (
+            DEVICE_BIND | DEVICE_SUBMIT | TRANSFER_QUERY | TRANSFER_CANCEL | DEVICE_FENCE
+            | DEVICE_RESET | DEVICE_UNMAP_DMA,
+            _,
+        ) => return Some(Err(StatusCode::INVALID_ARGUMENT)),
         _ => return None,
     };
     Some(Ok(operation))
@@ -366,10 +383,20 @@ unsafe fn active_domain<'a, 'ipl>(
     let active = context.cpu().active_domain.0.load(Ordering::Acquire);
     let domain =
         unsafe { active.cast::<Domain<'a, 'ipl>>().as_ref() }.ok_or(StatusCode::INVALID_HANDLE)?;
+    let mut space = unsafe { &*domain.space };
+    if let Some(alternate) = domain.alternate {
+        let alternate = unsafe { &*alternate };
+        let asce = unsafe { Cr1::read() }.0;
+        if asce == alternate.asce() {
+            space = alternate;
+        } else if asce != space.asce() {
+            return Err(StatusCode::INVALID_ADDRESS);
+        }
+    }
     Ok(unsafe {
         (
             &mut *domain.objects,
-            &*domain.space,
+            space,
             domain.art.map(|art| &mut *art),
             domain.thread,
         )
@@ -400,32 +427,42 @@ pub fn with_user_objects<'a, 'ipl, R>(
     objects: *mut ObjectSpace<'a, 'ipl>,
     user: impl FnOnce() -> R,
 ) -> Result<R, UserDispatchError> {
-    with_user_domain(context, space, objects, None, None, user)
+    with_user_domain(context, space, None, objects, None, None, user)
 }
 
 pub fn with_user_art<'a, 'ipl, R>(
     context: &mut KernelContext<'_>,
     space: &AddressSpace<'a, 'ipl>,
+    alternate: Option<&AddressSpace<'a, 'ipl>>,
     objects: *mut ObjectSpace<'a, 'ipl>,
     art: *mut ArtContext<'a, 'ipl>,
     thread: Option<crate::sys::objects::PublishedThread>,
     user: impl FnOnce() -> R,
 ) -> Result<R, UserDispatchError> {
-    with_user_domain(context, space, objects, Some(art), thread, user)
+    with_user_domain(context, space, alternate, objects, Some(art), thread, user)
 }
 
 fn with_user_domain<'a, 'ipl, R>(
     context: &mut KernelContext<'_>,
     space: &AddressSpace<'a, 'ipl>,
+    alternate: Option<&AddressSpace<'a, 'ipl>>,
     objects: *mut ObjectSpace<'a, 'ipl>,
     art: Option<*mut ArtContext<'a, 'ipl>>,
     thread: Option<crate::sys::objects::PublishedThread>,
     user: impl FnOnce() -> R,
 ) -> Result<R, UserDispatchError> {
+    if let Some(alternate) = alternate {
+        // Register the candidate CPU for invalidation before hardware can
+        // switch to this root. This also checks the local DAT facilities.
+        alternate
+            .record_execution(context)
+            .map_err(UserDispatchError::AddressSpace)?;
+    }
     let active = &context.cpu().active_domain;
     let domain = Domain {
         objects,
         space,
+        alternate: alternate.map(ptr::from_ref),
         art,
         thread,
     };
@@ -440,6 +477,7 @@ fn with_user_domain<'a, 'ipl, R>(
 struct Domain<'a, 'ipl> {
     objects: *mut ObjectSpace<'a, 'ipl>,
     space: *const AddressSpace<'a, 'ipl>,
+    alternate: Option<*const AddressSpace<'a, 'ipl>>,
     art: Option<*mut ArtContext<'a, 'ipl>>,
     thread: Option<crate::sys::objects::PublishedThread>,
 }

@@ -499,12 +499,13 @@ impl<'a, 'ipl> SignalRef<'a, 'ipl> {
         &self,
         context: &mut KernelContext<'_, RANK>,
     ) -> Result<(), StatusCode> {
-        self.0.get().binding.with(context, |binding, _| {
-            if binding.port.is_none() {
-                return Err(StatusCode::HANDLER_UNAVAILABLE);
-            }
+        self.0.get().binding.with(context, |binding, held| {
+            let port = binding.port.as_ref().ok_or(StatusCode::HANDLER_UNAVAILABLE)?;
             for authority in &binding.port_authority {
                 authority.check_live()?;
+            }
+            if !port.get().can_receive(held) {
+                return Err(StatusCode::PEER_CLOSED);
             }
             Ok(())
         })

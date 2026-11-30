@@ -12,9 +12,9 @@ mod svc;
 mod wait;
 
 pub(crate) use context::IrqContext;
+pub(in crate::hal::zarch) use dispatch::{DispatchResult, RegistrationError, register};
 pub(in crate::hal::zarch) use entry::hal_early_setup;
 pub(super) use entry::{InterruptFrame, install};
-pub(in crate::hal::zarch) use dispatch::{DispatchResult, RegistrationError, register};
 pub(crate) use io::IoInterruption;
 pub(crate) use wait::{wait_for_external_call, wait_for_interrupt};
 

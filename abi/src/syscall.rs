@@ -259,10 +259,22 @@ pub const DEVICE_BIND: u64 = 0x181;
 pub const DEVICE_SUBMIT: u64 = 0x182;
 /// Consume the completed result of a Device (READ) ticket in R3.
 pub const TRANSFER_QUERY: u64 = 0x183;
-/// Request clear for a Device (WRITE) ticket in R3.
+/// Request cancellation for a Device (WRITE) ticket in R3.
 pub const TRANSFER_CANCEL: u64 = 0x184;
 /// Fence a Device (MANAGE) and release its Port binding if quiescent.
 pub const DEVICE_FENCE: u64 = 0x185;
+/// Pin a Device (MANAGE) DMA binding. R3–R6 are Region, offset, length,
+/// and direction. R3 returns an opaque binding token scoped to this CSpace.
+pub const DEVICE_MAP_DMA: u64 = 0x186;
+/// Release an idle DMA binding. R2 is a Device (MANAGE), R3 its token.
+pub const DEVICE_UNMAP_DMA: u64 = 0x187;
+/// Recover a quarantined Device (MANAGE) after matching hardware status.
+/// R3–R6 are zero. Retry NOT_QUIESCENT after the channel makes progress.
+pub const DEVICE_RESET: u64 = 0x188;
+/// Derive a 3390 Device capability. R3 is the destination CSpace slot,
+/// R4 the attenuated rights, R5 the first linear track and R6 the track count.
+/// R2 requires DUP. Return the derived handle in R3.
+pub const DEVICE_DERIVE_EXTENT: u64 = 0x189;
 
 /// Takes no arguments. Return discovered CPUs, online CPUs and the BSP's
 /// logical CPU index in R3 through R5.

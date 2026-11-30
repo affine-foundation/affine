@@ -2,9 +2,11 @@
 // Copyright (C) 2026 assembler-0
 
 mod cmdline;
+mod cpacf;
 mod cspace;
 mod dat;
 mod frames;
+mod ipc_benchmark;
 mod memory;
 mod pool;
 mod qspinlock;
@@ -40,6 +42,8 @@ enum Suite {
     Scheduler,
     Memory,
     Css,
+    Cpacf,
+    ProgramCall,
 }
 
 static ACTIVE_SUITE: AtomicU8 = AtomicU8::new(0);
@@ -66,6 +70,7 @@ pub fn run(
         clock::ipl_tests::run();
     });
     run_suite(Suite::Timestamp, logging::ipl_tests::run);
+    run_suite(Suite::Cpacf, || cpacf::run(context));
     run_suite(Suite::Memory, memory::run);
     run_suite(Suite::Frames, || frames::run(context, frames, roots));
     run_suite(Suite::Pool, || pool::run(context, frames, dat));
@@ -88,6 +93,7 @@ pub fn run(
     run_suite(Suite::Scheduler, || {
         scheduler::run(context, frames, dat, roots)
     });
+    run_suite(Suite::ProgramCall, || ipc_benchmark::run(context, frames, dat));
 }
 
 pub fn finish() {

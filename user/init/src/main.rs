@@ -5,6 +5,7 @@
 #![no_main]
 
 mod art;
+mod benchmark;
 mod detached;
 mod devices;
 mod faults;
@@ -27,9 +28,9 @@ use affine_abi::{
         BUDGET_CONFIG, CAP_DUP, CAP_MINT, CAP_MOVE, CAP_REVOKE, CPU_SUMMARY, CPU_TOPOLOGY,
         MACHINE_INFO, MACHINE_INFO_RESTART_LIMITS, OBJ_CLOSE, OBJ_CREATE, OBJ_INFO, POOL_USAGE,
         PORT_CALL, PORT_CALL_INFO, PORT_RECV, PORT_REPLY, PORT_REPLY_RECV, REGION_INFO,
-        REGION_LOAD, REGION_MERGE, REGION_SPLIT, REGION_ZERO, SIGNAL_ARM, SIGNAL_BIND,
-        SIGNAL_CLEAR, SIGNAL_LABEL, SIGNAL_RAISE, SIGNAL_TIMER_BIT, SPACE_MAP, SPACE_QUERY,
-        SPACE_UNMAP, THREAD_CANCEL_WAIT, THREAD_CONFIG, THREAD_EXIT_INFO, THREAD_KILL, THREAD_REGS,
+        REGION_MERGE, REGION_SPLIT, REGION_ZERO, SIGNAL_ARM, SIGNAL_BIND, SIGNAL_CLEAR,
+        SIGNAL_LABEL, SIGNAL_RAISE, SIGNAL_TIMER_BIT, SPACE_MAP, SPACE_QUERY, SPACE_UNMAP,
+        THREAD_CANCEL_WAIT, THREAD_CONFIG, THREAD_EXIT_INFO, THREAD_KILL, THREAD_REGS,
         THREAD_RESUME, THREAD_SET_PRIORITY, THREAD_START, THREAD_STOP, THREAD_WAIT_INFO,
         THREAD_YIELD, TIME_NOW,
     },
@@ -43,7 +44,6 @@ const CHILD_PRIORITY: u8 = 200;
 const REGISTER_SAVE_AREA: u64 = 160;
 const CALL_UNTIL_KILLED: u64 = 5;
 
-const BENCH_EXIT_TAG: u64 = 0xB000_0000_0000_0000;
 const NULL: Handle = Handle::from_raw(0);
 
 #[unsafe(no_mangle)]
@@ -80,8 +80,7 @@ fn start_child(
         || development == verified
         || !info.execution.contains(
             ExecutionFlags::ROOT_LAYOUT_VALIDATED
-                | ExecutionFlags::ROOT_BACKING_INITIALIZED
-                | ExecutionFlags::INSTRUCTION_EXECUTION_PROTECTION,
+                | ExecutionFlags::ROOT_BACKING_INITIALIZED,
         )
     {
         return Err(StatusCode::UNSUPPORTED);
@@ -137,7 +136,16 @@ fn start_child(
     }
 
     if !cfg!(feature = "ipc-benchmark") {
-        devices::check(&manifest, funding)?;
+        devices::check(
+            &manifest,
+            funding,
+            root_space,
+            info.base_page_bytes,
+            secondary.unwrap_or(cpu),
+        )?;
+    }
+    if cfg!(feature = "css-stress") {
+        return Ok(0);
     }
     let page = info.base_page_bytes;
     let child = image::Child::parse(page)?;
@@ -159,58 +167,16 @@ fn start_child(
     let stack = split_region(constants, page, funding, &mut vacant)?;
     let fault_page = split_region(stack, page, funding, &mut vacant)?;
     let replacement = split_region(fault_page, page, funding, &mut vacant)?;
-    let first_text_bytes = child.text.len().min(page as usize);
-    let (first_text, remaining_text) = child.text.split_at(first_text_bytes);
-    syscall::call(
-        REGION_LOAD,
-        code,
-        [
-            first_text.as_ptr().addr() as u64,
-            first_text.len() as u64,
-            0,
-            0,
-        ],
-    )?;
-    if remaining_text.is_empty() {
-        syscall::call(REGION_ZERO, code_second, [0; 4])?;
-    } else {
-        syscall::call(
-            REGION_LOAD,
-            code_second,
-            [
-                remaining_text.as_ptr().addr() as u64,
-                remaining_text.len() as u64,
-                0,
-                0,
-            ],
-        )?;
-    }
-    syscall::call(
-        REGION_LOAD,
-        constants,
-        [
-            child.constants.as_ptr().addr() as u64,
-            child.constants.len() as u64,
-            0,
-            0,
-        ],
-    )?;
-    syscall::call(REGION_ZERO, stack, [0; 4])?;
+    let pages = [code, code_second, constants, stack];
+    child.load(pages, page)?;
     syscall::call(REGION_ZERO, fault_page, [0; 4])?;
-    if info.execution.contains(ExecutionFlags::ART_VERIFIED) {
+    let art_verified = info.execution.contains(ExecutionFlags::ART_VERIFIED);
+    if art_verified && !cfg!(feature = "ipc-benchmark") {
         art::verify(root_space, fault_page, page)?;
     }
 
     let space = create_object(funding, ObjectType::Space, &mut vacant, 0)?;
-    map(space, code, CHILD_ENTRY, Rights::READ | Rights::EXEC)?;
-    map(
-        space,
-        code_second,
-        CHILD_ENTRY + page,
-        Rights::READ | Rights::EXEC,
-    )?;
-    map(space, constants, CHILD_ENTRY + 2 * page, Rights::READ)?;
-    map(space, stack, CHILD_STACK, Rights::READ | Rights::WRITE)?;
+    image::Child::map(space, pages, page)?;
     if !cfg!(feature = "ipc-benchmark") {
         let [raw, ..] = syscall::call(
             CAP_DUP,
@@ -256,7 +222,7 @@ fn start_child(
     }
 
     let budget = create_object(funding, ObjectType::Budget, &mut vacant, 0)?;
-    let configure_budget = |target| {
+    let configure_budget = |budget, target| {
         syscall::call(
             BUDGET_CONFIG,
             budget,
@@ -264,11 +230,32 @@ fn start_child(
         )
     };
     let child_stack = CHILD_STACK + page - REGISTER_SAVE_AREA;
-    let result = if cfg!(feature = "ipc-benchmark") {
-        configure_budget(cpu)?;
-        benchmark_ports(funding, &mut vacant, space, budget, child_stack)?
+    if cfg!(feature = "ipc-benchmark") {
+        configure_budget(budget, cpu)?;
+        let dispatch = benchmark::dispatch()?;
+        let art = art_verified
+            .then(|| benchmark::art(root_space, fault_page, page))
+            .transpose()?;
+        let mut ports = [benchmark::Samples { median: 0, maximum: 0 }; 2];
+        for (sample, mode) in ports.iter_mut().zip([ECHO, ECHO_REPLY_RECEIVE]) {
+            *sample = benchmark::ports(funding, &mut vacant, space, budget, child_stack, mode)?;
+        }
+        let remote = if let Some(peer) = secondary {
+            let remote_budget = create_object(funding, ObjectType::Budget, &mut vacant, 0)?;
+            configure_budget(remote_budget, peer)?;
+            let result = benchmark::ports(
+                funding, &mut vacant, space, remote_budget, child_stack, ECHO_REPLY_RECEIVE,
+            )?;
+            syscall::call(OBJ_CLOSE, remote_budget, [0; 4])?;
+            Some(result)
+        } else {
+            None
+        };
+        devices::report_benchmark(
+            &manifest, funding, vacant, benchmark::Results { dispatch, ports, remote, art },
+        )?;
     } else {
-        configure_budget(secondary.unwrap_or(cpu))?;
+        configure_budget(budget, secondary.unwrap_or(cpu))?;
         check_unstarted_exit_info(funding, vacant)?;
         const EXIT_CODE: u64 = 0x0123_4567_89AB_CDEF;
         for mode in [SPIN, EXIT] {
@@ -390,8 +377,7 @@ fn start_child(
             manifest_address,
             page,
         )?;
-        0
-    };
+    }
     syscall::call(SPACE_UNMAP, space, [CHILD_ENTRY, 0, 0, 0])?;
     syscall::call(SPACE_UNMAP, space, [CHILD_ENTRY + page, 0, 0, 0])?;
     syscall::call(SPACE_UNMAP, space, [CHILD_ENTRY + 2 * page, 0, 0, 0])?;
@@ -414,7 +400,7 @@ fn start_child(
     if syscall::call(POOL_USAGE, funding, [0; 4])? != baseline {
         return Err(StatusCode::INTERNAL_FAILURE);
     }
-    Ok(result)
+    Ok(0)
 }
 
 fn check_lineage_reclaim(funding: Handle, page: u64, first: u32) -> Result<(), StatusCode> {
@@ -735,55 +721,6 @@ pub(crate) fn create_port(funding: Handle, vacant: &mut u32) -> Result<Handle, S
         ],
     )?;
     Ok(Handle::from_raw(port))
-}
-
-fn benchmark_ports(
-    funding: Handle,
-    vacant: &mut u32,
-    space: Handle,
-    budget: Handle,
-    stack: u64,
-) -> Result<u64, StatusCode> {
-    let port = create_port(funding, vacant)?;
-    let server = launch_child(
-        funding,
-        vacant,
-        space,
-        budget,
-        stack,
-        ECHO,
-        Some((port, Rights::READ)),
-        0,
-    )?;
-    let round_trip = || -> Result<(), StatusCode> {
-        let [a, b, c] = CHILD_REQUEST;
-        let reply = syscall::call(PORT_CALL, port, [a, b, c, 0])?;
-        if reply == CHILD_REPLY {
-            Ok(())
-        } else {
-            Err(StatusCode::INTERNAL_FAILURE)
-        }
-    };
-    for _ in 0..BENCH_WARMUP {
-        round_trip()?;
-    }
-    let mut samples = [0; BENCH_BATCHES];
-    for sample in &mut samples {
-        let [start, ..] = syscall::call(TIME_NOW, NULL, [0; 4])?;
-        for _ in 0..BENCH_ROUNDS {
-            round_trip()?;
-        }
-        let [end, ..] = syscall::call(TIME_NOW, NULL, [0; 4])?;
-        *sample = (end - start) / BENCH_ROUNDS;
-    }
-    wait_for_child(server)?;
-    syscall::call(OBJ_CLOSE, server, [0; 4])?;
-    syscall::call(OBJ_CLOSE, port, [0; 4])?;
-    samples.sort_unstable();
-    // The exit log transports median and maximum batch means in nanoseconds.
-    let median = samples[BENCH_BATCHES / 2].min(0x3fff_ffff);
-    let maximum = samples[BENCH_BATCHES - 1].min(0x3fff_ffff);
-    Ok(BENCH_EXIT_TAG | (median << 30) | maximum)
 }
 
 fn check_ports(

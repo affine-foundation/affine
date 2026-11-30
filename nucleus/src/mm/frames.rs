@@ -785,6 +785,9 @@ impl<'ipl> FrameAllocator<'ipl> {
                     PublishedUse::FaultPort(thread) => {
                         UseOwner::FaultPort(unsafe { thread.retain() }?)
                     }
+                    PublishedUse::DeviceDma(device) => UseOwner::DeviceDma(
+                        unsafe { crate::libk::object_ref::ObjectRef::retain_published(device) }?,
+                    ),
                     PublishedUse::DeviceTransfer(device) => UseOwner::DeviceTransfer(
                         unsafe { crate::libk::object_ref::ObjectRef::retain_published(device) }?,
                     ),

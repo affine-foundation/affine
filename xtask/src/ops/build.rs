@@ -45,15 +45,43 @@ pub fn run(paths: &Paths, args: &BuildArgs) -> Result<BuildOutputs> {
 }
 
 pub fn build_nucleus(paths: &Paths, release: bool) -> Result<PathBuf> {
-    build_rust_binary(&paths.nucleus_dir, "affine", release, None, None)
+    build_rust_binary(&paths.nucleus_dir, "affine", release, None, None, &[])
+}
+
+pub(super) fn build_verified_nucleus(paths: &Paths, key: &Path) -> Result<PathBuf> {
+    build_rust_binary(
+        &paths.nucleus_dir,
+        "affine",
+        true,
+        None,
+        Some(&paths.cache_dir.join("root-authentication-target")),
+        &[("AFFINE_ROOT_PUBLIC_KEY", key)],
+    )
 }
 
 pub fn build_init(paths: &Paths, benchmark: bool) -> Result<PathBuf> {
+    let target = paths.cache_dir.join("ipc-benchmark-target");
+    build_init_with_feature(paths, benchmark.then_some(("ipc-benchmark", &target)))
+}
+
+pub(super) fn build_css_stress_init(paths: &Paths) -> Result<PathBuf> {
+    let target = paths.cache_dir.join("css-stress-target");
+    build_init_with_feature(paths, Some(("css-stress", &target)))
+}
+
+fn build_init_with_feature(paths: &Paths, feature: Option<(&str, &Path)>) -> Result<PathBuf> {
     let directory = paths.repo_root.join("user/init");
-    let target_dir = paths.cache_dir.join("ipc-benchmark-target");
-    let feature = benchmark.then_some(("ipc-benchmark", target_dir.as_path()));
-    let child = build_rust_binary(&directory, "affine-child", true, feature, None)?;
-    build_rust_binary(&directory, "affine-init", true, feature, Some(&child))
+    let (feature, target) = feature.unzip();
+    let child = build_rust_binary(&directory, "affine-child", true, feature, target, &[])?;
+    let dasd = build_rust_binary(&directory, "affine-dasd", true, feature, target, &[])?;
+    build_rust_binary(
+        &directory,
+        "affine-init",
+        true,
+        feature,
+        target,
+        &[("AFFINE_CHILD_IMAGE", &child), ("AFFINE_DASD_IMAGE", &dasd)],
+    )
 }
 
 pub fn build_ipl_tests(paths: &Paths) -> Result<PathBuf> {
@@ -62,8 +90,9 @@ pub fn build_ipl_tests(paths: &Paths) -> Result<PathBuf> {
         &paths.nucleus_dir,
         "affine",
         true,
-        Some(("ipl-tests", &target_dir)),
-        None,
+        Some("ipl-tests"),
+        Some(&target_dir),
+        &[],
     )
 }
 
@@ -71,8 +100,9 @@ fn build_rust_binary(
     directory: &Path,
     name: &str,
     release: bool,
-    feature: Option<(&str, &Path)>,
-    child: Option<&Path>,
+    feature: Option<&str>,
+    target_dir: Option<&Path>,
+    environment: &[(&str, &Path)],
 ) -> Result<PathBuf> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(directory)
@@ -86,15 +116,15 @@ fn build_rust_binary(
     if release {
         cmd.arg("--release");
     }
-    if let Some((feature, target_dir)) = feature {
-        cmd.args(["--features", feature, "--target-dir"])
-            .arg(target_dir);
+    if let Some(feature) = feature {
+        cmd.args(["--features", feature]);
+    }
+    if let Some(target_dir) = target_dir {
+        cmd.arg("--target-dir").arg(target_dir);
     }
 
-    if let Some(child) = child {
-        cmd.env("AFFINE_CHILD_IMAGE", child);
-    }
     if name == "affine"
+        && !environment.iter().any(|(name, _)| *name == "AFFINE_ROOT_PUBLIC_KEY")
         && let Some(path) = std::env::var_os("AFFINE_ROOT_PUBLIC_KEY")
     {
         let path = PathBuf::from(path);
@@ -103,6 +133,7 @@ fn build_rust_binary(
             .with_context(|| format!("resolve root public key {}", path.display()))?;
         cmd.env("AFFINE_ROOT_PUBLIC_KEY", key);
     }
+    cmd.envs(environment.iter().copied());
 
     eprintln!("+ {cmd:?}");
     let output = cmd

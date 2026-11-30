@@ -49,7 +49,7 @@ text = "CSS {set}.{number} OP {operation} FAILED {detail}"
 args = [
     { name = "set", ty = "u16", fmt = "dec", description = "Subchannel set." },
     { name = "number", ty = "u16", fmt = "hex", description = "Subchannel number." },
-    { name = "operation", ty = "u8", fmt = "dec", description = "1 lookup, 2 claim, 3 path selection, 4 enable, 5 start, 6 clear, 7 disable, 8 completion, 9 invalid command, 10 cancel, 11 readback, 12 test, 13 start rollback." },
+    { name = "operation", ty = "u8", fmt = "dec", description = "1 lookup, 2 claim, 3 path selection, 4 enable, 5 start, 6 clear, 7 disable, 8 completion, 9 invalid command, 10 cancel, 11 readback, 12 test, 13 start rollback, 14 ending status timeout." },
     { name = "detail", ty = "u64", fmt = "hex", description = "Condition code or subchannel status when available." },
 ]
 description = "A CSS control operation or channel program failed."

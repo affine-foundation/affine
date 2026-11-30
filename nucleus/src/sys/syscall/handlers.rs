@@ -462,6 +462,21 @@ pub(super) fn cap_derive(
     Ok([handle.raw(), 0, 0])
 }
 
+pub(super) fn device_derive_extent(
+    objects: &mut ObjectAccess<'_, '_, '_>,
+    context: &mut KernelContext<'_>,
+    call: Call,
+) -> Reply {
+    let [index, rights, first, tracks] = call.args;
+    let (index, rights) = creation_arguments(index, rights)?;
+    let first = u32::try_from(first).map_err(|_| StatusCode::INVALID_ARGUMENT)?;
+    let tracks = u32::try_from(tracks).map_err(|_| StatusCode::INVALID_ARGUMENT)?;
+    let extent =
+        affine_abi::device::EckdExtent::new(first, tracks).ok_or(StatusCode::INVALID_ARGUMENT)?;
+    let handle = objects.derive_device_extent(context, call.handle, index, rights, extent)?;
+    Ok([handle.raw(), 0, 0])
+}
+
 pub(super) fn cap_move(
     objects: &mut ObjectAccess<'_, '_, '_>,
     context: &mut KernelContext<'_>,

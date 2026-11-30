@@ -4,6 +4,8 @@
 #![no_std]
 #![no_main]
 
+#[path = "child/dasd.rs"]
+mod dasd;
 #[path = "../syscall.rs"]
 mod syscall;
 #[path = "../workload.rs"]
@@ -15,7 +17,7 @@ use affine_abi::{
     status::StatusCode,
     syscall::{
         FUTEX_WAIT, FUTEX_WAKE, OBJ_INFO, PORT_CALL, PORT_CALL_INFO, PORT_CALL_RECORD,
-        PORT_MESSAGE, PORT_RECV, PORT_RECV_RECORD, PORT_REPLY, PORT_SEND, REPLY_SEND, SIGNAL_ARM,
+        PORT_MESSAGE, PORT_RECV, PORT_RECV_RECORD, PORT_REPLY, PORT_REPLY_RECV, PORT_SEND, REPLY_SEND, SIGNAL_ARM,
         SIGNAL_LABEL, SIGNAL_POOL_BIT, SIGNAL_WAIT, TIME_NOW,
     },
 };
@@ -28,6 +30,10 @@ const PRIVATE_VALUE: u64 = 0x5555_6666_7777_8888;
 #[unsafe(link_section = ".text.entry")]
 #[unsafe(no_mangle)]
 extern "C" fn child_entry(mode: u64, port: u64, deadline: u64, control: u64) -> ! {
+    if matches!(mode, DASD_READ | DASD_SERVER_GONE) {
+        let result = dasd::read(mode, Handle::from_raw(port), deadline, control);
+        syscall::exit(result.map_or_else(|status| u64::from(status.raw()), |_| CHILD_EXIT));
+    }
     if mode == PAGE_FAULT {
         unsafe {
             core::arch::asm!(
@@ -307,16 +313,8 @@ extern "C" fn child_entry(mode: u64, port: u64, deadline: u64, control: u64) -> 
         }
         syscall::exit(CHILD_EXIT);
     }
-    if mode == ECHO {
-        for _ in 0..BENCH_WARMUP + BENCH_ROUNDS * BENCH_BATCHES as u64 {
-            let Ok([a, b, c, token]) = syscall::call_registers(PORT_RECV, port, [0; 4]) else {
-                syscall::exit(0xBAD8);
-            };
-            if syscall::call_registers(PORT_REPLY, token, [c, b, a, 0]).is_err() {
-                syscall::exit(0xBAD9);
-            }
-        }
-        syscall::exit(CHILD_EXIT);
+    if mode == ECHO || mode == ECHO_REPLY_RECEIVE {
+        echo(port, mode == ECHO_REPLY_RECEIVE);
     }
     if mode == ARM_SIGNAL {
         let Ok([now, ..]) = syscall::call_registers(TIME_NOW, 0, [0; 4]) else {
@@ -418,6 +416,28 @@ extern "C" fn child_entry(mode: u64, port: u64, deadline: u64, control: u64) -> 
 }
 
 #[inline(never)]
+fn echo(port: u64, fused: bool) -> ! {
+    let receive = || syscall::call_registers(PORT_RECV, port, [0; 4]);
+    let mut request = receive();
+    let count = BENCH_WARMUP + BENCH_ROUNDS * BENCH_BATCHES as u64;
+    for remaining in (0..count).rev() {
+        let Ok([a, b, c, token]) = request else {
+            syscall::exit(0xBAD8);
+        };
+        if fused && remaining != 0 {
+            request = syscall::call_registers(PORT_REPLY_RECV, token, [c, b, a, port]);
+        } else {
+            if syscall::call_registers(PORT_REPLY, token, [c, b, a, 0]).is_err() {
+                syscall::exit(0xBAD9);
+            }
+            if remaining != 0 {
+                request = receive();
+            }
+        }
+    }
+    syscall::exit(CHILD_EXIT)
+}
+
 fn receive_lend(port: u64, scenario: u64, control: u64) -> ! {
     use affine_abi::ipc::CapabilityTransfer;
     use affine_abi::syscall::{CAP_REVOKE, REPLY_DETACH, THREAD_YIELD, WINDOW_INFO};

@@ -4,6 +4,25 @@
 use super::*;
 
 impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
+    pub(in crate::sys) fn cspace_incarnation(&self) -> core::num::NonZeroU64 {
+        self.slots.incarnation()
+    }
+
+    pub(in crate::sys) fn track_device(
+        &self,
+        device: &DeviceRef<'a, 'ipl>,
+    ) -> Result<(), StatusCode> {
+        let mut devices = self.slots.0.devices.borrow_mut();
+        if devices.iter().any(|tracked| tracked.ptr_eq(device)) {
+            return Ok(());
+        }
+        if devices.is_full() {
+            return Err(StatusCode::LIMIT_EXCEEDED);
+        }
+        devices.push(device.try_clone()?).ok().unwrap();
+        Ok(())
+    }
+
     pub(crate) fn prepare_ipc_capability(
         &mut self,
         context: &mut KernelContext<'_>,
@@ -139,6 +158,32 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         self.slots
             .insert_from_with_storage(source, index, |cap, storage, location| {
                 cap.derive(context, storage, Some(location), rights, new_badge)
+            })
+    }
+
+    pub fn derive_device_extent(
+        &mut self,
+        context: &mut KernelContext<'_>,
+        source: Handle,
+        index: u32,
+        rights: Rights,
+        requested: EckdExtent,
+    ) -> Result<Handle, StatusCode> {
+        self.slots
+            .insert_from_with_storage(source, index, |cap, storage, location| {
+                let Object::Device { scope, .. } = cap.object else {
+                    return Err(StatusCode::WRONG_TYPE);
+                };
+                cap.require(rights | Rights::DUP)?;
+                if !scope.contains_css_extent(requested) {
+                    return Err(StatusCode::MISSING_RIGHT);
+                }
+                let mut derived = cap.derive(context, storage, Some(location), rights, None)?;
+                let Object::Device { scope, .. } = &mut derived.object else {
+                    unreachable!("DERIVED DEVICE CAPABILITY CHANGED TYPE");
+                };
+                *scope = DeviceScope::CssExtent(requested);
+                Ok(derived)
             })
     }
 
@@ -346,13 +391,25 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         index: u32,
         device: DeviceRef<'a, 'ipl>,
     ) -> Result<Handle, StatusCode> {
-        let rights = Rights::QUERY | Rights::DUP | Rights::REVOKE | Rights::MANAGE
-            | Rights::READ | Rights::WRITE;
-        let capability = Capability::root(Object::Device(device), rights);
-        self.slots.insert(index, capability).map_err(|(error, capability)| {
-            retire_capability(context, capability);
-            error.into()
-        })
+        let rights = Rights::QUERY
+            | Rights::DUP
+            | Rights::REVOKE
+            | Rights::MANAGE
+            | Rights::READ
+            | Rights::WRITE;
+        let capability = Capability::root(
+            Object::Device {
+                device,
+                scope: DeviceScope::Whole,
+            },
+            rights,
+        );
+        self.slots
+            .insert(index, capability)
+            .map_err(|(error, capability)| {
+                retire_capability(context, capability);
+                error.into()
+            })
     }
 
     pub(in crate::sys) fn css_device_info(
@@ -360,20 +417,24 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         handle: Handle,
     ) -> Result<affine_abi::device::CssDeviceInfo, StatusCode> {
         self.device_authority(handle, Rights::QUERY)
-            .map(|(device, _)| device.get().css)
+            .map(|access| access.device.get().css_info())
     }
 
     pub(in crate::sys) fn device_authority(
         &self,
         handle: Handle,
         rights: Rights,
-    ) -> Result<(&DeviceRef<'a, 'ipl>, &Lineage<'a, 'ipl>), StatusCode> {
+    ) -> Result<crate::sys::device::Authority<'_, 'a, 'ipl>, StatusCode> {
         let cap = self.slots.get(handle)?;
-        let Object::Device(device) = &cap.object else {
+        let Object::Device { device, scope } = &cap.object else {
             return Err(StatusCode::WRONG_TYPE);
         };
         cap.require(rights)?;
-        Ok((device, &cap.lineage))
+        Ok(crate::sys::device::Authority {
+            device,
+            lineage: &cap.lineage,
+            scope: *scope,
+        })
     }
 
     /// Install an initial Region grant supplied by the kernel at boot.
@@ -519,13 +580,22 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         Ok((region, address, &cap.lineage))
     }
 
-    pub fn region_info(&self, handle: Handle) -> Result<(u64, u64), StatusCode> {
+    pub(in crate::sys) fn region_authority(
+        &self,
+        handle: Handle,
+        rights: Rights,
+    ) -> Result<(&RegionRef<'a, 'ipl>, &Lineage<'a, 'ipl>), StatusCode> {
         let cap = self.slots.get(handle)?;
-        let Object::Region(owner) = &cap.object else {
+        let Object::Region(region) = &cap.object else {
             return Err(StatusCode::WRONG_TYPE);
         };
-        cap.require(Rights::QUERY)?;
-        Ok((owner.get().physical().byte_len(), PAGE_SIZE))
+        cap.require(rights)?;
+        Ok((region, &cap.lineage))
+    }
+
+    pub fn region_info(&self, handle: Handle) -> Result<(u64, u64), StatusCode> {
+        let (region, _) = self.region_authority(handle, Rights::QUERY)?;
+        Ok((region.get().physical().byte_len(), PAGE_SIZE))
     }
 
     pub fn region_load(
@@ -1173,7 +1243,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
             Object::Budget(budget) => (ObjectType::Budget, budget.get().incarnation()),
             Object::Port { port, .. } => (ObjectType::Port, port.get().incarnation()),
             Object::Signal(signal) => (ObjectType::Signal, signal.incarnation()),
-            Object::Device(device) => (ObjectType::Device, device.get().incarnation),
+            Object::Device { device, .. } => (ObjectType::Device, device.get().incarnation),
             Object::Reply(_) => return Err(StatusCode::MISSING_RIGHT),
             Object::Thread(thread) => (ObjectType::Thread, thread.get().incarnation),
         };

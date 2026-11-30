@@ -8,6 +8,7 @@ use crate::hal::zarch::cpu::{
     ipi::{self, IpiError},
     irq,
     percpu::PerCpu,
+    sclp,
 };
 use crate::hal::zarch::init::protocol;
 use crate::libk::cmdline::{CMDLINE_HAL_CLOCK, CommandLine, LookupError};
@@ -81,6 +82,13 @@ pub(super) unsafe fn initialize(
         .map_err(IplError::Cpu)?;
     let command_line = unsafe { command_line(validated) };
     logging::configure_trace(&command_line);
+    unsafe {
+        KernelContext::enter(cpu, |context| match sclp::initialize(context) {
+            Ok(true) => trace!(Hal, "SCLP LINE CONSOLE READY"),
+            Ok(false) => trace!(Hal, "SCLP LINE OUTPUT UNAVAILABLE"),
+            Err(error) => trace!(Hal, "SCLP EVENT MASK FAILED {:?}", error),
+        });
+    }
     trace!(
         Hal,
         "IPL CPU ADDRESS {:04X} PREFIX {:08X} DISCOVERED CPUS {}",

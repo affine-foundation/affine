@@ -273,16 +273,34 @@ that word in enqueue order and returns the number removed.
 Register round-trip benchmark
 -----------------------------
 
-Build the Rust benchmark workload as a separate root ELF and package it
-through ZXFL. The benchmark measures only the Port round trip.
+Run the Port and PC-ss workloads under Hercules.
 
 .. code-block:: sh
 
-   cargo xtask build --only ipc-benchmark
+   cargo xtask test --cpus 4 --ipc-benchmark
 
-The client warms up with 32 round trips and measures nine batches of 128
-round trips with ``time_now``. Each sample is a batch mean in nanoseconds per
-round trip and includes ordinary SVC dispatch, Thread switches and Budget
-enforcement. The root Thread exits with a tagged status containing the median
-and maximum Port samples. This is a Hercules emulator measurement and is not a
-shared-memory or PC-ss comparison.
+The Port and PC-ss echo paths validate a three-register reply, warm up with
+32 round trips, and measure nine batches of 128 round trips with STCK. The
+report gives the median and maximum batch mean in nanoseconds per round trip.
+
+The Rust root ELF measures Port IPC through ordinary system calls, Thread
+switches and Budget enforcement. It measures both separate reply and receive
+and the fused reply-receive operation on the IPL CPU, then repeats the fused
+test with the server scheduled on a different CPU. It also samples
+``machine_info``, which returns directly from SVC, and ``thread_yield``,
+which redispatches the caller through the scheduler.
+
+The PC-ss fixture measures stacking PC with PR and basic PC with PTI
+between two problem-state address spaces with external and I/O interrupts
+masked. It repeats the stacking test on a Thread dispatched by the
+ordinary scheduler with interrupts enabled and its Budget enforced. Each
+callee returns immediately. Table setup is outside the timed interval in
+all three runs. Gate grant and revocation costs require separate tests.
+Use IBM Z timings for a hardware performance decision.
+
+The same root ELF compares warm 1024-byte reads from an ART Window and
+a primary mapping of the same Region. It reads the primary mapping with
+Rust's slice copy and with MVCOS so the report includes MVCOS with both
+addressing modes. All copies use the same destination and validate the
+bytes. Mapping, bind, unbind and invalidation are outside the timed batches.
+Those operations and cross-CPU revocation need their own measurements.
