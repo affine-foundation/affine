@@ -5,7 +5,7 @@ target = "s390x-unknown-none-softfloat"
 rustflags = [
     "-C", "link-arg=-Tsrc/hal/zarch/link/link.ld",
     "-C", "relocation-model=static",
-    "-C", "target-feature=+backchain",
+    "-C", "force-frame-pointers=yes",
 ]
 
 [unstable]
