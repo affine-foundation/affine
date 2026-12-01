@@ -136,6 +136,10 @@ impl Scsw {
         self.control & (Self::ACTIVITY | Self::PENDING) == 0
     }
 
+    pub(super) fn unsolicited(self) -> bool {
+        self.control & (Self::FUNCTION | Self::STATUS) == Self::ALERT | Self::PENDING
+    }
+
     /// Clear-function ending status. The clear-pending bit in the IRB
     /// reports that the channel could not confirm issuing a clear signal.
     pub(super) fn clear_result(self) -> Option<bool> {

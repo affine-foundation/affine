@@ -17,13 +17,15 @@ use crate::{
 };
 use affine_abi::{
     address::PhysAddr,
-    device::{CONSOLE_WRITE_MAX, CSS_ECKD_MAX_RECORDS},
+    device::{CONSOLE_WRITE_MAX, CSS_3270_MAX, CSS_ECKD_MAX_RECORDS},
 };
 use core::{mem::offset_of, ptr};
 
 const ADDRESS_LIMIT: PhysAddr = PhysAddr::new(1 << 31);
 const SENSE_ID: u8 = 0xE4;
 const WRITE_AUTO_CARRIER_RETURN: u8 = 0x09;
+const ERASE_WRITE: u8 = 0x05;
+const READ_MODIFIED: u8 = 0x06;
 const SUPPRESS_INCORRECT_LENGTH: u8 = 0x20;
 #[cfg(feature = "ipl-tests")]
 const INDIRECT_DATA_ADDRESS: u8 = 0x04;
@@ -45,6 +47,8 @@ pub(super) enum Addressing {
 pub(crate) enum Command<'a> {
     SenseId,
     ConsoleWrite(&'a [u8]),
+    TerminalWrite(&'a [u8]),
+    TerminalRead(u16),
     EckdRead(RecordAddress, u16, DmaDestination),
 }
 
@@ -73,7 +77,7 @@ struct CommandProgram {
     idaws: [u64; PROGRAM_IDAWS],
     extent: [u8; 16],
     locate: [u8; 16],
-    data: [u8; CONSOLE_WRITE_MAX],
+    data: [u8; CSS_3270_MAX],
 }
 
 const _: () = {
@@ -96,6 +100,7 @@ pub(super) enum Kind {
     SenseId,
     Write,
     Read,
+    TerminalRead,
 }
 
 impl<'a, 'ipl> Storage<'a, 'ipl> {
@@ -108,6 +113,8 @@ impl<'a, 'ipl> Storage<'a, 'ipl> {
         let (count, kind, records) = match &command {
             Command::SenseId => (SENSE_ID_BYTES as u16, Kind::SenseId, 1),
             Command::ConsoleWrite(data) => (data.len() as u16, Kind::Write, 1),
+            Command::TerminalWrite(data) => (data.len() as u16, Kind::Write, 1),
+            Command::TerminalRead(count) => (*count, Kind::TerminalRead, 1),
             Command::EckdRead(_, record_bytes, target) => (
                 target.count(),
                 Kind::Read,
@@ -145,6 +152,10 @@ impl<'a, 'ipl> Storage<'a, 'ipl> {
             Command::SenseId => storage.stage(SENSE_ID, SUPPRESS_INCORRECT_LENGTH, &[], addressing),
             Command::ConsoleWrite(data) => {
                 storage.stage(WRITE_AUTO_CARRIER_RETURN, 0, data, addressing)
+            }
+            Command::TerminalWrite(data) => storage.stage(ERASE_WRITE, 0, data, addressing),
+            Command::TerminalRead(_) => {
+                storage.stage(READ_MODIFIED, SUPPRESS_INCORRECT_LENGTH, &[], addressing)
             }
             Command::EckdRead(record, bytes, target) => storage.stage_eckd(record, bytes, target),
         }
@@ -240,6 +251,14 @@ impl<'a, 'ipl> Storage<'a, 'ipl> {
             ptr::addr_of!((*self.pointer()).data)
                 .cast::<[u8; SENSE_ID_BYTES]>()
                 .read_volatile()
+        }
+    }
+
+    /// CSS has ended access to the page and the completed result owns it.
+    pub(super) unsafe fn input(&self, length: u16) -> &[u8] {
+        unsafe {
+            let data = ptr::addr_of!((*self.pointer()).data);
+            core::slice::from_raw_parts(data.cast::<u8>(), usize::from(length))
         }
     }
 

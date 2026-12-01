@@ -67,6 +67,7 @@ pub(crate) enum Operation {
         operation: u64,
         address: u64,
         length: u64,
+        timeout_ns: u64,
     },
     MapDma {
         region: Handle,
@@ -75,7 +76,13 @@ pub(crate) enum Operation {
         direction: u64,
     },
     UnmapDma(u64),
-    Result(u64),
+    Result {
+        ticket: u64,
+        address: u64,
+        capacity: u64,
+    },
+    Listen,
+    Events,
     Cancel(u64),
     Fence,
     Reset,
@@ -88,9 +95,10 @@ impl Operation {
             | Self::MapDma { .. }
             | Self::UnmapDma(_)
             | Self::Fence
+            | Self::Listen
             | Self::Reset => Rights::MANAGE,
             Self::Submit { .. } | Self::Cancel(_) => Rights::WRITE,
-            Self::Result(_) => Rights::READ,
+            Self::Result { .. } | Self::Events => Rights::READ,
         }
     }
 }

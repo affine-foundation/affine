@@ -17,8 +17,6 @@ global_asm!(
 
 #[unsafe(export_name = "rs!hal_entry_nucleus64")]
 extern "C" fn hal_entry_nucleus64(protocol: *const protocol::Protocol) -> ! {
-    // Only the IPL CPU enters here. The frame allocator shares the finalized
-    // ledger with every scheduler, so its backing lives for the entire IPL.
     static mut LAYOUT: BootMemoryLayout = BootMemoryLayout::EMPTY;
     let ipl = match unsafe { start::initialize(protocol, &mut *(&raw mut LAYOUT)) } {
         Ok(initialized) => initialized,

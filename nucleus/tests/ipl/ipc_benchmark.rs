@@ -62,7 +62,7 @@ unsafe extern "C" {
 
 pub(super) fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>, dat: &Dat) {
     let facilities = &context.cpu().facilities;
-    if !facilities.has(Facility::AsnLxReuse) || !dat.has_execute_protection() {
+    if !facilities.has(Facility::AsnLxReuse) {
         log!(AFNSYTS010I);
         return;
     }

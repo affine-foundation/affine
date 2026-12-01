@@ -9,7 +9,7 @@ mod engine;
 
 use super::{DeviceRef, Reply, Scope};
 use crate::{
-    hal::zarch::css::{DmaBuffer, Quarantined, Transfer},
+    hal::zarch::css::{DmaBuffer, Input, Quarantined, QuarantinedConfiguration, Transfer},
     mm::lineage::{Lineage, LiveUse},
     sync::{KernelContext, QSpinLock},
     sys::signal::SignalRef,
@@ -33,6 +33,7 @@ impl Scope {
 pub(super) struct Device<'a, 'ipl> {
     pub(super) info: CssDeviceInfo,
     live_use: LiveUse,
+    listen_use: LiveUse,
     dma_uses: [LiveUse; 2],
     runtime: QSpinLock<Runtime<'a, 'ipl>, 1>,
 }
@@ -42,6 +43,7 @@ impl Device<'_, '_> {
         Self {
             info,
             live_use: LiveUse::new(),
+            listen_use: LiveUse::new(),
             dma_uses: [const { LiveUse::new() }; 2],
             runtime: QSpinLock::new(Runtime::default()),
         }
@@ -53,10 +55,10 @@ impl Device<'_, '_> {
                 state.active.is_none(),
                 "ACTIVE CSS TRANSFER WITHOUT AN ENGINE REFERENCE"
             );
-            assert!(!matches!(
-                state.quarantine,
-                Some(Quarantine::Transfer { .. })
-            ));
+            assert!(
+                state.quarantine.is_none() && state.listener.is_none(),
+                "QUARANTINED CSS ROUTE WITHOUT AN ENGINE REFERENCE"
+            );
             state.take_dma(self, held)
         });
         if let Some(binding) = binding {
@@ -71,7 +73,7 @@ impl Device<'_, '_> {
     }
 
     pub(super) fn close_cspace(&self, context: &mut KernelContext<'_>, owner: NonZeroU64) {
-        let (signal, dma, slot) = self.runtime.with(context, |state, held| {
+        let (signal, dma, slot, listener, result) = self.runtime.with(context, |state, held| {
             let signal = if state
                 .signal
                 .as_ref()
@@ -83,10 +85,12 @@ impl Device<'_, '_> {
             };
             let owns_request = state.request_owner == Some(owner);
             let mut cancel = owns_request && state.result.is_none();
-            if owns_request {
-                state.result = None;
+            let result = if owns_request {
                 state.request_owner = None;
-            }
+                state.result.take()
+            } else {
+                None
+            };
             let mut dma = None;
             if let Some(binding) = state
                 .dma
@@ -100,11 +104,22 @@ impl Device<'_, '_> {
                     dma = state.take_dma(self, held);
                 }
             }
-            let slot = if cancel { state.cancel_request() } else { None };
-            (signal, dma, slot)
+            let slot = if cancel { state.cancel_request(Stop::Drain) } else { None };
+            let listener = state
+                .listener
+                .as_mut()
+                .filter(|listener| listener.owner == owner);
+            let listener = listener.map(ListenBinding::stop);
+            (signal, dma, slot, listener, result)
         });
         if let Some(slot) = slot {
             engine::request_revocation(context, slot);
+        }
+        if let Some(slot) = listener {
+            engine::request_revocation(context, slot);
+        }
+        if let Some((_, result)) = result {
+            result.release(context);
         }
         if let Some(signal) = signal {
             signal.signal.close(context);
@@ -122,10 +137,45 @@ struct Runtime<'a, 'ipl> {
     dma: Option<dma::Binding<'a, 'ipl>>,
     active: Option<Transfer<'a, 'ipl>>,
     authority: Lineage<'a, 'ipl>,
-    revoked: bool,
-    result: Option<(u64, Reply)>,
+    stop: Option<Stop>,
+    result: Option<(u64, TransferResult<'a, 'ipl>)>,
     request_owner: Option<NonZeroU64>,
     quarantine: Option<Quarantine<'a, 'ipl>>,
+    listener: Option<ListenBinding<'a, 'ipl>>,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Stop {
+    Drain,
+    Revoke,
+}
+
+enum TransferResult<'a, 'ipl> {
+    Words(Reply),
+    Input(Input<'a, 'ipl>),
+}
+
+impl TransferResult<'_, '_> {
+    fn release(self, context: &mut KernelContext<'_>) {
+        if let Self::Input(input) = self {
+            input.release(context);
+        }
+    }
+}
+
+struct ListenBinding<'a, 'ipl> {
+    owner: NonZeroU64,
+    authority: Lineage<'a, 'ipl>,
+    slot: usize,
+    stopping: bool,
+    events: u8,
+}
+
+impl ListenBinding<'_, '_> {
+    fn stop(&mut self) -> usize {
+        self.stopping = true;
+        self.slot
+    }
 }
 
 struct CompletionBinding<'a, 'ipl> {
@@ -134,7 +184,7 @@ struct CompletionBinding<'a, 'ipl> {
 }
 
 enum Quarantine<'a, 'ipl> {
-    Configuration,
+    Configuration(QuarantinedConfiguration),
     Transfer {
         command: Quarantined<'a, 'ipl>,
         dma: Option<DmaBuffer<'a, 'ipl>>,
@@ -142,11 +192,11 @@ enum Quarantine<'a, 'ipl> {
 }
 
 impl<'a, 'ipl> Runtime<'a, 'ipl> {
-    fn cancel_request(&mut self) -> Option<usize> {
-        if self.revoked {
+    fn cancel_request(&mut self, stop: Stop) -> Option<usize> {
+        if self.stop >= Some(stop) {
             return None;
         }
-        self.revoked = true;
+        self.stop = Some(stop);
         self.active.as_ref().map(Transfer::slot)
     }
 
@@ -182,13 +232,20 @@ pub(super) fn revoke_transfer(
     context: &mut KernelContext<'_>,
     descendant: NonZeroU64,
 ) {
-    let route = device.get().css().runtime.with(context, |state, _| {
-        if state.authority.descendant_identity() != Some(descendant) {
-            return None;
-        }
-        state.cancel_request()
+    let (active, listener) = device.get().css().runtime.with(context, |state, _| {
+        let active = if state.authority.descendant_identity() == Some(descendant) {
+            state.cancel_request(Stop::Revoke)
+        } else {
+            None
+        };
+        let listener = state
+            .listener
+            .as_mut()
+            .filter(|listener| listener.authority.descendant_identity() == Some(descendant))
+            .map(ListenBinding::stop);
+        (active, listener)
     });
-    if let Some(slot) = route {
+    for slot in [active, listener].into_iter().flatten() {
         engine::request_revocation(context, slot);
     }
 }

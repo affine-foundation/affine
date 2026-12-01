@@ -26,7 +26,7 @@ use affine_abi::{
     status::StatusCode,
     syscall::{
         BUDGET_CONFIG, CAP_DUP, CAP_MINT, CAP_MOVE, CAP_REVOKE, CPU_SUMMARY, CPU_TOPOLOGY,
-        MACHINE_INFO, MACHINE_INFO_RESTART_LIMITS, OBJ_CLOSE, OBJ_CREATE, OBJ_INFO, POOL_USAGE,
+        MACHINE_INFO, MACHINE_INFO_RESTART_LIMITS, MACHINE_INFO_WINDOW_LIMITS, OBJ_CLOSE, OBJ_CREATE, OBJ_INFO, POOL_USAGE,
         PORT_CALL, PORT_CALL_INFO, PORT_RECV, PORT_REPLY, PORT_REPLY_RECV, REGION_INFO,
         REGION_MERGE, REGION_SPLIT, REGION_ZERO, SIGNAL_ARM, SIGNAL_BIND, SIGNAL_CLEAR,
         SIGNAL_LABEL, SIGNAL_RAISE, SIGNAL_TIMER_BIT, SPACE_MAP, SPACE_QUERY, SPACE_UNMAP,
@@ -170,8 +170,11 @@ fn start_child(
     let pages = [code, code_second, constants, stack];
     child.load(pages, page)?;
     syscall::call(REGION_ZERO, fault_page, [0; 4])?;
-    let art_verified = info.execution.contains(ExecutionFlags::ART_VERIFIED);
-    if art_verified && !cfg!(feature = "ipc-benchmark") {
+    let [window_slots, ..] = syscall::call(
+        MACHINE_INFO, NULL, [MACHINE_INFO_WINDOW_LIMITS, 0, 0, 0],
+    )?;
+    let art_windows = window_slots != 0;
+    if art_windows && !cfg!(feature = "ipc-benchmark") {
         art::verify(root_space, fault_page, page)?;
     }
 
@@ -233,7 +236,7 @@ fn start_child(
     if cfg!(feature = "ipc-benchmark") {
         configure_budget(budget, cpu)?;
         let dispatch = benchmark::dispatch()?;
-        let art = art_verified
+        let art = art_windows
             .then(|| benchmark::art(root_space, fault_page, page))
             .transpose()?;
         let mut ports = [benchmark::Samples { median: 0, maximum: 0 }; 2];
@@ -301,7 +304,7 @@ fn start_child(
         )?;
         let port_scratch = vacant;
         record_ipc::run(funding, &mut vacant, space, budget, child_stack, fault_page)?;
-        if info.execution.contains(ExecutionFlags::ART_VERIFIED) {
+        if art_windows {
             vacant = port_scratch;
             record_ipc::lend(
                 funding,
@@ -329,7 +332,7 @@ fn start_child(
             cpu,
         )?;
         vacant = scratch;
-        if info.execution.contains(ExecutionFlags::ART_VERIFIED) {
+        if art_windows {
             record_ipc::end_lend(
                 funding,
                 &mut vacant,

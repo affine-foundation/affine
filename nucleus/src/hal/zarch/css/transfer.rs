@@ -3,7 +3,7 @@
 
 mod recovery;
 
-pub(crate) use recovery::{Quarantined, ResetError};
+pub(crate) use recovery::{Quarantined, QuarantinedConfiguration, ResetError};
 
 use super::{
     instruction::{self, Condition, Schib, Scsw, SubchannelId, Test},
@@ -80,10 +80,14 @@ struct Route {
     id: SubchannelId,
     token: NonZeroU32,
     state: State,
+    attention: u8,
+    listening: bool,
+    sequence: u32,
 }
 
 #[derive(Clone, Copy)]
 enum State {
+    Idle,
     Running(Status),
     Complete(Status),
     Cancelled,
@@ -140,8 +144,6 @@ impl Status {
             && self.deferred == 0;
         if valid && let Some((residual, address)) = self.primary {
             match batch_end {
-                // For primary status on normal completion, PoP Figure 16-6
-                // gives the last executed CCW's address plus eight.
                 Some(end) if address == end && residual == 0 => return Ok(requested),
                 None if residual <= requested => return Ok(requested - residual),
                 _ => {}
@@ -158,8 +160,6 @@ struct Slot {
 
 struct Table(RefCell<[Slot; ROUTES]>);
 
-// Only the IPL CPU opens subchannels in this subclass. CR6 admits the
-// subclass on that CPU alone, and all supervisor accesses mask I/O.
 unsafe impl Sync for Table {}
 
 static TABLE: Table = Table(RefCell::new(
@@ -183,10 +183,11 @@ pub(super) fn initialize(context: &mut KernelContext<'_>) -> Result<(), Registra
 }
 
 static READY: AtomicU64 = AtomicU64::new(0);
+static ATTENTION: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn ready_routes<const RANK: u8>(context: &KernelContext<'_, RANK>) -> u64 {
     if context.cpu().logical_id == CPUS.bsp_id() {
-        READY.load(Ordering::Relaxed)
+        READY.load(Ordering::Relaxed) | ATTENTION.load(Ordering::Relaxed)
     } else {
         0
     }
@@ -205,27 +206,38 @@ fn handle(context: &IrqContext, interruption: IoInterruption) -> DispatchResult 
         set: interruption.subchannel_set,
         number: interruption.subchannel,
     };
-    let result = instruction::test(id);
     let slot = (interruption.parameter & ROUTE_MASK) as usize;
     let mut slots = TABLE.0.borrow_mut();
     let Some(route) = &mut slots[slot].route else {
         return DispatchResult::Handled;
     };
     if route.token.get() == interruption.parameter && route.id == id {
-        match result {
-            Test::Pending(status) => route.state.accept(status),
-            Test::Snapshot(_) => {}
-            Test::Unavailable(cc) => {
-                if let State::Running(status) = route.state {
-                    route.state = State::Unreachable(cc, status);
+        consume_status(route, slot);
+    }
+    DispatchResult::Handled
+}
+
+fn consume_status(route: &mut Route, slot: usize) {
+    match instruction::test(route.id) {
+        Test::Pending(status) if status.unsolicited() => {
+            if route.listening {
+                route.attention |= status.device_status();
+                if route.attention != 0 {
+                    ATTENTION.fetch_or(1 << slot, Ordering::Relaxed);
                 }
             }
         }
-        if route.state.ready() {
-            READY.fetch_or(1 << slot, Ordering::Relaxed);
+        Test::Pending(status) => route.state.accept(status),
+        Test::Snapshot(_) => {}
+        Test::Unavailable(cc) => {
+            if let State::Running(status) = route.state {
+                route.state = State::Unreachable(cc, status);
+            }
         }
     }
-    DispatchResult::Handled
+    if route.state.ready() {
+        READY.fetch_or(1 << slot, Ordering::Relaxed);
+    }
 }
 
 fn reserve(id: SubchannelId, slots: &mut [Slot; ROUTES]) -> Result<NonZeroU32, Error> {
@@ -245,7 +257,10 @@ fn reserve(id: SubchannelId, slots: &mut [Slot; ROUTES]) -> Result<NonZeroU32, E
     slot.route = Some(Route {
         id,
         token,
-        state: State::Running(Status::default()),
+        state: State::Idle,
+        attention: 0,
+        listening: false,
+        sequence: 0,
     });
     Ok(token)
 }
@@ -268,7 +283,7 @@ fn configure(
     id: SubchannelId,
     device_number: u16,
     configuration: &Schib,
-) -> Result<(), ConfigureError> {
+) -> Result<Schib, ConfigureError> {
     let mut result = instruction::modify(id, configuration);
     // An attention can become pending between the idle check and MSCH.
     // Only retry after consuming that status and confirming no activity.
@@ -287,7 +302,7 @@ fn configure(
     if !readback.routing_matches(configuration) {
         return Err(ConfigureError::Readback);
     }
-    Ok(())
+    Ok(readback)
 }
 
 fn read_configuration(id: SubchannelId, device_number: u16) -> Option<Schib> {
@@ -301,12 +316,92 @@ fn read_configuration(id: SubchannelId, device_number: u16) -> Option<Schib> {
     Some(schib)
 }
 
-pub(crate) struct Transfer<'a, 'ipl> {
+#[derive(Clone, Copy)]
+struct Configuration {
     id: SubchannelId,
     device_number: u16,
     token: NonZeroU32,
     paths: u8,
+}
+
+impl Configuration {
+    fn open(device: CssDeviceInfo, slots: &mut [Slot; ROUTES]) -> Result<Self, StartError> {
+        let id = SubchannelId {
+            set: device.set,
+            number: device.subchannel,
+        };
+        let current = read_configuration(id, device.device_number).ok_or(Error::Offline)?;
+        if current.enabled() || !current.status().idle() {
+            return Err(Error::Busy.into());
+        }
+        let selected = current.device(id).ok_or(Error::Offline)?;
+        let paths = selected.installed_paths & selected.available_paths;
+        if paths == 0 {
+            return Err(Error::NoPath.into());
+        }
+        let token = reserve(id, slots)?;
+        let configuration = Self {
+            id,
+            token,
+            paths,
+            device_number: device.device_number,
+        };
+        let slot = checked_slot(slots, token);
+        match configure(id, device.device_number, &configuration.enabled()) {
+            Ok(_) => Ok(configuration),
+            Err(ConfigureError::Rejected(cc)) => {
+                slot.route = None;
+                Err(Error::Configure(cc.code()).into())
+            }
+            Err(ConfigureError::Readback) => Err(configuration.quarantine(slot, Error::Readback)),
+        }
+    }
+
+    fn quarantine(self, slot: &mut Slot, error: Error) -> StartError {
+        slot.route.as_mut().unwrap().state = State::UnverifiedConfiguration;
+        StartError::UnverifiedConfiguration(error, QuarantinedConfiguration(self))
+    }
+
+    fn slot(&self) -> usize {
+        (self.token.get() & ROUTE_MASK) as usize
+    }
+
+    fn enabled(&self) -> Schib {
+        Schib::routing(self.token.get(), SUBCLASS, true, self.paths)
+    }
+
+    fn disable(&self) -> Result<(), Error> {
+        let configuration = Schib::routing(0, SUBCLASS, false, self.paths);
+        let current =
+            configure(self.id, self.device_number, &configuration).map_err(
+                |error| match error {
+                    ConfigureError::Rejected(cc) => Error::Disable(cc.code()),
+                    ConfigureError::Readback => Error::Readback,
+                },
+            )?;
+        if !current.status().idle() {
+            return Err(Error::Readback);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum StartError {
+    Failed(Error),
+    UnverifiedConfiguration(Error, QuarantinedConfiguration),
+}
+
+impl From<Error> for StartError {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+pub(crate) struct Transfer<'a, 'ipl> {
+    configuration: Configuration,
     storage: Storage<'a, 'ipl>,
+    ticket: u64,
+    listening: bool,
 }
 
 impl<'a, 'ipl> Transfer<'a, 'ipl> {
@@ -317,7 +412,7 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
         pool: &Pool<'a, 'ipl>,
         device: CssDeviceInfo,
         command: Command<'_>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, StartError> {
         Self::start_with_addressing(context, pool, device, command, Addressing::Direct)
     }
 
@@ -327,78 +422,41 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
         device: CssDeviceInfo,
         command: Command<'_>,
         addressing: Addressing,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, StartError> {
         if context.cpu().logical_id != CPUS.bsp_id() {
-            return Err(Error::Offline);
+            return Err(Error::Offline.into());
         }
         if let Command::ConsoleWrite(bytes) = &command
             && !(1..=CONSOLE_WRITE_MAX).contains(&bytes.len())
         {
-            return Err(Error::InvalidCommand);
+            return Err(Error::InvalidCommand.into());
         }
-        let id = SubchannelId {
-            set: device.set,
-            number: device.subchannel,
-        };
         let storage = Storage::allocate(context, pool, command, addressing).map_err(Error::Pool)?;
-        let token = irq::with_disabled(|| {
-            let mut schib = Schib::new();
-            if instruction::store(id, &mut schib) != Condition::Accepted {
-                return Err(Error::Offline);
-            }
-            let selected = schib
-                .device(id)
-                .filter(|info| info.device_number == device.device_number)
-                .ok_or(Error::Offline)?;
-            if schib.enabled() || !schib.status().idle() {
-                return Err(Error::Busy);
-            }
-            let paths = selected.installed_paths & selected.available_paths;
-            if paths == 0 {
-                return Err(Error::NoPath);
-            }
-
+        let configuration = irq::with_disabled(|| {
             let mut slots = TABLE.0.borrow_mut();
-            let token = reserve(id, &mut slots)?;
-            let configuration = Schib::routing(token.get(), SUBCLASS, true, paths);
-            match configure(id, device.device_number, &configuration) {
-                Ok(()) => {}
-                Err(ConfigureError::Rejected(condition)) => {
-                    checked_slot(&mut slots, token).route = None;
-                    return Err(Error::Configure(condition.code()));
-                }
-                Err(ConfigureError::Readback) => {
-                    checked_slot(&mut slots, token)
-                        .route
-                        .as_mut()
-                        .unwrap()
-                        .state = State::UnverifiedConfiguration;
-                    return Err(Error::Readback);
-                }
-            }
-            let result = instruction::start(id, &storage.orb(token.get(), paths));
+            let configuration = Configuration::open(device, &mut slots)?;
+            let result = instruction::start(
+                configuration.id,
+                &storage.orb(configuration.token.get(), configuration.paths),
+            );
+            let slot = checked_slot(&mut slots, configuration.token);
             if result == Condition::Accepted {
-                return Ok((token, paths));
+                slot.route.as_mut().unwrap().state = State::Running(Status::default());
+                return Ok(configuration);
             }
-            // SSCH did not accept this program. Keep the subchannel reserved
-            // if it cannot be disabled, but its unused storage can be returned.
-            let disable = Schib::routing(0, SUBCLASS, false, paths);
-            let slot = checked_slot(&mut slots, token);
-            if configure(id, device.device_number, &disable).is_ok() {
-                slot.route = None;
-            } else {
-                slot.route.as_mut().unwrap().state = State::UnverifiedConfiguration;
-                return Err(Error::Rollback(result.code()));
+            // No command storage was published. Keep only an uncertain route.
+            if configuration.disable().is_err() {
+                return Err(configuration.quarantine(slot, Error::Rollback(result.code())));
             }
-            Err(Error::Start(result.code()))
+            slot.route = None;
+            Err(Error::Start(result.code()).into())
         });
-        match token {
-            Ok((token, paths)) => Ok(Self {
-                id,
-                device_number: device.device_number,
-                token,
-                paths,
+        match configuration {
+            Ok(configuration) => Ok(Self {
+                configuration,
                 storage,
+                ticket: u64::from(configuration.token.get()),
+                listening: false,
             }),
             Err(error) => {
                 unsafe { storage.release(context) };
@@ -408,34 +466,37 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
     }
 
     pub(crate) fn slot(&self) -> usize {
-        (self.token.get() & ROUTE_MASK) as usize
+        self.configuration.slot()
     }
 
     pub(crate) fn ticket(&self) -> u64 {
-        u64::from(self.token.get())
+        self.ticket
     }
 
     pub(crate) fn ready<const RANK: u8>(&self, context: &KernelContext<'_, RANK>) -> bool {
-        ready_routes(context) & (1 << self.slot()) != 0
+        context.cpu().logical_id == CPUS.bsp_id()
+            && READY.load(Ordering::Relaxed) & (1 << self.slot()) != 0
     }
 
     /// Cancel a queued request. If CSS has begun execution, the engine
-    /// waits for ending status or quarantines on timeout. Hyperion can
-    /// publish a clear response before the host worker has stopped.
+    /// waits for ending status or quarantines on timeout.
     pub(crate) fn cancel<const RANK: u8>(
         &self,
         context: &KernelContext<'_, RANK>,
     ) -> Result<(), Error> {
         assert_eq!(context.cpu().logical_id, CPUS.bsp_id());
+        if matches!(self.storage.kind, Kind::TerminalRead) {
+            return Ok(());
+        }
         irq::with_disabled(|| {
             if self.ready(context) {
                 return Ok(());
             }
-            let condition = instruction::cancel(self.id);
+            let condition = instruction::cancel(self.configuration.id);
             match condition {
                 Condition::Accepted => {
                     let mut slots = TABLE.0.borrow_mut();
-                    checked_slot(&mut slots, self.token)
+                    checked_slot(&mut slots, self.configuration.token)
                         .route
                         .as_mut()
                         .unwrap()
@@ -454,22 +515,26 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
     pub(crate) fn finish(
         self,
         context: &mut KernelContext<'_>,
-    ) -> Result<Result<Completion, Error>, (Self, Error)> {
+    ) -> Result<Result<Completion<'a, 'ipl>, Error>, (Self, Error)> {
         assert_eq!(context.cpu().logical_id, CPUS.bsp_id());
         let state = irq::with_disabled(|| {
             let mut slots = TABLE.0.borrow_mut();
-            let slot = checked_slot(&mut slots, self.token);
+            let slot = checked_slot(&mut slots, self.configuration.token);
             let state = slot.route.unwrap().state;
             match state {
                 State::Running(_) => return Err(Error::Timeout),
                 State::Unreachable(cc, _) => return Err(Error::Test(cc.code())),
-                State::Quarantined(_) | State::UnverifiedConfiguration => {
+                State::Idle | State::Quarantined(_) | State::UnverifiedConfiguration => {
                     return Err(Error::Offline);
                 }
                 State::Complete(_) | State::Cancelled => {}
             }
-            disable(self.id, self.device_number, self.paths)?;
-            slot.route = None;
+            if self.listening {
+                slot.route.as_mut().unwrap().state = State::Idle;
+            } else {
+                self.configuration.disable()?;
+                slot.route = None;
+            }
             READY.fetch_and(!(1 << self.slot()), Ordering::Relaxed);
             Ok(state)
         });
@@ -478,6 +543,17 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
             Err(error) => return Err((self, error)),
         };
         let result = match state {
+            State::Complete(status) if matches!(self.storage.kind, Kind::TerminalRead) => {
+                match status.byte_count(self.storage.count, None) {
+                    Ok(length) => {
+                        return Ok(Ok(Completion::Input(Input {
+                            storage: self.storage,
+                            length,
+                        })));
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             State::Complete(status) => status
                 .byte_count(self.storage.count, self.storage.batch_end)
                 .map(|length| match self.storage.kind {
@@ -487,6 +563,7 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
                     }
                     Kind::Write => Completion::Written(length),
                     Kind::Read => Completion::Read(length),
+                    Kind::TerminalRead => unreachable!(),
                 }),
             State::Cancelled => Ok(Completion::Cancelled),
             _ => unreachable!(),
@@ -496,24 +573,34 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
     }
 }
 
-fn disable(id: SubchannelId, device_number: u16, paths: u8) -> Result<(), Error> {
-    let configuration = Schib::routing(0, SUBCLASS, false, paths);
-    configure(id, device_number, &configuration).map_err(|error| match error {
-        ConfigureError::Rejected(cc) => Error::Disable(cc.code()),
-        ConfigureError::Readback => Error::Readback,
-    })
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Completion {
+pub(crate) enum Completion<'a, 'ipl> {
     SenseId {
         data: [u8; SENSE_ID_BYTES],
         length: u16,
     },
     Written(u16),
     Read(u16),
+    Input(Input<'a, 'ipl>),
     Cancelled,
 }
+
+pub(crate) struct Input<'a, 'ipl> {
+    storage: Storage<'a, 'ipl>,
+    length: u16,
+}
+
+impl Input<'_, '_> {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        unsafe { self.storage.input(self.length) }
+    }
+
+    pub(crate) fn release(self, context: &mut KernelContext<'_>) {
+        unsafe { self.storage.release(context) };
+    }
+}
+
+mod listener;
+pub(crate) use listener::Listener;
 
 #[cfg(feature = "ipl-tests")]
 #[path = "../../../../tests/ipl/css.rs"]

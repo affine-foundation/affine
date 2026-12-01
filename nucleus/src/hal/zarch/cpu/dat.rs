@@ -13,6 +13,10 @@ const NO_EXECUTE: u64 = 0x100;
 const READ_ONLY: u64 = 0x200;
 const FORMAT_CONTROL: u64 = 0x400;
 const TABLE_LENGTH: u64 = 3;
+// PoP, Translation Tables. Bit 63 is ignored in a PTE. Bit 50 is
+// ignored in format-1 STEs and RTTEs while ACCF validity (bit 47) is zero.
+const PAGE_SOFTWARE_NO_EXECUTE: u64 = 1;
+const LARGE_SOFTWARE_NO_EXECUTE: u64 = 0x2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Granule {
@@ -165,6 +169,36 @@ impl Level {
             _ => FORMAT_CONTROL | self.table_type(),
         };
         Entry(physical.get() | format | rights.bits(iep))
+    }
+
+    /// Encode an owned Space mapping, preserving its logical rights on
+    /// processors without hardware instruction-execution protection.
+    pub(crate) const fn space_leaf(
+        self,
+        physical: PhysAddr,
+        rights: Permissions,
+        iep: bool,
+    ) -> Entry {
+        let entry = self.leaf(physical, rights, iep);
+        match (rights, iep) {
+            (Permissions::ReadExecute, _) | (_, true) => entry,
+            (_, false) => Entry(entry.0 | self.software_no_execute()),
+        }
+    }
+
+    pub(crate) const fn space_executable(self, entry: Entry, iep: bool) -> bool {
+        if iep {
+            entry.executable()
+        } else {
+            entry.0 & self.software_no_execute() == 0
+        }
+    }
+
+    const fn software_no_execute(self) -> u64 {
+        match self {
+            Self::Page => PAGE_SOFTWARE_NO_EXECUTE,
+            _ => LARGE_SOFTWARE_NO_EXECUTE,
+        }
     }
 }
 

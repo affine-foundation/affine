@@ -1089,26 +1089,46 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         })
     }
 
-    pub(crate) fn kill_before_start(
+    pub(in crate::sys) fn retire_before_start(
         &mut self,
         context: &mut KernelContext<'_>,
         handle: Handle,
-    ) -> Result<(), StatusCode> {
-        let cap = self.slots.get_mut(handle)?;
-        cap.require(Rights::MANAGE)?;
-        let Object::Thread(thread) = &mut cap.object else {
-            return Err(StatusCode::WRONG_TYPE);
+    ) -> Result<
+        (
+            ThreadRef<'a, 'ipl>,
+            FrameRun<'a, 'ipl>,
+            ObjectRetirement<'a, 'ipl>,
+        ),
+        StatusCode,
+    > {
+        let identity = self.thread_authority(handle, Rights::MANAGE)?.try_clone()?;
+        let record = identity.get();
+        let setup = record.setup.with(context, |setup, _| {
+            let control = setup.control.take().ok_or(StatusCode::PEER_CLOSED)?;
+            Ok((control, setup.art.take(), setup.configuration.take()))
+        });
+        let (control, art, configuration) = match setup {
+            Ok(setup) => setup,
+            Err(status) => {
+                identity.release(context, |_, _| unreachable!("THREAD CAPABILITY LOST"));
+                return Err(status);
+            }
         };
-        let record = thread.get();
-        if record.inactive_status(context) == StatusCode::PEER_CLOSED {
-            return Err(StatusCode::PEER_CLOSED);
-        }
-        let mut pending = LinkedList::new(ClosingCSpace::new());
         record.close_fault(context);
-        record.release_configuration(context, &mut pending);
-        drain_cspaces(context, &mut pending);
-        record.publish_exit(context, ThreadExit::Killed);
-        Ok(())
+        let mut work = ObjectRetirement::new();
+        let mut registers = [0; 2];
+        if let Some(configuration) = configuration {
+            registers = configuration.registers.instruction_and_stack();
+            unsafe { configuration.art.release(context) };
+            configuration.budget.release(context);
+            work.retire_space(context, configuration.space);
+            work.cspaces.push_front(configuration.cspace.into_closing());
+        }
+        if let Some(art) = art {
+            unsafe { art.release(context) };
+        }
+        record.publish_snapshot(context, ThreadState::Closing, registers, 0);
+        Ok((identity, control, work))
     }
 
     pub fn create_budget(
@@ -1302,9 +1322,9 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         {
             return Err(StatusCode::BUSY);
         }
-        let mut pending = LinkedList::new(ClosingCSpace::new());
+        let mut pending = ObjectRetirement::new();
         self.slots.remove(handle)?.retire(context, &mut pending);
-        drain_cspaces(context, &mut pending);
+        pending.drain(context);
         Ok(())
     }
 
@@ -1347,9 +1367,9 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
             return Ok(false);
         }
         assert_eq!(capability.lineage.slot(context), Some(location));
-        let mut pending = LinkedList::new(ClosingCSpace::new());
+        let mut pending = ObjectRetirement::new();
         slots.remove(target.handle)?.retire(context, &mut pending);
-        drain_cspaces(context, &mut pending);
+        pending.drain(context);
         Ok(true)
     }
 }

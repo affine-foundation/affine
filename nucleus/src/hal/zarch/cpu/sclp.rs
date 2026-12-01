@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
-//! Raw z/Architecture Service-Call Logical Processor access and the
-//! Hercules/LPAR line-mode console transport.
-
 use super::{
     clock::{TimingFacilities, TodTicks, timer::TimerInterrupt},
     ctlreg::Cr0,
@@ -37,8 +34,6 @@ pub const WRITE_EVENT_MASK: u32 = 0x0078_0005;
 #[repr(C, align(4096))]
 struct SccbPage(UnsafeCell<[u8; SCCB_BYTES]>);
 
-// Only a Transaction can access the page, and it cannot borrow the page
-// while the matching firmware completion is outstanding.
 unsafe impl Sync for SccbPage {}
 
 static SCCB: SccbPage = SccbPage(UnsafeCell::new([0; SCCB_BYTES]));
@@ -78,8 +73,6 @@ impl Transaction {
     }
 
     fn prepare(&mut self, length: usize) -> &mut [u8; SCCB_BYTES] {
-        // The successful acquisition excluded other callers and confirmed
-        // that firmware relinquished the page.
         let bytes = unsafe { &mut *SCCB.0.get() };
         bytes[..length].fill(0);
         put_u16(bytes, 0, length as u16);
@@ -87,8 +80,6 @@ impl Transaction {
     }
 
     fn submit(&mut self, command: u32) -> Result<(), Error> {
-        // Publish the address before SERVC, since another CPU can handle
-        // the completion before the issuing CPU has observed its CC.
         PENDING.store(self.address, Ordering::Release);
         match service_instruction(command, self.address) {
             0 => return Ok(()),
@@ -107,6 +98,7 @@ impl Transaction {
         if PENDING.load(Ordering::Acquire) != 0 {
             return None;
         }
+        // SAFETY:
         // SERVC completed synchronously or the service signal returned
         // ownership of the page. IN_USE excludes another submitter.
         Some(unsafe { &*SCCB.0.get() })
@@ -115,14 +107,13 @@ impl Transaction {
 
 impl Drop for Transaction {
     fn drop(&mut self) {
-        // On timeout the pending address still pins the static page until
-        // the original service signal arrives.
         IN_USE.store(false, Ordering::Release);
     }
 }
 
 fn service_instruction(command: u32, address: u32) -> u32 {
     let condition: u32;
+    // SAFETY:
     // The transaction owns the SCCB and supplies a low real address.
     // An unavailable SERVC instruction takes the installed fixup.
     unsafe {
@@ -152,15 +143,6 @@ fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
 }
 
-/// Execute a one-page firmware request on the BSP after service signals are
-/// enabled. The caller must be in IPL or supervisor thread context with a free
-/// CPU timer. The transport copies back the SCCB and returns its response word.
-///
-/// # Safety
-///
-/// The command and SCCB must form a valid firmware request. Any memory named
-/// by the command must remain reserved for firmware through completion,
-/// including after this function reports a timeout.
 pub unsafe fn raw_call(
     context: &mut KernelContext<'_>,
     command: u32,
@@ -258,8 +240,6 @@ pub fn initialize(context: &mut KernelContext<'_>) -> Result<bool, Error> {
     Err(Error::Response(RESPONSE_INVALID_MASK_LENGTH))
 }
 
-/// Submit one line. An accepted asynchronous request retains the transport
-/// page and completes through the service-signal handler.
 pub fn write_ascii(ascii: &[u8]) -> bool {
     let event = CONSOLE_EVENT.load(Ordering::Acquire);
     if event == 0 || ascii.is_empty() {

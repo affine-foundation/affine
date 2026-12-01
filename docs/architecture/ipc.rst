@@ -8,7 +8,9 @@ One queue object. Capacity 0 is rendezvous. Capacity N buffers up to N
 messages.
 
 Selectors: ``port_send``, ``port_recv``, ``port_call``, ``port_reply``,
-``port_reply_recv``, ``reply_detach``.
+``port_call_info``, ``port_reply_recv``, ``reply_detach``, ``reply_send``,
+``port_call_record``, ``port_recv_record``. Fault reply operations are
+specified in :doc:`faults-boot`.
 
 The register ``port_send`` form takes two message words in R3 and R4, zero
 in R5, and a rendezvous deadline in R6. A sender with WRITE either

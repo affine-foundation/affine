@@ -46,6 +46,15 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         }
         loop {
             self.service_inbox(context, timing);
+            let retirement_pending = if !self.retirement_pending() {
+                false
+            } else {
+                let pending = self.service_retirements(context);
+                // The batch released its locks. Deliver pending interrupts
+                // before sampling deadlines and choosing the next Thread.
+                unsafe { irq::with_async_enabled(|| {}) };
+                pending
+            };
             let lineage_pending = self.resources.frames.reclaim_lineage_batch(context);
             let revocation_pending = self.resources.frames.service_revocation(context);
             let service_now = MONOTONIC_CLOCK
@@ -114,7 +123,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 }
                 continue;
             }
-            if lineage_pending {
+            if lineage_pending || retirement_pending {
                 continue;
             }
             let mut delay = (next_deadline != u64::MAX).then_some(until_deadline);
@@ -159,9 +168,8 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         let task = unsafe { &mut *thread };
         task.queue.set(Queue::Detached);
         task.budget.replenish(now);
-        let slice = task
-            .budget
-            .available()
+        let quota_remaining = task.budget.available();
+        let slice = quota_remaining
             .min(task.turn)
             .min(until_deadline)
             .min(task.budget.deadline() - now);
@@ -173,6 +181,10 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         let charge = |remaining: i64| (i128::from(slice) - i128::from(remaining)).max(0) as u64;
         let continuing_operation = task.unmap.is_some() || task.revocation.is_some();
         let outcome = irq::with_disabled(|| {
+            #[cfg(feature = "ipl-tests")]
+            let _measurement = continuing_operation.then(|| {
+                crate::ipl_tests::budget_timing::Continuation::enter(context.cpu().logical_id)
+            });
             if let Some(pending) = &task.revocation {
                 let before = TimerInterrupt::store_cpu_timer();
                 let elapsed = || {
@@ -181,7 +193,15 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                         .max(0) as u64
                 };
                 for _ in 0..REVOCATION_BATCH {
-                    match pending.work.step(context) {
+                    #[cfg(feature = "ipl-tests")]
+                    let probe = crate::ipl_tests::budget_timing::Probe::start(
+                        context.cpu().logical_id,
+                        crate::ipl_tests::budget_timing::Phase::RevocationStep,
+                    );
+                    let step = pending.work.step(context);
+                    #[cfg(feature = "ipl-tests")]
+                    drop(probe);
+                    match step {
                         RevocationStep::Progress => {}
                         RevocationStep::Pending => break,
                         RevocationStep::Complete => {
@@ -381,6 +401,14 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             event,
             exhausted,
             fault_status: None,
+            #[cfg(feature = "ipl-tests")]
+            budget: super::BudgetSample {
+                start: TodTicks(now),
+                remaining: TodTicks(quota_remaining),
+                overshoot: TodTicks(consumed.saturating_sub(quota_remaining)),
+            },
+            #[cfg(feature = "ipl-tests")]
+            continuation_charge: continuing_operation.then_some(TodTicks(consumed)),
         };
         match event {
             Event::Port { .. } => {

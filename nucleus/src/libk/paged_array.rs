@@ -78,6 +78,19 @@ impl<'a, 'ipl, T: Default> PagedArray<'a, 'ipl, T> {
         self.len
     }
 
+    /// Remove the final initialized element. The caller owns the returned
+    /// value, while an empty leaf and its empty directories can be freed.
+    pub fn pop(&mut self, context: &mut KernelContext<'_>) -> Option<T> {
+        let index = self.len.checked_sub(1)?;
+        let item = mem::take(self.get_mut(index).unwrap());
+        self.len = index;
+        let (page, offset) = Self::position(index);
+        if offset == 0 {
+            self.root.as_mut_slice()[0].remove_page(context, self.levels - 1, page);
+        }
+        Some(item)
+    }
+
     pub fn grow(&mut self, context: &mut KernelContext<'_>, len: u32) -> Result<(), GrowError> {
         if len < self.len {
             return Err(GrowError::Shrink);

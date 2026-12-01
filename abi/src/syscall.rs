@@ -102,6 +102,9 @@ pub const MACHINE_INFO_RESTART_LIMITS: u64 = 1;
 /// MACHINE_INFO query in R3. Return the number of per-thread ART window
 /// slots in R3. R4 and R5 return zero.
 pub const MACHINE_INFO_WINDOW_LIMITS: u64 = 2;
+/// MACHINE_INFO query in R3. Return the maximum Thread retirement steps
+/// per scheduler batch in R3. R4 and R5 return zero.
+pub const MACHINE_INFO_RETIREMENT_LIMITS: u64 = 3;
 
 /// Return monotonic nanoseconds since IPL in R3.
 pub const TIME_NOW: u64 = 0x1c2;
@@ -255,7 +258,8 @@ pub const DEVICE_CSS_INFO: u64 = 0x180;
 /// Bind a Device (MANAGE) to a Port (READ) in R3 with badge R4.
 pub const DEVICE_BIND: u64 = 0x181;
 /// Submit a logical operation on a Device (WRITE). R3 is the operation,
-/// R4 the optional buffer address, R5 its byte count. R3 returns a ticket.
+/// R4 the optional buffer address, R5 its byte count, and R6 is zero.
+/// This selector uses the original 500 ms timeout. R3 returns a ticket.
 pub const DEVICE_SUBMIT: u64 = 0x182;
 /// Consume the completed result of a Device (READ) ticket in R3.
 pub const TRANSFER_QUERY: u64 = 0x183;
@@ -275,6 +279,14 @@ pub const DEVICE_RESET: u64 = 0x188;
 /// R4 the attenuated rights, R5 the first linear track and R6 the track count.
 /// R2 requires DUP. Return the derived handle in R3.
 pub const DEVICE_DERIVE_EXTENT: u64 = 0x189;
+/// Enable unsolicited CSS status delivery to the existing Device binding.
+pub const DEVICE_LISTEN: u64 = 0x18A;
+/// Consume coalesced unsolicited CSS unit status from a listening Device.
+pub const DEVICE_EVENTS: u64 = 0x18B;
+/// Submit with the same operation, address and count as DEVICE_SUBMIT.
+/// R6 supplies a nonzero relative transfer timeout in nanoseconds.
+/// R3 returns a ticket.
+pub const DEVICE_SUBMIT_TIMED: u64 = 0x18C;
 
 /// Takes no arguments. Return discovered CPUs, online CPUs and the BSP's
 /// logical CPU index in R3 through R5.

@@ -188,12 +188,6 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
         });
     }
 
-    pub(super) fn remove_receive_cap(&self, context: &mut KernelContext<'_>) {
-        if self.close_receive_cap(context) {
-            self.finish_receive_close(context);
-        }
-    }
-
     pub(super) fn close_receive_cap<const HELD: u8>(
         &self,
         context: &mut KernelContext<'_, HELD>,
@@ -205,10 +199,6 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
             }
             state.receive_caps == 0
         })
-    }
-
-    pub(super) fn finish_receive_close(&self, context: &mut KernelContext<'_>) {
-        while self.drain_closed_sender(context) {}
     }
 
     pub(super) fn drain_closed_sender<const HELD: u8>(

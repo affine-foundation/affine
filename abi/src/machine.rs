@@ -17,7 +17,9 @@ bitflags::bitflags! {
         const ROOT_BACKING_INITIALIZED = 1 << 2;
         const INSTRUCTION_EXECUTION_PROTECTION = 1 << 3;
         const ROOT_SIGNATURE_VERIFIED = 1 << 4;
-        /// ART passed the target-specific bind/access/unbind self-test.
+        /// Historical IPL self-test result. Use MACHINE_INFO_WINDOW_LIMITS
+        /// to query the supported ART window count.
+        #[deprecated(note = "query MACHINE_INFO_WINDOW_LIMITS for ART support")]
         const ART_VERIFIED = 1 << 5;
     }
 }

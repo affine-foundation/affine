@@ -4,3 +4,5 @@ deps
 .cache
 .plans
 _build
+CURRENT_STATE.md
+REALIZATION.md

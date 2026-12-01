@@ -7,7 +7,7 @@ class = "EX"
 number = 1
 severity = "E"
 status = "active"
-text = "INVALID ZXF.INIT STAGING RANGE"
+text = "INVALID ROOT IMAGE STAGING RANGE"
 description = "The IPL handoff supplied duplicate, overlapping or unreserved storage for the root image."
 solution = "Check the ZXFL module records and the packaged root dataset."
 
@@ -15,7 +15,7 @@ solution = "Check the ZXFL module records and the packaged root dataset."
 number = 2
 severity = "E"
 status = "active"
-text = "INVALID ZXF.INIT ELF HEADER"
+text = "INVALID ROOT ELF HEADER"
 description = "The root image has an invalid header or is outside the supported static s390x ELF profile."
 solution = "Package a big-endian ELF64 static s390x executable."
 
@@ -23,16 +23,16 @@ solution = "Package a big-endian ELF64 static s390x executable."
 number = 3
 severity = "E"
 status = "active"
-text = "INVALID ZXF.INIT ELF SEGMENT {index}"
+text = "INVALID ROOT ELF SEGMENT {index}"
 args = [{ name = "index", ty = "u16", fmt = "dec", description = "ELF program-header index." }]
 description = "A root image program header has unsupported attributes, invalid bounds or invalid permissions."
-solution = "Check the program headers and the linker script used to build ZXF.INIT."
+solution = "Check the program headers and the linker script used to build the root image."
 
 [[message]]
 number = 4
 severity = "E"
 status = "active"
-text = "ZXF.INIT ELF SEGMENT {index} OVERLAPS A LOAD PAGE"
+text = "ROOT ELF SEGMENT {index} OVERLAPS A LOAD PAGE"
 args = [{ name = "index", ty = "u16", fmt = "dec", description = "ELF program-header index." }]
 description = "Two load segments claim the same virtual page."
 solution = "Place load segments with distinct permissions on separate pages."
@@ -41,7 +41,7 @@ solution = "Place load segments with distinct permissions on separate pages."
 number = 5
 severity = "E"
 status = "active"
-text = "ZXF.INIT ENTRY OUTSIDE INITIALIZED EXECUTABLE BYTES"
+text = "ROOT ENTRY OUTSIDE INITIALIZED EXECUTABLE BYTES"
 description = "The entry does not name an aligned halfword in an executable segment's initialized bytes."
 solution = "Check the entry symbol and its load segment."
 
@@ -49,7 +49,7 @@ solution = "Check the entry symbol and its load segment."
 number = 6
 severity = "I"
 status = "active"
-text = "ZXF.INIT ELF VALIDATED ENTRY {address} SEGMENTS {segments}"
+text = "ROOT ELF VALIDATED ENTRY {address} SEGMENTS {segments}"
 args = [
     { name = "address", ty = "u64", fmt = "hex", description = "User entry virtual address." },
     { name = "segments", ty = "u16", fmt = "dec", description = "Number of nonempty load segments." },
@@ -61,7 +61,7 @@ solution = ""
 number = 7
 severity = "I"
 status = "active"
-text = "ZXF.INIT BACKING INITIALIZED {bytes} BYTES"
+text = "ROOT IMAGE BACKING INITIALIZED {bytes} BYTES"
 args = [{ name = "bytes", ty = "u64", fmt = "dec", description = "Page-rounded bytes owned by the image Region." }]
 description = "The nucleus reserved user image pages, copied file data and zeroed the rest of each load segment."
 solution = ""
@@ -101,7 +101,7 @@ solution = "Check the Budget parameters and the CPU time source."
 [[message]]
 number = 12
 severity = "E"
-status = "active"
+status = "retired"
 text = "ZXF.INIT REQUIRES USER EXECUTION PROTECTION"
 description = "The selected hardware profile cannot enforce non-executable user data and stack mappings."
 solution = "Use a target that provides instruction-execution protection to run ZXF.INIT."
@@ -119,7 +119,7 @@ solution = "Check the boot Pool reserve and memory map."
 number = 14
 severity = "E"
 status = "active"
-text = "ZXF.INIT LOAD PAGES OVERLAP THE INITIAL STACK"
+text = "ROOT IMAGE LOAD PAGES OVERLAP THE INITIAL STACK"
 description = "An ELF load segment covers the initial stack or its guard page."
 solution = "Use an ELF linker script that leaves the root stack interval free."
 
@@ -127,7 +127,7 @@ solution = "Use an ELF linker script that leaves the root stack interval free."
 number = 15
 severity = "I"
 status = "active"
-text = "ZXF.INIT THREAD {thread} READY"
+text = "ROOT THREAD {thread} READY"
 args = [{ name = "thread", ty = "u64", fmt = "dec", description = "Thread incarnation." }]
 description = "The first Thread has an owned address space, CSpace and Budget."
 solution = ""
@@ -169,7 +169,7 @@ solution = "Use afn.sys.execution.development=on or off once."
 number = 19
 severity = "W"
 status = "active"
-text = "ZXF.INIT DEVELOPMENT EXECUTION ENABLED"
+text = "ROOT TASK DEVELOPMENT EXECUTION ENABLED"
 description = "The operator explicitly permitted dispatch of the staged ELF without authenticating it."
 solution = ""
 
@@ -193,7 +193,7 @@ solution = "Check the root ELF virtual layout and the IPL memory map."
 number = 22
 severity = "E"
 status = "active"
-text = "ZXF.INIT SIGNATURE VERIFICATION FAILED"
+text = "ROOT IMAGE SIGNATURE VERIFICATION FAILED"
 description = "The staged root image has an invalid signature envelope or its Ed25519 signature failed under the configured trusted key."
 solution = "Check the signed ELF, detached signature and nucleus public key."
 
@@ -201,7 +201,7 @@ solution = "Check the signed ELF, detached signature and nucleus public key."
 number = 23
 severity = "I"
 status = "active"
-text = "ZXF.INIT SIGNATURE VERIFIED"
+text = "ROOT IMAGE SIGNATURE VERIFIED"
 description = "The nucleus verified the exact staged ELF bytes against its trusted Ed25519 public key."
 solution = ""
 
@@ -209,7 +209,7 @@ solution = ""
 number = 24
 severity = "E"
 status = "active"
-text = "ZXF.INIT SIGNATURE REQUIRED"
+text = "ROOT IMAGE SIGNATURE REQUIRED"
 description = "The nucleus has a trusted public key and the staged root image lacks a signed envelope."
 solution = "Package the root image with its detached Ed25519 signature."
 
@@ -225,7 +225,7 @@ solution = "Use the signed root IPL profile with development execution off."
 number = 26
 severity = "E"
 status = "active"
-text = "ZXF.INIT HAS NO VALID TRUSTED PUBLIC KEY"
+text = "ROOT IMAGE HAS NO VALID TRUSTED PUBLIC KEY"
 description = "A signed root image was staged but the nucleus lacks a valid Ed25519 public key for verification."
 solution = "Build the nucleus with the dedicated root public key."
 
@@ -237,3 +237,11 @@ text = "PROGRAM CALL SETUP FAILED WITH STATUS {status}"
 args = [{ name = "status", ty = "u32", fmt = "hex", description = "Affine status code returned by linkage setup." }]
 description = "The scheduler could not prepare a Thread's program-call linkage."
 solution = "Check address-space configuration, processor facilities and Pool availability."
+
+[[message]]
+number = 28
+severity = "W"
+status = "active"
+text = "UNSIGNED ROOT IMAGE STAGED WITHOUT DISPATCH"
+description = "The nucleus initialized a staged unsigned root image while development execution was off. No root Thread will start."
+solution = "Use the signed root IPL profile or select afn.sys.execution.development=on for a development IPL."

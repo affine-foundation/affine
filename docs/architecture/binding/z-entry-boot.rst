@@ -98,14 +98,16 @@ ZXFL discovers available storage before loading the nucleus. It validates
 all page-rounded destination ranges and probes each destination page for
 writability before zeroing or copying any load segment.
 
-**Z-BOOT-6.** ZXFL stages the static, big-endian s390x ELF root image as the
-``ZXF.INIT`` module. The v4 module record carries the exact byte length. HAL
+**Z-BOOT-6.** ZXFL stages the static, big-endian s390x ELF root image from the
+``ZXF.INIT`` dataset listed in the IPL parmfile's ``sysmodule=`` option.
+The nucleus selects that module by exact name regardless of its position in
+the v4 module table. The module record carries the exact byte length. HAL
 passes the validated protocol and IPL memory ledger to ``sys::execution::start``.
 That entry validates the ELF and copies its initialized bytes into a reserved
 Region, with the remaining bytes zeroed. A loadable segment's initialized size
 cannot exceed its memory size. Every file range must lie inside the staged
 image. ``AFNSYEX006I`` records layout acceptance and ``AFNSYEX007I`` records
-backing initialization. Development execution maps the load pages with
+backing initialization. Root task startup maps the load pages with
 their final permissions and gives the first Thread a 64 KiB RW stack with
 an unmapped guard page. The BSP dispatches the Thread through the ordinary
 CPU-local scheduler.
@@ -125,24 +127,25 @@ Each 16-byte grant contains the object type and installed handle as
 big-endian 64-bit words. Version 1 publishes Pool, Region, Space, and discovered CSS Device grants. The
 manifest describes the initial CSpace and does not track later mutations.
 
-The Rust ``ZXF.INIT`` workload under ``user/init`` runs with the release
+The Rust root workload under ``user/init`` runs with the release
 nucleus. It configures its children using the load segments of the
 independently linked Rust child ELF. ``cargo xtask test`` also runs the
 nucleus tests in their own IPL.
 
-**Z-BOOT-2.** Memory and CPU discovery use SCLP. Topology uses STSI. Both are
-part of the boot envelope that the kernel validates. Details are OQ-12.
+**Z-BOOT-2.** ZXFL discovers storage through SCLP, with DIAG 260 and TPROT
+fallbacks. ZXFL discovers CPUs with SIGP and obtains topology from STSI.
+The nucleus validates the resulting boot envelope. Details are OQ-12.
 
 **Z-BOOT-3.** The kernel checks its required facilities with STFLE
-(:doc:`z-profile`) before starting the root task. It runs the window
-self-test (Z-PROF-2) before making ART windows available.
+(:doc:`z-profile`) before starting the root task. The IPL test image
+exercises the ART window binding under Z-PROF-2.
 
 Boot signature
 --------------
 
 **Z-BOOT-4.** ZXFL is responsible for verifying the nucleus before transfer
 of control in a verified boot chain (BOOT-4). The nucleus verifies the
-Ed25519 signature of ``ZXF.INIT`` over the exact ELF bytes before parsing or
+Ed25519 signature of the root image over the exact ELF bytes before parsing or
 mapping the image. The nucleus selects its verifier under Z-CRYPTO-2
 (:doc:`z-crypto`).
 
@@ -150,7 +153,7 @@ mapping the image. The nucleus selects its verifier under Z-CRYPTO-2
 ``machine_info`` reports whether development execution is permitted and
 records the checks that ran (BOOT-4). A verified profile requires a trusted key.
 
-The nucleus supports authentication of ``ZXF.INIT`` using a dedicated
+The nucleus supports authentication of the root image using a dedicated
 Ed25519 public key. Set ``AFFINE_ROOT_PUBLIC_KEY`` to the path of a 32-byte
 raw public key when building or packaging the nucleus. Sign the exact static
 s390x ELF with the corresponding private key and pass the 64-byte signature
@@ -160,7 +163,11 @@ signature, followed by the ELF. ZXFL stages the dataset as an opaque module.
 
 The current nucleus uses its freestanding software verifier. A build with
 a public key rejects an unsigned staged image and rejects the development
-IPL option. A verified image dispatches under the same IEP and mapping rules
-as a development image. The result is reported in ``machine_info``.
+IPL option. The default build has no trusted key. A staged unsigned image
+can pass ELF validation and backing initialization in that build. Starting
+the root task in that case requires ``afn.sys.execution.development=on``.
+A verified image and a development image use the same mapping rules.
+Instruction-execution protection is applied when available and
+reported independently of image verification in ``machine_info``.
 Authentication of the nucleus by ZXFL and KDSA acceleration remain open
 parts of BOOT-4.

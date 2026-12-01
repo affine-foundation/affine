@@ -54,10 +54,6 @@ Required facilities
      - Vector facility for z/Architecture
      - ``[PoP]``
      - User vector state.
-   * - 130
-     - Instruction-execution-protection
-     - ``[PoP]``
-     - Enforces W^X. Enabled by CR0 bit 43.
 
 Optional facilities
 -------------------
@@ -80,6 +76,11 @@ Optional facilities
      - ``[PoP]``
      - May be used for lock-free structures. MUST have a non-transactional
        fallback (see below).
+   * - 130
+     - Instruction-execution protection
+     - ``[PoP]``
+     - ZXFL sets CR0 bit 43 when available. The nucleus reports active
+       instruction-fetch protection through ``machine_info``.
    * - 155
      - Message-security-assist extension 9 (KDSA)
      - ``[PoP]``
@@ -106,23 +107,14 @@ proven absent; OQ-2.) ART is described in the base architecture
 (``[PoP]``: sixteen access registers and the access-register mode are part of
 the base storage and control chapters).
 
-The kernel qualifies the window binding with a **functional self-test**
-before advertising it. The release nucleus runs this test during IPL and
-publishes ``ART_VERIFIED`` only after problem-state access, write protection,
-stale-token rejection and teardown have completed successfully.
+**Z-PROF-2.** Run the ART suite in the IPL test image to qualify a target.
+The suite binds a scratch Region to a test Thread through :doc:`z-windows`,
+exercises problem-state access, checks fetch-only protection, and verifies
+that stale tokens fault as ``WINDOW``. It also checks that teardown returns
+the scratch Region and Pool charges.
 
-**Z-PROF-2.** Before publishing ART window support, the kernel binds a scratch
-Region into a test thread through the window mechanism of :doc:`z-windows`,
-writes a pattern through an access-register instruction, reads it back through
-a primary-space mapping and through the window, checks fetch-only protection,
-unbinds, and verifies that a stale token faults as ``WINDOW``.
-The kernel reports zero window slots when the feature is disabled or the test
-fails. A profile that requires windows fails boot with a console diagnostic
-if the test fails.
-
-This tests the machine the kernel actually runs on, including emulators
-(``[Hercules]`` and ``[QEMU]`` coverage of ART is to be confirmed from their
-source trees, OQ-3).
+The z/Architecture binding provides ART on supported targets. Userspace
+queries ``MACHINE_INFO_WINDOW_LIMITS`` for the per-Thread window count.
 
 Optional call gates
 -------------------

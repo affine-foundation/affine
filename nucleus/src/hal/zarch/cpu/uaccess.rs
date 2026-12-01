@@ -4,9 +4,6 @@
 use super::fixup;
 use core::arch::asm;
 
-// MVCOS operand-access controls occupy GR0 bits 32–63. Affine executes the
-// supervisor continuation in home-space mode, so both operands are explicit.
-// The selected user Space is the primary space in CR1.
 const HOME: u64 = 0x00c1;
 const PRIMARY: u64 = 0x0001;
 
@@ -22,9 +19,6 @@ pub enum Direction {
     ToUser,
 }
 
-/// The caller holds the selected space in CR1 and has checked MVCOS support.
-/// The home operand names a valid borrowed buffer, and both operands stay
-/// within their respective pages for the supplied nonzero length.
 pub unsafe fn copy(
     direction: Direction,
     home: u64,
@@ -36,6 +30,7 @@ pub unsafe fn copy(
         Direction::ToUser => (primary, home, (PRIMARY << 16) | HOME),
     };
     let result: u32;
+    // SAFETY:
     // Translation exceptions nullify MVCOS. A protection exception can
     // leave the old PSW at the instruction or at the following halfword.
     unsafe {

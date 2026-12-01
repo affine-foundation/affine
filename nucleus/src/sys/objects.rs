@@ -18,7 +18,10 @@ use crate::{
     libk::object_ref::ObjectRef,
     mm::{
         boot::PAGE_SIZE,
-        dat::{AddressSpace, Dat, Mapping, Permissions, Root, SpaceOwner, SpaceRef, UserCopyError},
+        dat::{
+            AddressSpace, Dat, Mapping, Permissions, Root, SpaceOwner, SpaceRef, SpaceRetirement,
+            UserCopyError,
+        },
         frames::{FRAME_RANK, FrameAllocator, FrameRun},
         hhdm::KERNEL_VIRTUAL_OFFSET,
         lineage::{Lineage, LiveUse, Revocation},
@@ -206,27 +209,23 @@ impl<'a, 'ipl> Capability<'a, 'ipl> {
         Ok(pool)
     }
 
-    fn retire(
-        self,
-        context: &mut KernelContext<'_>,
-        pending: &mut LinkedList<ClosingCSpace<'a, 'ipl>>,
-    ) {
+    fn retire(self, context: &mut KernelContext<'_>, pending: &mut ObjectRetirement<'a, 'ipl>) {
         match self.object {
             Object::Pool(pool) => pool.close(context),
             Object::Region(region) => region.release(context, |_, _| {}),
-            Object::Space { space, .. } => space.close(context),
+            Object::Space { space, .. } => pending.space = space.retire(context),
             Object::Budget(budget) => budget.release(context, |_, _| {}),
             Object::Port {
                 port,
                 receive_closed,
                 ..
             } => {
-                if self.rights.contains(Rights::READ) {
-                    if receive_closed {
-                        port.get().finish_receive_close(context);
-                    } else {
-                        port.get().remove_receive_cap(context);
-                    }
+                if self.rights.contains(Rights::READ)
+                    && (receive_closed || port.get().close_receive_cap(context))
+                {
+                    self.lineage.set_slot(context, None);
+                    pending.port = Some((port, self.lineage));
+                    return;
                 }
                 port.release(context, |_, _| {});
             }
@@ -234,7 +233,7 @@ impl<'a, 'ipl> Capability<'a, 'ipl> {
             Object::Device { device, .. } => super::device::release(device, context),
             Object::Reply(reply) => reply.abandon(context),
             Object::Thread(thread) => retire_thread(context, thread, pending),
-            Object::CSpace(cspace) => pending.push_front(cspace.into_closing()),
+            Object::CSpace(cspace) => pending.cspaces.push_front(cspace.into_closing()),
         }
         self.lineage.set_slot(context, None);
         self.lineage.release(context);
@@ -441,7 +440,7 @@ impl<'a, 'ipl> ThreadRecord<'a, 'ipl> {
     fn release_configuration(
         &self,
         context: &mut KernelContext<'_>,
-        pending: &mut LinkedList<ClosingCSpace<'a, 'ipl>>,
+        pending: &mut ObjectRetirement<'a, 'ipl>,
     ) {
         let (control, art, configuration) = self.setup.with(context, |setup, _| {
             (
@@ -453,8 +452,10 @@ impl<'a, 'ipl> ThreadRecord<'a, 'ipl> {
         if let Some(configuration) = configuration {
             unsafe { configuration.art.release(context) };
             configuration.budget.release(context);
-            configuration.space.close(context);
-            pending.push_front(configuration.cspace.into_closing());
+            pending.space = configuration.space.retire(context);
+            pending
+                .cspaces
+                .push_front(configuration.cspace.into_closing());
         }
         if let Some(control) = control {
             unsafe { control.release(context) };
@@ -464,7 +465,7 @@ impl<'a, 'ipl> ThreadRecord<'a, 'ipl> {
         }
     }
 
-    pub(super) fn read_snapshot(
+    pub(crate) fn read_snapshot(
         &self,
         context: &mut KernelContext<'_>,
     ) -> Result<[u64; 3], StatusCode> {
@@ -517,7 +518,7 @@ impl<'a, 'ipl> ThreadRecord<'a, 'ipl> {
         });
     }
 
-    pub(super) fn exit_info(
+    pub(crate) fn exit_info(
         &self,
         context: &mut KernelContext<'_>,
     ) -> Result<[u64; 3], StatusCode> {
@@ -775,43 +776,90 @@ pub(crate) unsafe fn take_revoked_slot<'a, 'ipl>(
 }
 
 pub(crate) fn retire_capability(context: &mut KernelContext<'_>, capability: Capability<'_, '_>) {
-    let mut pending = LinkedList::new(ClosingCSpace::new());
+    let mut pending = ObjectRetirement::new();
     capability.retire(context, &mut pending);
-    drain_cspaces(context, &mut pending);
+    pending.drain(context);
 }
 
-fn drain_cspaces<'a, 'ipl>(
-    context: &mut KernelContext<'_>,
-    pending: &mut LinkedList<ClosingCSpace<'a, 'ipl>>,
-) {
-    while let Some(node) = pending.pop_front() {
-        // Removing the front unlinks the record. It leaves the sole reference,
-        // so mutating its payload and dropping in place are now exclusive.
-        let record = unsafe { UnsafeRef::into_raw(Pin::into_inner_unchecked(node)) };
-        let access = unsafe { &*record }.access();
-        let slots = unsafe { (&mut *access.0.slots.get()).take().unwrap() };
-        let mut devices = access.0.devices.borrow_mut();
-        while let Some(device) = devices.pop() {
-            super::device::close_cspace(&device, context, slots.incarnation());
-            super::device::release(device, context);
+/// Owns unpublished resources until each kernel-visible use has drained.
+pub(super) struct ObjectRetirement<'a, 'ipl> {
+    cspaces: LinkedList<ClosingCSpace<'a, 'ipl>>,
+    space: Option<SpaceRetirement<'a, 'ipl>>,
+    port: Option<(PortRef<'a, 'ipl>, Lineage<'a, 'ipl>)>,
+}
+
+impl<'a, 'ipl> ObjectRetirement<'a, 'ipl> {
+    fn new() -> Self {
+        Self {
+            cspaces: LinkedList::new(ClosingCSpace::new()),
+            space: None,
+            port: None,
         }
-        drop(devices);
-        // Keep the gate held until every published location is cleared.
-        // A revoker tries the gate and retries after releasing the index lock.
-        slots.destroy(context, |cap, context| cap.retire(context, pending));
-        drop(access);
-        unsafe {
-            let frame = (*record).frame.take().unwrap();
-            ptr::drop_in_place(record);
-            frame.release(context);
+    }
+
+    pub(super) fn retire_space(&mut self, context: &KernelContext<'_>, space: SpaceRef<'a, 'ipl>) {
+        assert!(self.space.is_none());
+        self.space = space.retire(context);
+    }
+
+    pub(super) fn step(&mut self, context: &mut KernelContext<'_>) -> bool {
+        if let Some(space) = &mut self.space {
+            if space.step(context) {
+                self.space.take().unwrap().finish(context);
+            }
+        } else if let Some((port, _)) = &self.port {
+            if !port.get().drain_closed_sender(context) {
+                let (port, lineage) = self.port.take().unwrap();
+                port.release(context, |_, _| {});
+                lineage.release(context);
+            }
+        } else if let Some(node) = self.cspaces.pop_front() {
+            // This owner keeps the descriptor stable between steps. Indexed
+            // revokers can still take individual slots through the gate.
+            let record = unsafe { UnsafeRef::into_raw(Pin::into_inner_unchecked(node)) };
+            let mut slots = unsafe { &*record }.access();
+            let device = slots.0.devices.borrow_mut().pop();
+            if let Some(device) = device {
+                super::device::close_cspace(&device, context, slots.incarnation());
+                super::device::release(device, context);
+                drop(slots);
+                self.cspaces
+                    .push_front(unsafe { Pin::new_unchecked(UnsafeRef::from_raw(record)) });
+            } else if let Some(cap) = slots.pop_retiring(context) {
+                if let Some(cap) = &cap {
+                    cap.lineage.set_slot(context, None);
+                }
+                drop(slots);
+                self.cspaces
+                    .push_front(unsafe { Pin::new_unchecked(UnsafeRef::from_raw(record)) });
+                if let Some(cap) = cap {
+                    cap.retire(context, self);
+                }
+            } else {
+                let empty = unsafe { (&mut *slots.0.slots.get()).take().unwrap() };
+                drop(slots);
+                empty.destroy(context, |_, _| {
+                    unreachable!("RETIRED CSPACE HAS A LIVE SLOT")
+                });
+                unsafe {
+                    let frame = (*record).frame.take().unwrap();
+                    ptr::drop_in_place(record);
+                    frame.release(context);
+                }
+            }
         }
+        self.cspaces.is_empty() && self.space.is_none() && self.port.is_none()
+    }
+
+    fn drain(mut self, context: &mut KernelContext<'_>) {
+        while !self.step(context) {}
     }
 }
 
 fn retire_thread<'a, 'ipl>(
     context: &mut KernelContext<'_>,
     thread: ThreadRef<'a, 'ipl>,
-    pending: &mut LinkedList<ClosingCSpace<'a, 'ipl>>,
+    pending: &mut ObjectRetirement<'a, 'ipl>,
 ) {
     thread.release_after_unpublish(context, ThreadRecord::close_fault, |record, context| {
         record.release_configuration(context, pending);
@@ -819,9 +867,9 @@ fn retire_thread<'a, 'ipl>(
 }
 
 pub(crate) fn close_thread(context: &mut KernelContext<'_>, thread: ThreadRef<'_, '_>) {
-    let mut pending = LinkedList::new(ClosingCSpace::new());
+    let mut pending = ObjectRetirement::new();
     retire_thread(context, thread, &mut pending);
-    drain_cspaces(context, &mut pending);
+    pending.drain(context);
 }
 
 impl<'a, 'ipl> ObjectSpace<'a, 'ipl> {
@@ -856,10 +904,10 @@ impl<'a, 'ipl> ObjectSpace<'a, 'ipl> {
         let handle = match installed {
             Ok(handle) => handle,
             Err((error, cap)) => {
-                let mut pending = LinkedList::new(ClosingCSpace::new());
-                pending.push_front(table.into_closing());
+                let mut pending = ObjectRetirement::new();
+                pending.cspaces.push_front(table.into_closing());
                 cap.retire(context, &mut pending);
-                drain_cspaces(context, &mut pending);
+                pending.drain(context);
                 return Err(error.into());
             }
         };
@@ -874,9 +922,13 @@ impl<'a, 'ipl> ObjectSpace<'a, 'ipl> {
     }
 
     pub fn destroy(self, context: &mut KernelContext<'_>) {
-        let mut pending = LinkedList::new(ClosingCSpace::new());
-        pending.push_front(self.table.into_closing());
-        drain_cspaces(context, &mut pending)
+        self.into_retirement().drain(context);
+    }
+
+    pub(super) fn into_retirement(self) -> ObjectRetirement<'a, 'ipl> {
+        let mut pending = ObjectRetirement::new();
+        pending.cspaces.push_front(self.table.into_closing());
+        pending
     }
 }
 

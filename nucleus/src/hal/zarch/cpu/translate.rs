@@ -7,7 +7,7 @@ use core::arch::asm;
 pub(super) fn real_address(operand: *const u8) -> Option<u64> {
     let address: u64;
     let condition: u32;
-    // LRAG reports a successful DAT translation in condition code zero.
+    // SAFETY: LRAG reports a successful DAT translation in condition code zero.
     unsafe {
         asm!(
             "lrag {address},0({operand})",
@@ -31,6 +31,7 @@ pub fn translate_in_place(buf: &mut [u8], table: &[u8; 256]) {
     let mut ptr = buf.as_mut_ptr();
     let mut len = buf.len();
 
+    // SAFETY:
     // TR indexes the table with each input byte. Both operands stay borrowed
     // for the duration of the translation.
     unsafe {

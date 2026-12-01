@@ -24,4 +24,6 @@ CODEPAGE     819/1047
 
 0100         3390 sysres.cckd cu=2107
 
+FACILITY ENABLE 130 z/ARCH
+
 IPL 0100

@@ -96,7 +96,7 @@ number = 10
 severity = "I"
 status = "active"
 text = "PC-SS BENCHMARK FACILITIES UNAVAILABLE"
-description = "The fixture requires ASN-and-LX reuse and instruction-execution protection."
+description = "The fixture requires ASN-and-LX reuse."
 solution = ""
 
 [[message]]
@@ -105,4 +105,76 @@ severity = "I"
 status = "active"
 text = "SCHEDULED PC-SS WAIT, RETURN AND PREEMPTION VERIFIED"
 description = "A scheduled callee resumed after a Signal wait and returned with PROGRAM RETURN. A separate invocation was preempted and retired. Tests also rejected unused ETE and ASTE indices."
+solution = ""
+
+[[message]]
+number = 12
+severity = "I"
+status = "active"
+text = "BUDGET OVERSHOOT {count} EACH TICKS USER {user} SVC {svc}"
+args = [
+    { name = "count", ty = "u32", fmt = "dec", description = "Number of Budget exhaustions measured per workload." },
+    { name = "user", ty = "u64", fmt = "dec", description = "Largest quota overshoot in the userspace spin loop, in CPU timer ticks." },
+    { name = "svc", ty = "u64", fmt = "dec", description = "Largest quota overshoot in the OBJ_INFO syscall loop, in CPU timer ticks." },
+]
+description = "The scheduler charged the measured interval against the remaining quota. The maxima describe the sampled IPL workloads."
+solution = ""
+
+[[message]]
+number = 13
+severity = "I"
+status = "active"
+text = "CONTINUATION TICKS UNMAP {unmap}/{over} REVOKE {revoke}"
+args = [
+    { name = "unmap", ty = "u64", fmt = "dec", description = "Largest CPU timer charge for one range-unmap continuation." },
+    { name = "over", ty = "u64", fmt = "dec", description = "Largest quota overshoot for a range-unmap continuation." },
+    { name = "revoke", ty = "u64", fmt = "dec", description = "Largest CPU timer charge for a capability revocation continuation." },
+]
+description = "Measured charges and quota overshoot for the scheduler's continuation fixtures."
+solution = ""
+
+[[message]]
+number = 14
+severity = "I"
+status = "active"
+text = "PHASE {phase} N {count} TOTAL {total} MAX {maximum} TICKS"
+args = [
+    { name = "phase", ty = "u16", fmt = "hex", description = "High byte selects Port revocation (0), range unmap (1) or range unmap with a contended Space lock (2). Low byte selects leaf invalidation (0), mapping release (1), empty table check (2), table reclaim (3), contended lock acquisition (4) or revocation step (5)." },
+    { name = "count", ty = "u64", fmt = "dec", description = "Number of timed calls to this stage." },
+    { name = "total", ty = "u64", fmt = "dec", description = "Total CPU timer ticks charged to timed calls." },
+    { name = "maximum", ty = "u64", fmt = "dec", description = "Largest individual CPU timer sample." },
+]
+description = "IPL CPU timer samples for individual continuation stages. Nested stages are also included in their enclosing samples."
+solution = ""
+
+[[message]]
+number = 15
+severity = "I"
+status = "active"
+text = "CONTENDED UNMAP MAX {charge} OVERSHOOT {over} TICKS"
+args = [
+    { name = "charge", ty = "u64", fmt = "dec", description = "Largest CPU timer charge for a continuation in the contended range-unmap fixture." },
+    { name = "over", ty = "u64", fmt = "dec", description = "Largest quota overshoot in the contended range-unmap fixture." },
+]
+description = "Another CPU held the target Space lock until the unmap operation queued for it."
+solution = ""
+
+[[message]]
+number = 16
+severity = "I"
+status = "active"
+text = "BUDGET REPLENISHMENTS VERIFIED USER {user} SVC {svc}"
+args = [
+    { name = "user", ty = "u32", fmt = "dec", description = "Post-exhaustion dispatches checked for the userspace spin loop." },
+    { name = "svc", ty = "u32", fmt = "dec", description = "Post-exhaustion dispatches checked for the OBJ_INFO syscall loop." },
+]
+description = "The scheduler deferred exhausted Budgets and carried debt into later windows. Both workloads also started with enough debt to skip a whole window."
+solution = ""
+
+[[message]]
+number = 17
+severity = "I"
+status = "active"
+text = "THREAD RETIREMENT INTERLEAVING AND POOL RETURN VERIFIED"
+description = "A higher-priority peer dispatched while the exiting domain's resources were still being reclaimed. The exit record became available after cleanup."
 solution = ""

@@ -437,6 +437,7 @@ pub fn init(facilities: &facility::FacilityList) {
     // The local timer owner enables each subclass after programming its timer.
     cr0.set_clock_comparator_ssm(false);
     cr0.set_cpu_timer_ssm(false);
+    cr0.set_svc_signal_ssm(false);
     cr0.set_measurement_cnt_extr_auth_ctl(true);
     cr0.set_ext_call_ssm(true);
     if facilities.has(facility::Facility::AsnLxReuse) {

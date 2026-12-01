@@ -9,6 +9,21 @@ pub struct UserConfig {
     pub zxfl: ZxflConfig,
     pub nucleus: NucleusConfig,
     pub dasd: DasdConfig,
+    pub docs: DocsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DocsConfig {
+    pub sphinx_path: String,
+}
+
+impl Default for DocsConfig {
+    fn default() -> Self {
+        Self {
+            sphinx_path: "sphinx-build".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

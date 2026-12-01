@@ -33,12 +33,7 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
         .join("ipl-tests")
         .join(args.cpus.to_string());
     let config = fs::read_to_string(paths.scripts_dir.join("hercules.cnf"))?;
-    let config = test_config(
-        &config,
-        &cfg.dasd.image_name,
-        args.cpus,
-        args.root_image.is_none(),
-    );
+    let config = test_config(&config, &cfg.dasd.image_name, args.cpus);
     let parmfile = fs::read_to_string(paths.scripts_dir.join("affine.parm"))?;
     let timeout = Duration::from_secs(args.timeout_seconds);
 
@@ -74,15 +69,10 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
         if !console.contains(&passed) || !console.contains("AFNHLIN003I") {
             return Ok(false);
         }
-        if args.root_image.is_none() {
-            ensure!(
-                !console.contains("instruction-execution protection unavailable"),
-                "the configured Hercules executable needs IEP for the Rust ZXF.INIT workload",
-            );
-        } else {
+        if args.root_image.is_some() {
             ensure!(
                 console.contains("AFNSYEX007I"),
-                "nucleus did not initialize backing for the supplied ZXF.INIT",
+                "nucleus did not initialize backing for the supplied root image",
             );
         }
         Ok(true)
@@ -137,7 +127,7 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
         Ok(passed)
     })?;
     println!(
-        "Rust ZXF.INIT tests passed on {} Hercules CPUs. {}",
+        "Root task tests passed on {} Hercules CPUs. {}",
         args.cpus,
         test_dir.join("hercules.log").display()
     );
@@ -181,7 +171,7 @@ fn stage_dasd_fixture(cfg: &UserConfig, test_dir: &Path, config: &str) -> Result
     Ok(())
 }
 
-fn run_ipl(
+pub(super) fn run_ipl(
     cfg: &UserConfig,
     test_dir: &Path,
     timeout: Duration,
@@ -221,7 +211,7 @@ fn run_ipl_until(
     result.with_context(|| format!("Hercules log at {}", log.display()))
 }
 
-fn test_config(config: &str, image: &str, cpus: u16, advertise_iep: bool) -> String {
+pub(super) fn test_config(config: &str, image: &str, cpus: u16) -> String {
     let mut test = String::new();
     for line in config.lines() {
         let key = line.split_ascii_whitespace().next().unwrap_or_default();
@@ -230,12 +220,6 @@ fn test_config(config: &str, image: &str, cpus: u16, advertise_iep: bool) -> Str
             "ENGINES" => test.push_str(&format!("ENGINES {cpus}*CP")),
             "CNSLPORT" => test.push_str("CNSLPORT 127.0.0.1:0"),
             "0100" => test.push_str(&format!("0100 3390 {image} cu=2107")),
-            "IPL" if advertise_iep => {
-                // The IEP build exposes this switch. The first IPL also
-                // probes instruction fetch so the bit alone cannot pass.
-                test.push_str("FACILITY ENABLE 130 z/ARCH\n");
-                test.push_str(line);
-            }
             _ => test.push_str(line),
         }
         test.push('\n');
@@ -243,7 +227,7 @@ fn test_config(config: &str, image: &str, cpus: u16, advertise_iep: bool) -> Str
     test
 }
 
-fn development_parmfile(parmfile: &str) -> String {
+pub(super) fn development_parmfile(parmfile: &str) -> String {
     let (first, remainder) = parmfile.split_once('\n').unwrap_or((parmfile, ""));
     let options = first.split_ascii_whitespace().filter(|option| {
         option.split_once('=').map_or(*option, |(key, _)| key) != DEVELOPMENT_OPTION
@@ -262,41 +246,41 @@ fn userspace_passed(console: &str, cpus: u16) -> Result<bool> {
     let Some(status) = root_exit_status(console)? else {
         return Ok(false);
     };
-    ensure!(status == 0, "ZXF.INIT exited with {status:#x}");
+    ensure!(status == 0, "root task exited with {status:#x}");
     ensure!(
-        console.lines().any(|line| line.ends_with("/ZXF.INIT CSS CONSOLE WRITE")),
-        "Hercules did not receive the ZXF.INIT CSS console record",
+        console.lines().any(|line| line.ends_with("/ROOT TASK CSS CONSOLE WRITE")),
+        "Hercules did not receive the root task CSS console record",
     );
     ensure!(
-        console.lines().any(|line| line.ends_with("/ZXF.INIT DASD SERVICE VERIFIED")),
+        console.lines().any(|line| line.ends_with("/ROOT TASK DASD SERVICE VERIFIED")),
         "the isolated DASD client did not verify its read",
     );
     ensure!(
-        console.lines().any(|line| line.ends_with("/ZXF.INIT DASD IDLE DMA RELEASE VERIFIED")),
+        console.lines().any(|line| line.ends_with("/ROOT TASK DASD IDLE DMA RELEASE VERIFIED")),
         "driver teardown did not release its idle DMA binding",
     );
     require_high_dma(console)?;
     Ok(console.contains(&format!("AFNHLCP046I CPUS ONLINE {cpus} OF {cpus}")))
 }
 
-fn root_exit_status(console: &str) -> Result<Option<u64>> {
+pub(super) fn root_exit_status(console: &str) -> Result<Option<u64>> {
     ensure!(
-        !console.contains("AFNSYEX012E") && !console.contains("AFNSYEX018E"),
-        "ZXF.INIT dispatch refused",
+        !console.contains("AFNSYEX018E"),
+        "root task dispatch refused",
     );
     let mut root = None;
     for line in console.lines() {
-        if let Some((_, message)) = line.split_once("AFNSYEX015I ZXF.INIT THREAD ") {
+        if let Some((_, message)) = line.split_once("AFNSYEX015I ROOT THREAD ") {
             let (thread, _) = message
                 .split_once(' ')
-                .context("malformed ZXF.INIT ready record")?;
+                .context("malformed root thread ready record")?;
             root = Some(thread);
         }
         if let Some((_, message)) = line.split_once("AFNSYEX017E THREAD ")
             && root.is_some()
             && message.split_ascii_whitespace().next() == root
         {
-            bail!("ZXF.INIT faulted");
+            bail!("root task faulted");
         }
         if let Some((_, message)) = line.split_once("AFNSYEX016I THREAD ") {
             let (thread, status) = message

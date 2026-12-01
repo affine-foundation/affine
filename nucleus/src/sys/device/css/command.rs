@@ -10,8 +10,9 @@ use crate::{
 use affine_abi::{
     address::VirtAddr,
     device::{
-        CONSOLE_WRITE_MAX, CSS_CONSOLE_WRITE, CSS_ECKD_READ, CSS_ECKD_READ_RECORDS, CSS_SENSE_ID,
-        EckdExtent, EckdRead, EckdReadRecords,
+        CONSOLE_WRITE_MAX, CSS_3270_ERASE_WRITE, CSS_3270_MAX, CSS_3270_READ_MODIFIED,
+        CSS_CONSOLE_WRITE, CSS_ECKD_READ, CSS_ECKD_READ_RECORDS, CSS_SENSE_ID, EckdExtent,
+        EckdRead, EckdReadRecords,
     },
     status::StatusCode,
 };
@@ -22,6 +23,7 @@ pub(super) enum DeviceClass {
     #[default]
     Unknown,
     Console,
+    Terminal3270,
     Eckd3390,
 }
 
@@ -42,11 +44,32 @@ impl<'a> Submission<'a> {
         space: &AddressSpace<'_, '_>,
         class: DeviceClass,
         extent: Option<EckdExtent>,
+        listening: bool,
         [operation, address, length]: [u64; 3],
-        bytes: &'a mut [u8; CONSOLE_WRITE_MAX],
+        bytes: &'a mut [u8; CSS_3270_MAX],
     ) -> Result<Self, StatusCode> {
         let request = match operation {
             CSS_SENSE_ID if address == 0 && length == 0 => Self::Command(Command::SenseId),
+            CSS_3270_ERASE_WRITE | CSS_3270_READ_MODIFIED if extent.is_some() => {
+                return Err(StatusCode::MISSING_RIGHT);
+            }
+            CSS_3270_ERASE_WRITE | CSS_3270_READ_MODIFIED
+                if class != DeviceClass::Terminal3270 || !listening =>
+            {
+                return Err(StatusCode::UNSUPPORTED);
+            }
+            CSS_3270_ERASE_WRITE if (1..=CSS_3270_MAX as u64).contains(&length) => {
+                let bytes = &mut bytes[..length as usize];
+                space
+                    .copy_from_user(context, bytes, VirtAddr::new(address))
+                    .map_err(|_| StatusCode::FAULT)?;
+                Self::Command(Command::TerminalWrite(bytes))
+            }
+            CSS_3270_READ_MODIFIED
+                if address == 0 && (1..=CSS_3270_MAX as u64).contains(&length) =>
+            {
+                Self::Command(Command::TerminalRead(length as u16))
+            }
             CSS_CONSOLE_WRITE if extent.is_some() => return Err(StatusCode::MISSING_RIGHT),
             CSS_CONSOLE_WRITE if class != DeviceClass::Console => {
                 return Err(StatusCode::UNSUPPORTED);
@@ -119,6 +142,7 @@ pub(super) fn device_class(data: &[u8], length: u16) -> DeviceClass {
     let device = u16::from_be_bytes([data[4], data[5]]);
     match (unit, device) {
         (0x1052 | 0x3215, 0x1052 | 0x3215) => DeviceClass::Console,
+        (0x3274 | 0x3174, 0x3278 | 0x3279) => DeviceClass::Terminal3270,
         (0x3990 | 0x2105 | 0x2107 | 0x1750, 0x3390) => DeviceClass::Eckd3390,
         _ => DeviceClass::Unknown,
     }

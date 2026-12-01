@@ -13,7 +13,7 @@ Boot verification
 -----------------
 
 **Z-CRYPTO-2.** Prefer KDSA EdDSA-Verify-Ed25519 (function 32) for
-``ZXF.INIT`` once the hardware verifier passes the same acceptance tests
+the root image once the hardware verifier passes the same acceptance tests
 as the software verifier. KDSA takes the full ELF message and a parameter
 block containing the Ed25519 signature and public key in the instruction's
 big-endian format. Use the strict software verifier when the function is

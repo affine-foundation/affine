@@ -72,10 +72,11 @@ higher-priority work.
 budget and minimum period. A minted Budget cannot exceed its parent.
 
 **BUD-2.** The kernel enforces ``Q`` with a bounded overshoot. The overshoot is
-debited from the next window. ``machine_info`` reports the bound.
+debited from the next window and from later windows if debt remains.
+``machine_info`` reports the bound.
 
-**BUD-3.** A thread with an exhausted Budget is not runnable until the next
-window starts.
+**BUD-3.** A thread with an exhausted Budget is deferred until a window
+starts with quota available after subtracting the carried debt.
 
 **BUD-4.** A thread with no Budget runs only in the kernel-defined idle
 class. No thread can run unbudgeted at normal priority.
@@ -143,13 +144,16 @@ restores the syscall result and admits the Thread at its ordinary
 priority and Budget eligibility. The CPU-local deadline tree bounds the
 idle timer and user slices. Matching, reply and cancellation also check the
 deadline with the Port locked. An expiration racing a completion consumes
-the same wait record exactly once. Fault Ports, Budget donation and a
-measured Budget overshoot bound remain open.
+the same wait record exactly once. A Thread with a bound fault Port parks
+while its handler decides whether to resume it, leave it stopped, or
+terminate it under :doc:`faults-boot`. Budget donation and a qualified
+Budget overshoot bound remain open.
 
 Selectors
 ---------
 
 ``thread_config``, ``thread_start``, ``thread_stop``, ``thread_resume``,
 ``thread_kill``, ``thread_regs``, ``thread_set_fault``,
-``thread_bind_budget``, ``thread_set_priority``, ``thread_cancel_wait``,
-``thread_yield``, ``thread_exit``, ``budget_config``.
+``thread_set_priority``, ``thread_cancel_wait``, ``thread_yield``,
+``thread_exit``, ``budget_config``, ``thread_wait_info``,
+``thread_fault_status``, ``thread_exit_info``.

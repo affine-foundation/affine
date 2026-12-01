@@ -15,7 +15,7 @@ use affine_abi::{
     object::{CSpaceSize, Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        BUDGET_CONFIG, CAP_DUP, CAP_MOVE, DEVICE_FENCE, DEVICE_RESET, OBJ_CLOSE, OBJ_CREATE,
+        BUDGET_CONFIG, CAP_DUP, CAP_MOVE, CAP_REVOKE, DEVICE_FENCE, DEVICE_RESET, OBJ_CLOSE, OBJ_CREATE,
         POOL_USAGE, REGION_LOAD, SPACE_MAP, SPACE_UNMAP, THREAD_KILL, THREAD_START,
         THREAD_WAIT_INFO,
     },
@@ -107,7 +107,7 @@ pub(super) fn check(
         return Err(StatusCode::INTERNAL_FAILURE);
     }
     if let Some(console) = &console {
-        console.write(format_args!("ZXF.INIT DASD SERVICE VERIFIED"))?;
+        console.write(format_args!("ROOT TASK DASD SERVICE VERIFIED"))?;
     }
     wait_for_state(driver, ThreadState::WaitingForPort)?;
     if map(root_space, buffer, OUTPUT, Rights::READ | Rights::EXEC) != Err(StatusCode::BUSY) {
@@ -116,7 +116,7 @@ pub(super) fn check(
     stop(driver)?;
     session.check_unpinned(root_space)?;
     if let Some(console) = &console {
-        console.write(format_args!("ZXF.INIT DASD IDLE DMA RELEASE VERIFIED"))?;
+        console.write(format_args!("ROOT TASK DASD IDLE DMA RELEASE VERIFIED"))?;
     }
 
     if cfg!(feature = "css-stress") {
@@ -127,7 +127,7 @@ pub(super) fn check(
         session.read(device)?;
         stop(replacement)?;
         session.check_unpinned(root_space)?;
-        console.write(format_args!("ZXF.INIT DASD DRIVER RESTART VERIFIED"))?;
+        console.write(format_args!("ROOT TASK DASD DRIVER RESTART VERIFIED"))?;
     }
     if let Some(console) = console {
         console.close()?;
@@ -293,7 +293,7 @@ impl Session {
     ) -> Result<(), StatusCode> {
         wait_for_state(driver, ThreadState::WaitingForPort)?;
         let [idle, ..] = syscall::call(THREAD_WAIT_INFO, driver, [0; 4])?;
-        console.write(format_args!("ZXF.INIT DASD DRIVER CRASH READY"))?;
+        console.write(format_args!("ROOT TASK DASD DRIVER CRASH READY"))?;
         console.pause(500_000_000)?;
         let client = self.start_client(device, DASD_SERVER_GONE)?;
         wait_generation(driver, idle)?;
@@ -305,7 +305,7 @@ impl Session {
         }
         check_thread_exit(client, ThreadExit::Exited(CHILD_SUCCESS))?;
         syscall::call(OBJ_CLOSE, client, [0; 4])?;
-        console.write(format_args!("ZXF.INIT DASD DRIVER KILLED"))?;
+        console.write(format_args!("ROOT TASK DASD DRIVER KILLED"))?;
         syscall::call(
             SPACE_UNMAP,
             self.client_space,
@@ -321,12 +321,15 @@ impl Session {
             }
         };
         pinned()?;
+        syscall::call(CAP_REVOKE, self.branch, [0; 4])?;
+        pinned()?;
+        console.write(format_args!("ROOT TASK DASD DRIVER GRANT REVOKED"))?;
         console.pause(1_500_000_000)?;
         pinned()?;
         if syscall::call(DEVICE_FENCE, disk, [0; 4]) != Err(StatusCode::NOT_QUIESCENT) {
             return Err(StatusCode::INTERNAL_FAILURE);
         }
-        console.write(format_args!("ZXF.INIT DASD CRASH PIN VERIFIED"))?;
+        console.write(format_args!("ROOT TASK DASD CRASH PIN VERIFIED"))?;
         let deadline = super::console::now()? + 1_000_000_000;
         loop {
             match syscall::call(DEVICE_RESET, disk, [0; 4]) {

@@ -3,6 +3,12 @@ Affine Kernel Architecture
 
 Version 2.0 (draft). Rust, z/Architecture only, floor z14.
 
+Project-authored text and illustrations are licensed under
+`Creative Commons Attribution 4.0 International <https://creativecommons.org/licenses/by/4.0/>`_
+unless stated otherwise. Attribute the Affine project and indicate any
+changes. Code examples use Apache 2.0 and third-party material retains
+its own terms.
+
 This documentation has two parts that are kept strictly separate.
 
 **The Standard** (parts 1 and 2) says what is observable and testable.

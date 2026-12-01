@@ -16,30 +16,53 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
             if state.active.is_some() {
                 return Err(StatusCode::BUSY);
             }
-            if matches!(state.quarantine, Some(Quarantine::Configuration)) {
-                return Err(StatusCode::NOT_QUIESCENT);
-            }
             Ok(state.quarantine.take())
         })?;
-        let Some(Quarantine::Transfer { command, dma }) = quarantine else {
+        let Some(quarantine) = quarantine else {
             return Ok([0; 3]);
         };
-        let slot = command.slot();
-        if let Err((command, error)) = command.reset(context) {
-            hardware.runtime.with(context, |state, _| {
-                state.quarantine = Some(Quarantine::Transfer { command, dma });
-            });
-            if let ResetError::Hardware(error) = error {
-                report(hardware.info, error);
+        let (slot, result) = match quarantine {
+            Quarantine::Configuration(configuration) => {
+                let slot = configuration.slot();
+                let result = configuration.reset(context).map(|()| None).map_err(
+                    |(configuration, error)| (Quarantine::Configuration(configuration), error),
+                );
+                (slot, result)
             }
-            return Err(StatusCode::NOT_QUIESCENT);
-        }
+            Quarantine::Transfer { command, dma } => {
+                let slot = command.slot();
+                let result = match command.reset(context) {
+                    Ok(()) => Ok(dma),
+                    Err((command, error)) => Err((Quarantine::Transfer { command, dma }, error)),
+                };
+                (slot, result)
+            }
+        };
+        let dma = match result {
+            Ok(dma) => dma,
+            Err((quarantine, error)) => {
+                hardware.runtime.with(context, |state, _| {
+                    state.quarantine = Some(quarantine);
+                });
+                if let ResetError::Hardware(error) = error {
+                    report(hardware.info, error);
+                }
+                return Err(StatusCode::NOT_QUIESCENT);
+            }
+        };
 
-        let (signal, idle_dma) = hardware.runtime.with(context, |state, held| {
-            state.result = None;
+        let (signal, idle_dma, result) = hardware.runtime.with(context, |state, held| {
             state.request_owner = None;
-            (state.signal.take(), state.take_dma(hardware, held))
+            state.class = super::DeviceClass::Unknown;
+            (
+                state.signal.take(),
+                state.take_dma(hardware, held),
+                state.result.take(),
+            )
         });
+        if let Some((_, result)) = result {
+            result.release(context);
+        }
         if let Some(dma) = dma {
             unsafe { dma.release(context) };
         }

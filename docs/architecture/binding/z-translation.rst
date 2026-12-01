@@ -78,6 +78,12 @@ The kernel splits ranges at 1 MiB boundaries. The instruction is
 interruptible and updates ``R2`` and ``R3`` so that re-execution resumes
 (``[PoP]``). The kernel simply re-executes it.
 
+The current range-unmap implementation uses single-leaf invalidation and
+checks the dispatch timer between steps. Multi-entry IPTE remains open.
+Each step completes invalidation before releasing the mapping's backing.
+Empty-table checks look ahead from the last affected entry, then check the
+preceding entries if the rest of the table is empty.
+
 Invalid to valid (INV-3)
 ------------------------
 

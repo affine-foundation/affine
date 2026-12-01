@@ -304,6 +304,10 @@ impl<'a, 'ipl, T> CSpace<'a, 'ipl, T> {
         });
     }
 
+    pub(super) fn pop_retiring(&mut self, context: &mut KernelContext<'_>) -> Option<Option<T>> {
+        self.slots.pop(context).map(|slot| slot.value)
+    }
+
     fn vacant_slot(&mut self, index: u32) -> Result<&mut Slot<T>, CSpaceError> {
         let slot = self.slot_mut(index)?;
         Self::require_vacant(slot)?;

@@ -8,19 +8,27 @@ Workspace
 
    affine/
      nucleus/            kernel binary (no_std, no_main)
-     core/               portable kernel logic, no_std, host-testable
-     hw/                 hardware wrappers: one module per instruction group
+       src/sys/          objects, capabilities, scheduling, IPC and device mediation
+       src/mm/           memory ownership, allocation and mappings
+       src/hal/zarch/    z/Architecture entry, interrupts and instruction wrappers
+       tests/ipl/        privileged tests run by the separate IPL test image
      abi/                ABI types, compile-time layout assertions
-     libzx/              user library: handles, accessors, message helpers
-     affine-tools/zxfl/  loader (C)
+     deps/affine-tools/  checkout containing the ZXFL loader
+     user/libzx/         user library: handles, accessors, message helpers
+     user/init/          Rust root task and service programs
+     user/demo/          TN3270 demonstration workload
      xtask/              cargo xtask commands
      docs/architecture/  this documentation
 
 Target is ``s390x-unknown-none-softfloat``. Kernel code never touches
 floating-point or vector registers.
 
-The core / hw split
--------------------
+Reference model design
+----------------------
+
+The rules below specify the intended portable core and reference hardware
+model. That host-testable split and conformance suite remain open. The tree
+above is the current implementation layout.
 
 **CON-1.** ``core`` contains objects, capabilities, revocation, Port, Signal,
 scheduling decisions and invalidation *bookkeeping*. It does not contain
@@ -75,9 +83,8 @@ Assembly
 --------
 
 Assembly owns the hardware boundary: kernel entry and exit, context switch,
-machine-check entry, and the window accessors. Each routine has a Rust
-declaration in ``hw`` with a documented register contract. Compiler support is
-not required for any of it.
+machine-check entry, and the window accessors. Declare the entry points at
+the Rust hardware boundary and document their register contracts.
 
 Keep instruction selectors, operand in/out constraints, implicit register
 effects, and condition-code extraction at the instruction boundary.

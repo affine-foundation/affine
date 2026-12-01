@@ -47,6 +47,33 @@ Each milestone ends with tests that cite rule identifiers.
    exercise the machine-check path, and run fault injection across the
    kernel and I/O boundaries.
 
+Current qualification priorities
+--------------------------------
+
+The Hercules baseline runs the IPL suite and an isolated Rust root workload
+on 4 and 256 CPUs. The exercised paths include object ownership, Budget
+exhaustion and replenishment, Port IPC and fault delivery, ART windows,
+and mediated CSS. The 3270 demo has passed reconnect and driver restart with
+I/O outstanding on 256 CPUs. See :doc:`verification-log` for run details.
+
+1. Qualify BUD-2 before enabling Budget donation. On Hercules, the IPL tests
+   check replenishment after timer-charged dispatches and measure leaf
+   invalidation, empty-table checks and reclamation, contended acquisition
+   and revocation steps. The CSS stress workload checks range unmap with a
+   DMA read outstanding. BUD-2 still requires a bound for indivisible kernel
+   work before publishing one through ``machine_info``.
+2. Extend the Hercules conformance runs to exercise SMP invalidation,
+   capability revocation and object teardown together. Complete the host
+   reference model required by :doc:`../construction`. Use these cases for
+   storage-protection, interruption and CSS fencing qualification when an
+   IBM Z target is available.
+3. Complete the verified boot chain and machine-check qualification. ZXFL
+   must authenticate the nucleus. The nucleus has a terminal machine-check
+   path. Recovery requires proving which interruption states can resume.
+
+Native zPCI and QDIO require target-specific DMA and teardown qualification.
+User-registered PC-ss gates require the authority and lifecycle checks below.
+
 Boot and memory ownership
 -------------------------
 

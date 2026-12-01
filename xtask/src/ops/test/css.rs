@@ -1,14 +1,17 @@
 use anyhow::{Context, Result, ensure};
 use std::{io::Write, process::ChildStdin};
 
-const BENCH_READY: &str = "/ZXF.INIT CSS BENCH READY";
-const TIMEOUT_READY: &str = "/ZXF.INIT CSS TIMEOUT READY";
-const QUARANTINE_VERIFIED: &str = "/ZXF.INIT CSS QUARANTINE VERIFIED";
-const RESET_VERIFIED: &str = "/ZXF.INIT CSS RESET VERIFIED";
-const CRASH_READY: &str = "/ZXF.INIT DASD DRIVER CRASH READY";
-const DRIVER_KILLED: &str = "/ZXF.INIT DASD DRIVER KILLED";
-const PIN_VERIFIED: &str = "/ZXF.INIT DASD CRASH PIN VERIFIED";
-const RESTART_VERIFIED: &str = "/ZXF.INIT DASD DRIVER RESTART VERIFIED";
+const BENCH_READY: &str = "/ROOT TASK CSS BENCH READY";
+const TIMEOUT_READY: &str = "/ROOT TASK CSS TIMEOUT READY";
+const UNMAP_DURING_DMA_VERIFIED: &str = "/ROOT TASK CSS UNMAP DURING DMA VERIFIED";
+const LONG_TIMEOUT_VERIFIED: &str = "/ROOT TASK CSS LONG TIMEOUT VERIFIED";
+const QUARANTINE_VERIFIED: &str = "/ROOT TASK CSS QUARANTINE VERIFIED";
+const RESET_VERIFIED: &str = "/ROOT TASK CSS RESET VERIFIED";
+const CRASH_READY: &str = "/ROOT TASK DASD DRIVER CRASH READY";
+const DRIVER_KILLED: &str = "/ROOT TASK DASD DRIVER KILLED";
+const DRIVER_REVOKED: &str = "/ROOT TASK DASD DRIVER GRANT REVOKED";
+const PIN_VERIFIED: &str = "/ROOT TASK DASD CRASH PIN VERIFIED";
+const RESTART_VERIFIED: &str = "/ROOT TASK DASD DRIVER RESTART VERIFIED";
 const CLEAR: &str = "0:0110 CHAN: clear subchannel";
 const CLEAR_COMPLETE: &str = "0:0110 CHAN: clear completed";
 const IO_DELAY_US: u32 = 1_250_000;
@@ -73,7 +76,7 @@ impl Stress {
         };
         let bench = after_ready(BENCH_READY)?;
         let (before, bench) = bench
-            .split_once("/ZXF.INIT CSS BENCH 4096 B 576 OPS EACH ")
+            .split_once("/ROOT TASK CSS BENCH 4096 B 576 OPS EACH ")
             .context("missing timing results for the CSS benchmark")?;
         ensure!(
             before
@@ -91,11 +94,24 @@ impl Stress {
             "3390 CCW trace was active during the chain benchmark"
         );
         let (_, chain) = bench
-            .split_once("/ZXF.INIT CSS CHAIN BENCH 8192 B 576 PAIRS EACH ")
+            .split_once("/ROOT TASK CSS CHAIN BENCH 8192 B 576 PAIRS EACH ")
             .context("missing timing results for the CSS chain benchmark")?;
         let (separate, chained) = timings(chain, "SEPARATE", "CHAINED")?;
 
         let timeout = after_ready(TIMEOUT_READY)?;
+        let (long, timeout) = timeout
+            .split_once(LONG_TIMEOUT_VERIFIED)
+            .context("guest did not complete the delayed read with the longer timeout")?;
+        ensure!(
+            long.lines()
+                .any(|line| line.ends_with(UNMAP_DURING_DMA_VERIFIED)),
+            "guest did not finish range unmap with the delayed read outstanding"
+        );
+        ensure!(
+            long.lines()
+                .any(|line| line.contains("IODELAY") && line.ends_with(&IO_DELAY_US.to_string())),
+            "Hercules did not confirm the CSS fault-injection delay"
+        );
         let (before, timeout) = timeout
             .split_once("AFNHLIO005E")
             .context("no CSS timeout diagnostic after the delay was armed")?;
@@ -112,12 +128,6 @@ impl Stress {
                 rest.split_ascii_whitespace().next()
             })
             .context("no 3390 request after the timeout marker")?;
-        ensure!(
-            before
-                .lines()
-                .any(|line| line.contains("IODELAY") && line.ends_with(&IO_DELAY_US.to_string())),
-            "Hercules did not confirm the CSS fault-injection delay"
-        );
         let (late, recovery) = timeout
             .split_once(QUARANTINE_VERIFIED)
             .context("guest did not confirm that DMA remained pinned")?;
@@ -135,6 +145,14 @@ impl Stress {
             !before.contains(CLEAR) && !late.contains(CLEAR),
             "the kernel cleared the subchannel before DMA retention was verified"
         );
+        let elapsed_ms = late
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("/ROOT TASK CSS QUARANTINE ")?
+                    .strip_suffix(" MS")
+            })
+            .context("missing guest DMA timeout measurement")?
+            .parse::<u64>()?;
         let (recovery, _) = recovery
             .split_once(RESET_VERIFIED)
             .context("guest did not verify reset and a new DMA request")?;
@@ -168,6 +186,9 @@ impl Stress {
         }
         println!(
             "DMA quarantine held after late completion. Device reset released it and a new DMA read succeeded."
+        );
+        println!(
+            "A delayed DMA read survived a 600 ms Port wait. The short transfer entered quarantine after {elapsed_ms} ms."
         );
         println!(
             "The isolated DASD client's call ended with SERVER_GONE. DMA stayed pinned until reset and a new driver completed the read."
@@ -206,11 +227,15 @@ impl Stress {
         let (retained, recovery) = crash
             .split_once(PIN_VERIFIED)
             .context("guest did not verify the DMA pin after the driver died")?;
-        let (before_timeout, late) = retained
-            .split_once(" OP 14 FAILED ")
-            .context("no timeout after the DASD driver died")?;
         ensure!(
-            !before_timeout.lines().any(ending)
+            retained.contains(DRIVER_REVOKED),
+            "guest did not revoke the dead driver's Device grant while DMA was pinned"
+        );
+        let (before_quarantine, late) = retained
+            .split_once(" OP 14 FAILED ")
+            .context("revocation did not quarantine the dead driver's transfer")?;
+        ensure!(
+            !before_quarantine.lines().any(ending)
                 && late.lines().any(ending)
                 && !retained.contains(CLEAR),
             "the DASD driver recovery did not wait for late ending status"

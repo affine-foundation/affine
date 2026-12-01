@@ -35,23 +35,19 @@ impl<'ipl> RootRegions<'ipl> {
         self.ranges().iter().map(|range| range.byte_len()).sum()
     }
 
-    pub(crate) fn with_scratch_page<T>(
+    #[cfg(feature = "ipl-tests")]
+    pub fn with_test_page<T>(
         &mut self,
-        operation: impl FnOnce(Region) -> (Region, T),
-    ) -> Option<T> {
-        let first = self.ranges().first()?;
-        let page = PhysRange::from_start_len(first.start(), PAGE_SIZE).ok()?;
+        test: impl FnOnce(Region) -> (Region, T),
+    ) -> T {
+        let first = self.ranges().first().expect("NO ROOT PAGE FOR IPL TEST");
+        let page = PhysRange::from_start_len(first.start(), PAGE_SIZE)
+            .expect("INVALID ROOT PAGE FOR IPL TEST");
         // The exclusive borrow prevents issuing this page elsewhere.
-        let (mut region, result) = operation(Region::new(page));
+        let (mut region, result) = test(Region::new(page));
         assert_eq!(region.physical(), page, "SCRATCH REGION BACKING CHANGED");
         assert!(region.is_unmapped(), "SCRATCH REGION STILL MAPPED");
-        Some(result)
-    }
-
-    #[cfg(feature = "ipl-tests")]
-    pub fn with_test_page(&mut self, test: impl FnOnce(Region) -> Region) {
-        self.with_scratch_page(|region| (test(region), ()))
-            .expect("NO ROOT PAGE FOR IPL TEST");
+        result
     }
 
     /// The fixture must destroy all of its Region references and mappings

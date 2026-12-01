@@ -99,7 +99,7 @@ pub(super) fn benchmark(fixture: &Fixture<'_>, test_dir: &Path, cpus: u16) -> Re
     }
     if console
         .lines()
-        .any(|line| line.ends_with("/ZXF.INIT ART UNAVAILABLE"))
+        .any(|line| line.ends_with("/ROOT TASK ART UNAVAILABLE"))
     {
         println!("ART window unavailable");
     } else {
@@ -111,7 +111,7 @@ pub(super) fn benchmark(fixture: &Fixture<'_>, test_dir: &Path, cpus: u16) -> Re
 }
 
 fn print_sample(console: &str, label: &str, cpus: u16) -> Result<()> {
-    let prefix = format!("/ZXF.INIT {label} MEDIAN ");
+    let prefix = format!("/ROOT TASK {label} MEDIAN ");
     let record = console
         .lines()
         .find_map(|line| line.split_once(&prefix).map(|(_, record)| record))
@@ -165,7 +165,7 @@ pub(super) fn authenticate(fixture: &Fixture<'_>, directory: &Path, cpus: u16) -
             .arg(&image)
             .arg("-out")
             .arg(&signature),
-        "sign the exact ZXF.INIT ELF bytes",
+        "sign the exact root ELF bytes",
     )?;
     let nucleus = build::build_verified_nucleus(fixture.paths, &public)?;
     let accepted = directory.join("signed");
@@ -180,11 +180,11 @@ pub(super) fn authenticate(fixture: &Fixture<'_>, directory: &Path, cpus: u16) -
     run_ipl(fixture.cfg, &accepted, fixture.timeout, |console, _| {
         Ok(userspace_passed(console, cpus)? && console.contains("AFNSYEX023I"))
     })?;
-    println!("Signed root image verified and ran through ZXF.INIT");
+    println!("The signed root image was verified and the root task ran");
 
     let tampered = files.path().join("tampered.elf");
     let mut bytes = fs::read(&image)?;
-    *bytes.last_mut().context("empty ZXF.INIT ELF")? ^= 1;
+    *bytes.last_mut().context("empty root ELF")? ^= 1;
     fs::write(&tampered, bytes)?;
     let original = fs::read(&signature)?;
     let noncanonical = files.path().join("noncanonical.sig");

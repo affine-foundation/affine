@@ -2,26 +2,31 @@
 // Copyright (C) 2026 assembler-0
 
 use super::{
+    TRANSFER_TIMEOUT_NS,
     console::{Console, now, wait_without_completion},
     eckd, submit,
 };
-use crate::syscall;
+use crate::{NULL, syscall};
 use affine_abi::{
     bootstrap::Manifest,
     device::{CSS_SENSE_ID, EckdRead, EckdReadRecords},
     object::{Handle, Rights},
     status::StatusCode,
     syscall::{
-        CAP_DUP, CAP_REVOKE, DEVICE_FENCE, DEVICE_RESET, DEVICE_UNMAP_DMA, OBJ_CLOSE, POOL_USAGE,
-        SPACE_MAP, SPACE_UNMAP, TRANSFER_QUERY,
+        CAP_DUP, CAP_REVOKE, DEVICE_FENCE, DEVICE_RESET, DEVICE_UNMAP_DMA, MACHINE_INFO,
+        MACHINE_INFO_RESTART_LIMITS, OBJ_CLOSE, POOL_USAGE, SPACE_MAP, SPACE_QUERY, SPACE_UNMAP,
+        TRANSFER_QUERY,
     },
 };
 use affine_zx::css;
 
 const OUTPUT: u64 = 0x00A0_0000;
+const UNMAP_ALIASES: u64 = 0x00C0_0000;
 const BLOCK: usize = 4096;
 const SAMPLES: usize = 9;
 const BATCH: u64 = 64;
+const SHORT_TIMEOUT_NS: u64 = 250_000_000;
+const LONG_TIMEOUT_NS: u64 = 1_750_000_000;
 
 pub(super) fn run(
     disk: Handle,
@@ -53,15 +58,15 @@ pub(super) fn run(
     map(OUTPUT + page, page, Rights::READ | Rights::WRITE)?;
     map(OUTPUT + 2 * page, 2 * page, Rights::READ | Rights::WRITE)?;
 
-    console.write(format_args!("ZXF.INIT CSS BENCH READY"))?;
+    console.write(format_args!("ROOT TASK CSS BENCH READY"))?;
     wait_without_completion(io.port, 500_000_000)?;
     let (direct, staged) = benchmark(&io, token)?;
     console.write(format_args!(
-        "ZXF.INIT CSS BENCH 4096 B 576 OPS EACH DIRECT {direct} NS STAGED {staged} NS"
+        "ROOT TASK CSS BENCH 4096 B 576 OPS EACH DIRECT {direct} NS STAGED {staged} NS"
     ))?;
     let (separate, chained) = benchmark_chaining(&io, token)?;
     console.write(format_args!(
-        "ZXF.INIT CSS CHAIN BENCH 8192 B 576 PAIRS EACH SEPARATE {separate} NS CHAINED {chained} NS"
+        "ROOT TASK CSS CHAIN BENCH 8192 B 576 PAIRS EACH SEPARATE {separate} NS CHAINED {chained} NS"
     ))?;
     syscall::call(DEVICE_UNMAP_DMA, disk, [token, 0, 0, 0])?;
 
@@ -84,11 +89,39 @@ pub(super) fn run(
         [slot + 3, u64::from(Rights::WRITE.bits()), 0, 0],
     )?;
     let token = io.bind(Handle::from_raw(derived), 2 * page)?;
-    console.write(format_args!("ZXF.INIT CSS TIMEOUT READY"))?;
+    let [batch @ 1..=64, _, _] =
+        syscall::call(MACHINE_INFO, NULL, [MACHINE_INFO_RESTART_LIMITS, 0, 0, 0])?
+    else {
+        return Err(StatusCode::INTERNAL_FAILURE);
+    };
+    let pages = batch + 1;
+    for index in 0..pages {
+        map(UNMAP_ALIASES + index * page, 0, Rights::READ)?;
+    }
+    console.write(format_args!("ROOT TASK CSS TIMEOUT READY"))?;
     wait_without_completion(io.port, 500_000_000)?;
+    let ticket = css::read_3390(disk, block(token, 0, 4), LONG_TIMEOUT_NS)?;
+    // The fixture delays ending status by 1.25 s. A Port wait can expire
+    // independently and leave the same ticket active for a subsequent wait.
+    wait_without_completion(io.port, 600_000_000)?;
+    if reset() != Err(StatusCode::BUSY) {
+        return Err(StatusCode::INTERNAL_FAILURE);
+    }
+    if syscall::call(SPACE_UNMAP, space, [UNMAP_ALIASES, pages * page, 0, 0])? != [pages, 0, 0]
+        || reset() != Err(StatusCode::BUSY)
+        || syscall::call(SPACE_QUERY, space, [UNMAP_ALIASES, 0, 0, 0])
+            != Err(StatusCode::INVALID_ADDRESS)
+    {
+        return Err(StatusCode::INTERNAL_FAILURE);
+    }
+    io.check_read(ticket, BLOCK as u64)?;
+    console.write(format_args!("ROOT TASK CSS UNMAP DURING DMA VERIFIED"))?;
+    console.write(format_args!("ROOT TASK CSS LONG TIMEOUT VERIFIED"))?;
+
     let charged = || syscall::call(POOL_USAGE, funding, [0; 4]).map(|[_, used, _]| used);
     let before = charged()?;
-    let ticket = io.read(token, 0)?;
+    let started = now()?;
+    let ticket = css::read_3390(disk, block(token, 0, 4), SHORT_TIMEOUT_NS)?;
 
     if reset() != Err(StatusCode::BUSY)
         || eckd::receive(io.port, disk, ticket)? != Err(StatusCode::UNKNOWN_OUTCOME)
@@ -98,6 +131,14 @@ pub(super) fn run(
     {
         return Err(StatusCode::INTERNAL_FAILURE);
     }
+    let elapsed = now()?.saturating_sub(started);
+    if !(SHORT_TIMEOUT_NS..500_000_000).contains(&elapsed) {
+        return Err(StatusCode::INTERNAL_FAILURE);
+    }
+    console.write(format_args!(
+        "ROOT TASK CSS QUARANTINE {} MS",
+        elapsed / 1_000_000
+    ))?;
     let after = charged()?;
     if after != before + page {
         return Err(StatusCode::INTERNAL_FAILURE);
@@ -121,7 +162,7 @@ pub(super) fn run(
     // across it and the Port must receive exactly one terminal notification.
     wait_without_completion(io.port, 1_500_000_000)?;
     still_pinned()?;
-    console.write(format_args!("ZXF.INIT CSS QUARANTINE VERIFIED"))?;
+    console.write(format_args!("ROOT TASK CSS QUARANTINE VERIFIED"))?;
 
     let retained = charged()?;
     let deadline = now()? + 1_000_000_000;
@@ -159,7 +200,7 @@ pub(super) fn run(
     }
     syscall::call(DEVICE_FENCE, disk, [0; 4])?;
     eckd::merge_regions(extent, region)?;
-    console.write(format_args!("ZXF.INIT CSS RESET VERIFIED"))?;
+    console.write(format_args!("ROOT TASK CSS RESET VERIFIED"))?;
     syscall::call(OBJ_CLOSE, io.port, [0; 4])?;
     console.close()
 }
@@ -175,7 +216,7 @@ impl Disk {
     }
 
     fn read(&self, binding: u64, offset: u64) -> Result<u64, StatusCode> {
-        css::read_3390(self.device, block(binding, offset, 4))
+        css::read_3390(self.device, block(binding, offset, 4), TRANSFER_TIMEOUT_NS)
     }
 
     fn check_read(&self, ticket: u64, length: u64) -> Result<(), StatusCode> {
@@ -209,7 +250,7 @@ fn benchmark_chaining(io: &Disk, token: u64) -> Result<(u64, u64), StatusCode> {
     };
     unsafe { output.write_bytes(0xA5, 2 * BLOCK + 2) };
     io.check_read(
-        css::read_3390_records(io.device, unaligned)?,
+        css::read_3390_records(io.device, unaligned, TRANSFER_TIMEOUT_NS)?,
         2 * BLOCK as u64,
     )?;
     if (1..=2 * BLOCK).any(|index| unsafe { output.add(index).read_volatile() } != 0)
@@ -225,10 +266,19 @@ fn benchmark_chaining(io: &Disk, token: u64) -> Result<(u64, u64), StatusCode> {
                 read: first,
                 records: 2,
             };
-            io.check_read(css::read_3390_records(io.device, batch)?, 2 * BLOCK as u64)
+            io.check_read(
+                css::read_3390_records(io.device, batch, TRANSFER_TIMEOUT_NS)?,
+                2 * BLOCK as u64,
+            )
         } else {
-            io.check_read(css::read_3390(io.device, first)?, BLOCK as u64)?;
-            io.check_read(css::read_3390(io.device, second)?, BLOCK as u64)
+            io.check_read(
+                css::read_3390(io.device, first, TRANSFER_TIMEOUT_NS)?,
+                BLOCK as u64,
+            )?;
+            io.check_read(
+                css::read_3390(io.device, second, TRANSFER_TIMEOUT_NS)?,
+                BLOCK as u64,
+            )
         }
     };
     for chained in [false, true] {

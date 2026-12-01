@@ -15,8 +15,6 @@ use affine_abi::{
     status::StatusCode,
 };
 
-// The first IDAW may start in the last byte of its page. Subsequent
-// format-2 entries start at 4 KiB boundaries.
 pub(super) const MAX_IDAWS: usize = (CSS_DMA_MAX + PAGE_SIZE - 1).div_ceil(PAGE_SIZE) as usize;
 pub(super) const CSS_KEY: u8 = 7;
 pub(super) const STAGING_KEY: u8 = (CSS_KEY << 4) | 0x08;
@@ -45,8 +43,6 @@ impl<'a, 'ipl> DmaBuffer<'a, 'ipl> {
         if !context.cpu().facilities.has(Facility::SkeyRemoval) {
             let mut saved = [0; MAX_IDAWS];
             for (key, page) in saved.iter_mut().zip(page_starts(buffer.pin.range())) {
-                // Pinning excludes other CSS bindings for this Region. Use a
-                // quiescing key update because CPU mappings can stay active.
                 unsafe {
                     *key = storage_key::read(page);
                     storage_key::write::<{ storage_key::QUIESCING }>(

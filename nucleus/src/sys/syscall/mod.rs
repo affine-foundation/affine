@@ -24,14 +24,16 @@ use affine_abi::{
     syscall::{
         BUDGET_CONFIG, CAP_DROP, CAP_DUP, CAP_MINT, CAP_MOVE, CAP_REVOKE, CPU_SUMMARY,
         CPU_TOPOLOGY, CSPACE_GROW, DEVICE_BIND, DEVICE_CSS_INFO, DEVICE_DERIVE_EXTENT,
-        DEVICE_FENCE, DEVICE_MAP_DMA, DEVICE_RESET, DEVICE_SUBMIT, DEVICE_UNMAP_DMA, FAULT_INFO,
-        FAULT_REPLY, FUTEX_WAIT, FUTEX_WAKE, MACHINE_INFO, MACHINE_INFO_RESTART_LIMITS,
-        MACHINE_INFO_WINDOW_LIMITS, OBJ_CLOSE, OBJ_CREATE, OBJ_INFO, POOL_MERGE, POOL_SPLIT,
-        POOL_USAGE, PORT_CALL, PORT_CALL_INFO, PORT_CALL_RECORD, PORT_RECV, PORT_RECV_RECORD,
-        PORT_REPLY, PORT_REPLY_RECV, PORT_SEND, REGION_INFO, REGION_LOAD, REGION_MERGE,
-        REGION_SPLIT, REGION_ZERO, REPLY_DETACH, REPLY_SEND, SIGNAL_ARM, SIGNAL_BIND, SIGNAL_CLEAR,
-        SIGNAL_RAISE, SIGNAL_SOURCE, SIGNAL_WAIT, SPACE_MAP, SPACE_PROTECT, SPACE_QUERY,
-        SPACE_REPLACE, SPACE_UNMAP, THREAD_CANCEL_WAIT, THREAD_CONFIG, THREAD_EXIT,
+        DEVICE_EVENTS, DEVICE_FENCE, DEVICE_LISTEN, DEVICE_MAP_DMA, DEVICE_RESET, DEVICE_SUBMIT,
+        DEVICE_SUBMIT_TIMED,
+        DEVICE_UNMAP_DMA, FAULT_INFO, FAULT_REPLY, FUTEX_WAIT, FUTEX_WAKE, MACHINE_INFO,
+        MACHINE_INFO_RESTART_LIMITS, MACHINE_INFO_RETIREMENT_LIMITS, MACHINE_INFO_WINDOW_LIMITS,
+        OBJ_CLOSE, OBJ_CREATE, OBJ_INFO,
+        POOL_MERGE, POOL_SPLIT, POOL_USAGE, PORT_CALL, PORT_CALL_INFO, PORT_CALL_RECORD, PORT_RECV,
+        PORT_RECV_RECORD, PORT_REPLY, PORT_REPLY_RECV, PORT_SEND, REGION_INFO, REGION_LOAD,
+        REGION_MERGE, REGION_SPLIT, REGION_ZERO, REPLY_DETACH, REPLY_SEND, SIGNAL_ARM, SIGNAL_BIND,
+        SIGNAL_CLEAR, SIGNAL_RAISE, SIGNAL_SOURCE, SIGNAL_WAIT, SPACE_MAP, SPACE_PROTECT,
+        SPACE_QUERY, SPACE_REPLACE, SPACE_UNMAP, THREAD_CANCEL_WAIT, THREAD_CONFIG, THREAD_EXIT,
         THREAD_EXIT_INFO, THREAD_FAULT_STATUS, THREAD_KILL, THREAD_REGS, THREAD_RESUME,
         THREAD_SET_FAULT, THREAD_SET_PRIORITY, THREAD_START, THREAD_STOP, THREAD_WAIT_INFO,
         THREAD_YIELD, TIME_NOW, TRANSFER_CANCEL, TRANSFER_QUERY, WINDOW_BIND, WINDOW_INFO,
@@ -238,9 +240,6 @@ fn thread_operation(call: Call) -> Result<Option<ThreadOperation>, StatusCode> {
 
 unsafe fn dispatch_call(context: &mut KernelContext<'_>, call: Call) -> Reply {
     if matches!(call.selector, WINDOW_BIND | WINDOW_UNBIND | WINDOW_INFO) {
-        if !machine::art_verified() {
-            return Err(StatusCode::UNSUPPORTED);
-        }
         let (objects, _, Some(art), Some(thread)) = unsafe { active_domain(context) }? else {
             return Err(StatusCode::UNSUPPORTED);
         };
@@ -283,12 +282,10 @@ unsafe fn dispatch_call(context: &mut KernelContext<'_>, call: Call) -> Reply {
                     Ok([UNMAP_BATCH_STEPS, crate::mm::lineage::REVOCATION_BATCH, 0])
                 }
                 [MACHINE_INFO_WINDOW_LIMITS, 0, 0, 0] => {
-                    let slots = if machine::art_verified() {
-                        crate::hal::zarch::cpu::art::MAX_WINDOWS as u64
-                    } else {
-                        0
-                    };
-                    Ok([slots, 0, 0])
+                    Ok([crate::hal::zarch::cpu::art::MAX_WINDOWS as u64, 0, 0])
+                }
+                [MACHINE_INFO_RETIREMENT_LIMITS, 0, 0, 0] => {
+                    Ok([crate::sys::scheduler::RETIREMENT_BATCH, 0, 0])
                 }
                 _ => Err(StatusCode::INVALID_ARGUMENT),
             };
@@ -345,6 +342,13 @@ fn device_operation(call: Call) -> Option<Result<device::Operation, StatusCode>>
             operation,
             address,
             length,
+            timeout_ns: 500_000_000,
+        },
+        (DEVICE_SUBMIT_TIMED, [operation, address, length, timeout_ns]) => Operation::Submit {
+            operation,
+            address,
+            length,
+            timeout_ns,
         },
         (DEVICE_MAP_DMA, [region, offset, length, direction]) => Operation::MapDma {
             region: Handle::from_raw(region),
@@ -353,13 +357,19 @@ fn device_operation(call: Call) -> Option<Result<device::Operation, StatusCode>>
             direction,
         },
         (DEVICE_UNMAP_DMA, [binding, 0, 0, 0]) => Operation::UnmapDma(binding),
-        (TRANSFER_QUERY, [ticket, 0, 0, 0]) => Operation::Result(ticket),
+        (TRANSFER_QUERY, [ticket, address, capacity, 0]) => Operation::Result {
+            ticket,
+            address,
+            capacity,
+        },
         (TRANSFER_CANCEL, [ticket, 0, 0, 0]) => Operation::Cancel(ticket),
         (DEVICE_FENCE, [0, 0, 0, 0]) => Operation::Fence,
         (DEVICE_RESET, [0, 0, 0, 0]) => Operation::Reset,
+        (DEVICE_LISTEN, [0, 0, 0, 0]) => Operation::Listen,
+        (DEVICE_EVENTS, [0, 0, 0, 0]) => Operation::Events,
         (
             DEVICE_BIND | DEVICE_SUBMIT | TRANSFER_QUERY | TRANSFER_CANCEL | DEVICE_FENCE
-            | DEVICE_RESET | DEVICE_UNMAP_DMA,
+            | DEVICE_RESET | DEVICE_UNMAP_DMA | DEVICE_LISTEN | DEVICE_EVENTS,
             _,
         ) => return Some(Err(StatusCode::INVALID_ARGUMENT)),
         _ => return None,

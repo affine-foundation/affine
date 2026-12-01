@@ -2,23 +2,47 @@
 // Copyright (C) 2026 assembler-0
 
 use crate::syscall;
-use affine_zx::css::{receive, submit};
+use affine_zx::css;
 
 mod console;
 #[cfg(feature = "css-stress")]
 mod css_stress;
 mod eckd;
 mod service;
+mod terminal;
 use affine_abi::{
     bootstrap::Manifest,
     device::{CONSOLE_WRITE_MAX, CSS_CONSOLE_WRITE, CSS_SENSE_ID, CssDeviceInfo},
     object::{Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        CAP_DUP, CAP_REVOKE, DEVICE_BIND, DEVICE_CSS_INFO, DEVICE_FENCE, DEVICE_SUBMIT, OBJ_CLOSE,
+        CAP_DUP, CAP_REVOKE, DEVICE_BIND, DEVICE_CSS_INFO, DEVICE_FENCE, DEVICE_SUBMIT,
+        DEVICE_SUBMIT_TIMED, OBJ_CLOSE,
         OBJ_CREATE, OBJ_INFO, POOL_USAGE, TRANSFER_CANCEL, TRANSFER_QUERY,
     },
 };
+
+const TRANSFER_TIMEOUT_NS: u64 = 750_000_000;
+const COMPLETION_WAIT_NS: u64 = 2_000_000_000;
+
+fn submit(device: Handle, command: u64, address: u64, length: u64) -> Result<u64, StatusCode> {
+    css::submit(device, command, address, length, TRANSFER_TIMEOUT_NS)
+}
+
+fn receive(
+    port: Handle,
+    device: Handle,
+    ticket: u64,
+    badge: u64,
+) -> Result<Result<[u64; 3], StatusCode>, StatusCode> {
+    css::receive(
+        port,
+        device,
+        ticket,
+        badge,
+        console::now()?.saturating_add(COMPLETION_WAIT_NS),
+    )
+}
 
 pub(super) fn check(
     manifest: &Manifest<'_>,
@@ -35,6 +59,7 @@ pub(super) fn check(
     let mut previous = None;
     let mut console = None;
     let mut disk = None;
+    let mut display = None;
     for grant in manifest
         .grants()
         .filter(|grant| grant.kind() == Some(ObjectType::Device))
@@ -61,6 +86,7 @@ pub(super) fn check(
         if info.set == 0 {
             match info.device_number {
                 0x0009 => console = Some(handle),
+                0x001F => display = Some(handle),
                 0x0110 => disk = Some(handle),
                 _ => {}
             }
@@ -77,6 +103,9 @@ pub(super) fn check(
     }
     if let Some(console) = console {
         check_console(console, funding, manifest.header.first_vacant)?;
+    }
+    if let Some(display) = display {
+        terminal::check(display, funding, manifest.header.first_vacant)?;
     }
     if let Some(disk) = disk {
         eckd::check(disk, manifest, funding, space, page)?;
@@ -114,7 +143,7 @@ pub(super) fn report_benchmark(
     let console = console::Console::open(device.ok_or(StatusCode::DEVICE_ERROR)?, funding, slot.into())?;
     let report = |label, sample: crate::benchmark::Samples| {
         console.write(format_args!(
-            "ZXF.INIT {label} MEDIAN {} NS MAX {} NS", sample.median, sample.maximum
+            "ROOT TASK {label} MEDIAN {} NS MAX {} NS", sample.median, sample.maximum
         ))
     };
     for (label, sample) in ["MACHINE INFO", "THREAD YIELD"].into_iter().zip(results.dispatch) {
@@ -134,17 +163,17 @@ pub(super) fn report_benchmark(
             report(label, sample)?;
         }
     } else {
-        console.write(format_args!("ZXF.INIT ART UNAVAILABLE"))?;
+        console.write(format_args!("ROOT TASK ART UNAVAILABLE"))?;
     }
     console.close()
 }
 
 fn check_console(device: Handle, funding: Handle, slot: u32) -> Result<(), StatusCode> {
     const BADGE: u64 = 9;
-    // EBCDIC 1047 for "ZXF.INIT CSS CONSOLE WRITE".
+    // EBCDIC 1047 for "ROOT TASK CSS CONSOLE WRITE".
     const RECORD: &[u8] = &[
-        0xe9, 0xe7, 0xc6, 0x4b, 0xc9, 0xd5, 0xc9, 0xe3, 0x40, 0xc3, 0xe2, 0xe2, 0x40, 0xc3, 0xd6,
-        0xd5, 0xe2, 0xd6, 0xd3, 0xc5, 0x40, 0xe6, 0xd9, 0xc9, 0xe3, 0xc5,
+        0xd9, 0xd6, 0xd6, 0xe3, 0x40, 0xe3, 0xc1, 0xe2, 0xd2, 0x40, 0xc3, 0xe2, 0xe2, 0x40,
+        0xc3, 0xd6, 0xd5, 0xe2, 0xd6, 0xd3, 0xc5, 0x40, 0xe6, 0xd9, 0xc9, 0xe3, 0xc5,
     ];
     let usage = || syscall::call(POOL_USAGE, funding, [0; 4]);
     let [port, ..] = syscall::call(
@@ -169,7 +198,14 @@ fn check_console(device: Handle, funding: Handle, slot: u32) -> Result<(), Statu
     }
     bind()?;
     let before = usage()?;
-    let ticket = submit(CSS_SENSE_ID, 0, 0)?;
+    for timeout in [0, u64::MAX] {
+        if syscall::call(DEVICE_SUBMIT_TIMED, device, [CSS_SENSE_ID, 0, 0, timeout])
+            != Err(StatusCode::INVALID_ARGUMENT)
+        {
+            return Err(StatusCode::INTERNAL_FAILURE);
+        }
+    }
+    let [ticket, ..] = syscall::call(DEVICE_SUBMIT, device, [CSS_SENSE_ID, 0, 0, 0])?;
     let [length, first, _] = receive(ticket)??;
     if length < 7 || first.to_be_bytes()[..3] != [0xFF, 0x32, 0x15] {
         return Err(StatusCode::INTERNAL_FAILURE);
@@ -208,9 +244,13 @@ fn check_console(device: Handle, funding: Handle, slot: u32) -> Result<(), Statu
         [u64::from(slot + 1), u64::from(Rights::WRITE.bits()), 0, 0],
     )?;
     let delegated = Handle::from_raw(delegated);
-    let [ticket, ..] = syscall::call(DEVICE_SUBMIT, delegated, [CSS_SENSE_ID, 0, 0, 0])?;
+    let [ticket, ..] = syscall::call(
+        DEVICE_SUBMIT_TIMED,
+        delegated,
+        [CSS_SENSE_ID, 0, 0, TRANSFER_TIMEOUT_NS],
+    )?;
     syscall::call(CAP_REVOKE, device, [0; 4])?;
-    if syscall::call(DEVICE_SUBMIT, delegated, [CSS_SENSE_ID, 0, 0, 0])
+    if syscall::call(DEVICE_SUBMIT_TIMED, delegated, [CSS_SENSE_ID, 0, 0, TRANSFER_TIMEOUT_NS])
         != Err(StatusCode::INVALID_HANDLE)
     {
         return Err(StatusCode::INTERNAL_FAILURE);

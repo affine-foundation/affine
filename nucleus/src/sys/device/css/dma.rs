@@ -155,7 +155,7 @@ pub(in crate::sys::device) fn revoke(
         }
         if binding.in_use {
             binding.revoked = true;
-            return (None, state.cancel_request());
+            return (None, state.cancel_request(super::Stop::Revoke));
         }
         (state.take_dma(hardware, held), None)
     });

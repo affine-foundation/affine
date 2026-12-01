@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Affine documentation</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Geist, Inter, system-ui, sans-serif;
+      background: #0a0a0a;
+      color: #f2f2f2;
+    }
+
+    * { box-sizing: border-box; }
+
+    body { margin: 0; }
+
+    main {
+      display: grid;
+      justify-items: center;
+      gap: 2rem;
+      width: min(100% - 2rem, 42rem);
+      margin-inline: auto;
+      padding-block: clamp(2.5rem, 10vh, 6rem) 3rem;
+      text-align: center;
+      line-height: 1.5;
+    }
+
+    h1, h2 { margin: 0; }
+
+    h1 {
+      font-size: clamp(2rem, 5vw, 3.25rem);
+      line-height: 1.15;
+      letter-spacing: -0.04em;
+      text-wrap: balance;
+    }
+
+    h2 {
+      font-size: 1.125rem;
+      font-weight: 600;
+      margin-block-end: 1rem;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    a:focus-visible {
+      outline: 2px solid #fff;
+      outline-offset: 3px;
+    }
+
+    .architecture, nav { width: 100%; }
+
+    .architecture {
+      display: grid;
+      gap: 0.35rem;
+      padding: 1.25rem 1rem;
+      border: 1px solid #525252;
+      border-radius: 0.625rem;
+      background: #171717;
+    }
+
+    .architecture-title { font-size: 1.25rem; font-weight: 650; }
+    .architecture-title span { margin-inline-start: 0.25em; }
+    .architecture-detail { color: #bcbcbc; font-size: 0.9375rem; }
+
+    .api-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.625rem;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .api-links li { flex: 1 1 11rem; }
+
+    .api-links a {
+      display: grid;
+      align-content: center;
+      min-height: 3rem;
+      height: 100%;
+      padding: 0.625rem;
+      border: 1px solid #3b3b3b;
+      border-radius: 0.375rem;
+      background: #111;
+    }
+
+    .architecture:hover, .api-links a:hover {
+      background: #222;
+      border-color: #777;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Affine documentation</h1>
+    <!-- architecture -->
+    <!-- api -->
+  </main>
+</body>
+</html>

@@ -42,9 +42,9 @@ Each question names what decides it and which text depends on it.
        window slots (``max_windows``).
      - PoP, access lists and ART.
    * - OQ-9
-     - How is the monotonic clock derived from the TOD clock when steering
-       adjusts it?
-     - PoP, TOD clock chapters.
+     - What cross-CPU resolution and uncertainty can the IPL-epoch PTFF QPT
+       clock report on each supported IBM Z profile?
+     - PoP, PTFF and TOD clock chapters. Measure on the target.
    * - OQ-10
      - Bit number of the vector-enablement control in CR0.
      - PoP, vector chapter.

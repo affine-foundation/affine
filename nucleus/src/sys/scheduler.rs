@@ -52,7 +52,7 @@ use core::{
     marker::PhantomPinned,
     mem::offset_of,
     pin::Pin,
-    ptr::{self, NonNull},
+    ptr::NonNull,
     sync::atomic::{AtomicBool, Ordering},
 };
 use intrusive_collections::{
@@ -62,6 +62,10 @@ use intrusive_collections::{
 
 mod dispatch;
 mod port_record;
+mod retirement;
+
+pub(super) use retirement::RETIREMENT_BATCH;
+use retirement::Retirements;
 
 const PRIORITIES: usize = 256;
 const QUANTUM: TodTicks = match TodTicks::from_ns_ceil(2_000_000) {
@@ -291,6 +295,7 @@ struct ControlRequest<'a, 'ipl> {
 
 struct RequestState<'a, 'ipl> {
     phase: ControlPhase<'a, 'ipl>,
+    abandoned: bool,
     retired: Option<FrameRun<'a, 'ipl>>,
 }
 
@@ -319,6 +324,7 @@ impl<'a, 'ipl> ControlRequest<'a, 'ipl> {
             link: LinkedListAtomicLink::new(),
             state: QSpinLock::new(RequestState {
                 phase: ControlPhase::Idle,
+                abandoned: false,
                 retired: None,
             }),
         }
@@ -610,6 +616,8 @@ pub struct Scheduler<'a, 'ipl> {
     faults_outstanding: usize,
     deadlines: RBTree<Deadlines<'a, 'ipl>>,
     controls_outstanding: usize,
+    retirements: LinkedList<Retirements<'a, 'ipl>>,
+    retired_kills: LinkedList<ControlRequests<'a, 'ipl>>,
     devices: device::Engine<'a, 'ipl>,
 }
 
@@ -619,6 +627,18 @@ pub struct Dispatch {
     pub event: Event,
     pub exhausted: bool,
     pub fault_status: Option<StatusCode>,
+    #[cfg(feature = "ipl-tests")]
+    pub budget: BudgetSample,
+    #[cfg(feature = "ipl-tests")]
+    pub continuation_charge: Option<TodTicks>,
+}
+
+#[cfg(feature = "ipl-tests")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BudgetSample {
+    pub start: TodTicks,
+    pub remaining: TodTicks,
+    pub overshoot: TodTicks,
 }
 
 impl<'a, 'ipl> Scheduler<'a, 'ipl> {
@@ -648,6 +668,8 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             faults_outstanding: 0,
             deadlines: RBTree::new(Deadlines::new()),
             controls_outstanding: 0,
+            retirements: LinkedList::new(Retirements::NEW),
+            retired_kills: LinkedList::new(ControlRequests::NEW),
             devices: device::Engine::new(),
         }
     }
@@ -891,17 +913,20 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             } else {
                 request
             };
+            let mut reply = Some(request);
             let status = if thread.is_null() {
                 StatusCode::PEER_CLOSED
             } else {
-                self.apply_control(context, thread, operation, timing)
+                self.apply_control(context, thread, operation, timing, &mut reply)
                     .err()
                     .unwrap_or(StatusCode::OK)
             };
             // Requests refer only to started Threads. Their configuration
             // already belongs to the scheduler or has been retired.
             target.release(context, |_, _| {});
-            self.answer_control(context, request, status);
+            if let Some(reply) = reply {
+                self.answer_control(context, reply, status);
+            }
         }
         while let Some(reply) = work.replies.pop_front() {
             self.finish_control(context, reply);
@@ -924,7 +949,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
     }
 
     fn answer_control(
-        &self,
+        &mut self,
         context: &mut KernelContext<'_>,
         request: UnsafeRef<ControlRequest<'a, 'ipl>>,
         status: StatusCode,
@@ -935,8 +960,15 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             };
             sender
         });
-        let inbox = (self.locate_inbox)(sender).unwrap();
-        inbox.reply(context, sender, request, status);
+        if let Some(inbox) = (self.locate_inbox)(sender) {
+            inbox.reply(context, sender, request, status);
+        } else {
+            assert_eq!(sender.logical_id, self.cpu);
+            request.state.with(context, |state, _| {
+                state.phase = ControlPhase::Replied(status)
+            });
+            self.finish_control(context, request);
+        }
     }
 
     /// The owning scheduler holds the target in its current queue.
@@ -973,17 +1005,19 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         reply: UnsafeRef<ControlRequest<'a, 'ipl>>,
     ) {
         self.controls_outstanding -= 1;
-        let (status, retired) = reply.state.with(context, |state, _| {
+        let (status, abandoned, retired) = reply.state.with(context, |state, _| {
             let ControlPhase::Replied(status) =
                 core::mem::replace(&mut state.phase, ControlPhase::Idle)
             else {
                 unreachable!("CONTROL REPLY LINKED BEFORE COMPLETION");
             };
-            (status, state.retired.take())
+            (status, state.abandoned, state.retired.take())
         });
         let request = UnsafeRef::into_raw(reply);
-        if let Some(frame) = retired {
-            unsafe { frame.release(context) };
+        if abandoned {
+            if let Some(frame) = retired {
+                unsafe { frame.release(context) };
+            }
             return;
         }
         // The original CPU still owns the caller in the wait list.
@@ -1065,14 +1099,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 .unregister_use(context, &(*wait).revocation);
             if !task.kill_requests.is_empty() {
                 target.release(context);
-                let mut requests = core::mem::replace(
-                    &mut task.kill_requests,
-                    LinkedList::new(ControlRequests::NEW),
-                );
                 self.release(context, thread, ThreadExit::Killed);
-                while let Some(request) = requests.pop_front() {
-                    self.answer_control(context, request, StatusCode::OK);
-                }
                 return;
             }
             if fault {
@@ -1247,8 +1274,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 }
                 ThreadOperation::ReadRegisters => return inbox.inspect(context, record).map(Some),
                 _ if record.configured(context) => {
-                    return Self::control_inactive(context, &mut access, handle, operation)
-                        .map(Some);
+                    return self.control_inactive(context, &mut access, caller, handle, operation);
                 }
                 _ => {
                     inbox.inspect(context, record)?;
@@ -1272,16 +1298,17 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         } else {
             let target = record.active.load(Ordering::Acquire);
             if target.is_null() {
-                return Self::control_inactive(context, &mut access, handle, operation).map(Some);
+                if operation == ThreadOperation::ReadRegisters
+                    && let Ok(snapshot) = record.read_snapshot(context)
+                {
+                    return Ok(Some(snapshot));
+                }
+                return self.control_inactive(context, &mut access, caller, handle, operation);
             }
             if target == caller {
                 return Err(StatusCode::BUSY);
             }
             if operation == ThreadOperation::Kill
-                && matches!(
-                    unsafe { (*target).queue.get() },
-                    Queue::WaitingForPort | Queue::StoppedForPort
-                )
                 && let Some(inbox) = self.local_inbox
             {
                 let cpu = CPUS.online(self.cpu).ok_or(StatusCode::NOT_QUIESCENT)?;
@@ -1298,27 +1325,35 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 return Ok(None);
             }
             return self
-                .apply_control(context, target, operation, timing)
+                .apply_control(context, target, operation, timing, &mut None)
                 .map(Some);
         }
         Ok(Some([0; 3]))
     }
 
     fn control_inactive(
+        &mut self,
         context: &mut KernelContext<'_>,
         objects: &mut ObjectAccess<'_, 'a, 'ipl>,
+        caller: *mut Thread<'a, 'ipl>,
         handle: Handle,
         operation: ThreadOperation,
-    ) -> Result<[u64; 3], StatusCode> {
+    ) -> Result<Option<[u64; 3]>, StatusCode> {
         match operation {
             ThreadOperation::ReadRegisters => objects
                 .thread_authority(handle, Rights::QUERY)?
                 .get()
-                .inspect_configuration(context),
-            ThreadOperation::Kill => objects.kill_before_start(context, handle).map(|()| [0; 3]),
+                .inspect_configuration(context)
+                .map(Some),
+            ThreadOperation::Kill => {
+                let cpu = CPUS.online(self.cpu).ok_or(StatusCode::NOT_QUIESCENT)?;
+                let (identity, control, work) = objects.retire_before_start(context, handle)?;
+                self.retire_unstarted(context, cpu, caller, identity, control, work);
+                Ok(None)
+            }
             ThreadOperation::SetPriority(priority) => objects
                 .set_initial_priority(context, handle, priority)
-                .map(|()| [0; 3]),
+                .map(|()| Some([0; 3])),
             _ => Err(objects
                 .thread_authority(handle, Rights::MANAGE)?
                 .get()
@@ -1332,6 +1367,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         target: *mut Thread<'a, 'ipl>,
         operation: ThreadOperation,
         timing: &TimingFacilities,
+        reply: &mut Option<UnsafeRef<ControlRequest<'a, 'ipl>>>,
     ) -> Result<[u64; 3], StatusCode> {
         // Only the scheduler that owns the target calls this method. A
         // running Thread returns through dispatch before queue changes.
@@ -1371,7 +1407,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 | Queue::StoppedForFutex
         ) {
             return self
-                .control_waiter(context, target, operation, timing)
+                .control_waiter(context, target, operation, timing, reply)
                 .map(|()| [0; 3]);
         }
         if let ThreadOperation::SetPriority(new) = operation {
@@ -1441,6 +1477,9 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             }
             ThreadOperation::Kill => {
                 let target = unsafe { UnsafeRef::into_raw(Pin::into_inner_unchecked(owner)) };
+                if let Some(reply) = reply.take() {
+                    unsafe { (*target).kill_requests.push_back(reply) };
+                }
                 unsafe { self.release(context, target, ThreadExit::Killed) };
             }
             ThreadOperation::SetPriority(new) => {
@@ -1477,6 +1516,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         target: *mut Thread<'a, 'ipl>,
         operation: ThreadOperation,
         timing: &TimingFacilities,
+        reply: &mut Option<UnsafeRef<ControlRequest<'a, 'ipl>>>,
     ) -> Result<(), StatusCode> {
         let thread = unsafe { &*target };
         let (waiting, stopped, state, waiters) = match thread.queue.get() {
@@ -1525,6 +1565,9 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 let owner = unsafe { waiters.cursor_mut_from_ptr(target).remove() }.unwrap();
                 let target = unsafe { UnsafeRef::into_raw(Pin::into_inner_unchecked(owner)) };
                 unsafe { self.remove_deadline(target) };
+                if let Some(reply) = reply.take() {
+                    unsafe { (*target).kill_requests.push_back(reply) };
+                }
                 unsafe { self.release(context, target, ThreadExit::Killed) };
             }
             _ => return Err(StatusCode::NOT_QUIESCENT),
@@ -1576,6 +1619,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 self.release(context, thread, ThreadExit::Killed);
             }
         }
+        while self.service_retirements(context) {}
     }
 
     #[cfg(feature = "ipl-tests")]
@@ -1585,91 +1629,6 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             .find(|thread| thread.incarnation == incarnation)
             .and_then(|thread| thread.fault.as_ref())
             .map(|fault| (fault.interruption, fault.saved_address))
-    }
-
-    /// The Thread is detached and no CPU still references its execution domain.
-    unsafe fn release(
-        &mut self,
-        context: &mut KernelContext<'_>,
-        thread: *mut Thread<'a, 'ipl>,
-        outcome: ThreadExit,
-    ) {
-        let request = unsafe { ControlRequest::address(thread) };
-        let wait = unsafe { ThreadStorage::wait_address(thread) };
-        unsafe {
-            if (*thread).port_wait.is_some() {
-                assert!(
-                    (*thread).cancel_port_wait(context, wait, self.resources.frames),
-                    "THREAD RETIRED BEFORE LEND CLEANUP"
-                );
-                if (*thread).queue.get() == Queue::Faulted {
-                    self.faults_outstanding -= 1;
-                }
-            }
-            if let Some(identity) = &(*thread).identity {
-                identity
-                    .get()
-                    .active
-                    .store(ptr::null_mut(), Ordering::Release);
-            }
-            (*thread).art.detach_all(context);
-        }
-        let Thread {
-            revocation,
-            queue,
-            futex_region,
-            reply,
-            objects,
-            space,
-            control,
-            art,
-            budget,
-            identity,
-            ..
-        } = unsafe { thread.read() };
-        if let Some(pending) = revocation {
-            pending.work.orphan(context);
-        }
-        if let Some((region, lineage)) = futex_region {
-            unsafe {
-                let wait = ThreadStorage::futex_address(thread);
-                region.get().futexes.cancel(context, wait);
-                lineage.unregister_use(context, &(*wait).revocation);
-            };
-            region.release(context, |_, _| {});
-            lineage.release(context);
-        }
-        if let Some(reply) = reply {
-            reply.abandon(context);
-        }
-        budget.release(context);
-        unsafe { art.release(context) };
-        objects.destroy(context);
-        space.close(context);
-        if matches!(
-            queue.get(),
-            Queue::WaitingForControl | Queue::StoppedForControl
-        ) {
-            // Kill can retire the execution domain immediately. The reply
-            // retains its control page until the peer relinquishes the link.
-            unsafe { &*request }.state.with(context, |state, _| {
-                state.retired = Some(control);
-            });
-        } else {
-            unsafe { control.release(context) };
-        }
-        if let Some(identity) = identity {
-            identity.get().close_fault(context);
-            if let Some(inbox) = self.local_inbox {
-                inbox.incoming.with(context, |_, held| {
-                    identity.get().publish_exit(held, outcome);
-                    identity.release(held, |_, _| {});
-                });
-            } else {
-                identity.get().publish_exit(context, outcome);
-                identity.release(context, |_, _| {});
-            }
-        }
     }
 }
 

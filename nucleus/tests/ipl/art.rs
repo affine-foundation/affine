@@ -16,6 +16,7 @@ use crate::{
     },
     sync::KernelContext,
     sys::{
+        logging::log,
         objects::{ObjectSpace, PublishedThread},
         syscall,
     },
@@ -38,7 +39,7 @@ unsafe extern "C" {
 }
 
 global_asm!(
-    include_str!("../../hal/zarch/asm/art_probe.S"),
+    include_str!("art.S"),
     exit_selector = const THREAD_EXIT
 );
 
@@ -81,9 +82,15 @@ fn probe<'a, 'ipl>(
         [alet, PRIMARY_ALIAS.get(), expected, 0, replacement],
     );
     let art = core::ptr::from_mut(art);
-    let slice = syscall::with_user_art(context, space, None, objects, art, Some(thread), || unsafe {
-        Context::run_raw(&raw mut registers, cpu, art, PROBE_SLICE, None)
-    })
+    let slice = syscall::with_user_art(
+        context,
+        space,
+        None,
+        objects,
+        art,
+        Some(thread),
+        || unsafe { Context::run_raw(&raw mut registers, cpu, art, PROBE_SLICE, None) },
+    )
     .map_err(|error| error.record())?
     .map_err(|error| error.record())?;
     Ok(slice.event)
@@ -93,7 +100,7 @@ fn setup_error(status: StatusCode) -> Record {
     ids::AFNHLAR005W(status.raw())
 }
 
-fn qualify_region<'a, 'ipl>(
+fn exercise_window<'a, 'ipl>(
     context: &mut KernelContext<'_>,
     frames: &'a FrameAllocator<'ipl>,
     dat: &'a Dat,
@@ -226,26 +233,43 @@ fn qualify_region<'a, 'ipl>(
     result
 }
 
-pub(super) fn qualify<'a, 'ipl>(
+pub(super) fn run<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    dat: &'a Dat,
+    roots: &mut RootRegions<'_>,
+) {
+    let before = frames.root_usage(context);
+    if let Err(record) = exercise(context, frames, dat, roots) {
+        log!(record);
+        panic!("ART WINDOW TEST FAILED");
+    }
+    assert_eq!(
+        before,
+        frames.root_usage(context),
+        "ART TEST LEAKED POOL STORAGE"
+    );
+    log!(AFNHLAR004I);
+}
+
+fn exercise<'a, 'ipl>(
     context: &mut KernelContext<'_>,
     frames: &'a FrameAllocator<'ipl>,
     dat: &'a Dat,
     roots: &mut RootRegions<'_>,
 ) -> Result<(), Record> {
-    roots
-        .with_scratch_page(|mut region| {
-            if let Err(error) = dat.initialize_region_page(&mut region, &INITIAL.to_be_bytes()) {
-                return (region, Err(error.record()));
-            }
-            let region = match region.share(context, &frames.root_pool()) {
-                Ok(region) => region,
-                Err((error, region)) => return (region, Err(error.record())),
-            };
-            let result = qualify_region(context, frames, dat, &region);
-            let region = region
-                .try_unwrap(context)
-                .unwrap_or_else(|_| crate::sys::panic::terminate(Some(ids::AFNHLAR007E)));
-            (region, result)
-        })
-        .ok_or_else(|| setup_error(StatusCode::OUT_OF_POOL))?
+    roots.with_test_page(|mut region| {
+        if let Err(error) = dat.initialize_region_page(&mut region, &INITIAL.to_be_bytes()) {
+            return (region, Err(error.record()));
+        }
+        let region = match region.share(context, &frames.root_pool()) {
+            Ok(region) => region,
+            Err((error, region)) => return (region, Err(error.record())),
+        };
+        let result = exercise_window(context, frames, dat, &region);
+        let region = region
+            .try_unwrap(context)
+            .unwrap_or_else(|_| crate::sys::panic::terminate(Some(ids::AFNHLAR007E)));
+        (region, result)
+    })
 }

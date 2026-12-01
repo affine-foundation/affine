@@ -25,7 +25,8 @@ establishes quiescence.
   internal shared memory for SMC-D have their own interfaces.
 
 Affine discovers I/O subchannels at IPL and implements mediated
-command-mode I/O for its console and read-only 3390 path. Transport mode,
+command-mode I/O for line consoles, 3270 display terminals and read-only
+3390. Transport mode,
 queued I/O, zPCI, and the other machine interfaces listed above have no
 runtime backend in this tree. The *IBM Z Connectivity Handbook*
 (SG24-5444-24, chapters 1–5 and 7–9) describes how the platform presents
@@ -121,12 +122,14 @@ R2 names a Device capability in all calls. Zero all unused arguments.
    * - ``0x182`` device_submit
      - WRITE
      - R3 supplies the logical operation. R4 and R5 supply its optional
-       buffer and byte count. Returns a request ticket in R3.
+       buffer and byte count. R6 is zero. This selector uses the original
+       500 ms timeout. Returns a request ticket in R3.
    * - ``0x183`` transfer_query
      - READ
      - R3 supplies the ticket. Returns ``would_block`` while the request is
-       active, or consumes the terminal result. The operation defines the
-       successful result words.
+       active, or consumes the result. For 3270 input, R4 and R5 give the
+       destination in the caller's Space and its capacity. A short
+       destination or a copy fault leaves the result available for retry.
    * - ``0x184`` transfer_cancel
      - WRITE
      - R3 supplies the ticket. A request may complete while cancellation
@@ -162,15 +165,42 @@ R2 names a Device capability in all calls. Zero all unused arguments.
        number of tracks. Success returns the new handle in R3.
        The child inherits the parent's revocation lineage. A scoped
        parent can only derive an extent it contains.
+   * - ``0x18A`` device_listen
+     - MANAGE
+     - Enables unsolicited status delivery for a supported 3270 Device
+       already identified by SENSE ID. Requires a whole-device capability
+       and a Port binding owned by the caller's CSpace.
+   * - ``0x18B`` device_events
+     - READ
+     - Returns and clears the coalesced unsolicited unit status in R3.
+       Requires the listener's CSpace. Zero means no status was recorded.
+   * - ``0x18C`` device_submit_timed
+     - WRITE
+     - R3 through R5 have the same meaning as in ``device_submit``. R6
+       supplies a nonzero relative transfer timeout in nanoseconds. The
+       kernel rejects a duration or resulting deadline outside the monotonic
+       clock's range. Returns a request ticket in R3.
 
 A completion sends a Signal with the binding's badge and bit 0 set. The
 ticket returned by submit identifies the result even if the Port binding
 has since been revoked.
 
-Cancellation uses CANCEL SUBCHANNEL for a queued start. A running
-operation drains to ending status. If the kernel cannot obtain ending
-status within its deadline, it reports unknown outcome and quarantines the
-staging frame and any DMA Region pin. This also covers Hyperion
+A 3270 listener keeps its subchannel route enabled while idle. Unsolicited
+unit status sets bit 1 on the bound Signal independently of completion.
+Request tickets remain distinct while the interruption parameter stays
+constant. Revoking the binding or listen authority schedules route
+retirement. When the last receive capability closes, the next service
+pass or bind attempt retires the idle listener. Fencing disables the
+listener and discards uncollected data.
+
+Cancellation normally uses CANCEL SUBCHANNEL for a queued start. A running
+operation drains to ending status. A staged 3270 Read Modified also drains
+after cancellation because Hyperion can hold the device lock needed by
+CANCEL SUBCHANNEL while it waits for the terminal. The driver's Port wait
+has its own deadline. An expired Port wait leaves the ticket and transfer
+active. If the submitted transfer timeout expires without ending status
+or confirmed cancellation, the kernel reports unknown outcome and quarantines
+the staging frame and any DMA Region pin. This also covers Hyperion
 configurations that can publish a clear response while a device worker
 still owns the request. Late ending status is accepted only for the original
 subchannel and interruption parameter. It permits an explicit reset to issue
@@ -178,11 +208,15 @@ CLEAR SUBCHANNEL. The kernel waits for the matching clear result and
 verifies disablement before releasing resources. The driver must bind a
 Port again and obtain a fresh DMA token before submitting another read.
 If ending status never arrives, the quarantine retains its resources.
-A subchannel whose initial routing could not be verified remains unavailable.
+A configuration-only quarantine can be reset once the kernel verifies
+that the original subchannel is idle and disabled.
 
-Revoking either capability that authorized the
-binding stops further submissions and drains accepted work. Existing
-CPU mappings may be invalidated independently. A device-write pin
+Revoking authority for a transfer or its DMA binding requests cancellation.
+The kernel allows at most 500 ms for it to drain and honors an earlier
+transfer deadline. If ending status or confirmed cancellation is still
+pending, revocation can complete once the kernel moves the transfer and
+its pin into quarantine.
+Existing CPU mappings may be invalidated independently. A device-write pin
 excludes executable mappings of its entire Region and blocks Region
 split and merge. An idle, detached Region can be mapped executable again.
 
@@ -193,6 +227,15 @@ EBCDIC console record of 1–256 bytes with automatic carriage return. R4
 names the source in the caller's Space and R5 gives its length. A
 successful SENSE ID must identify a supported 1052 or 3215 console before
 this operation is admitted. The result gives the byte count in R3.
+
+Logical operation 5 submits a 3270 Erase/Write. R4 names a 1–3,072 byte
+buffer and R5 gives its length. The buffer starts with the Write Control
+Character. The channel command supplies the erase/write opcode.
+Operation 6 submits Read Modified with R4 zero and R5 set to a maximum
+count within the same range. The kernel stages input in a private frame
+and copies the completed bytes during ``transfer_query``. Both operations
+require an active listener owned by the caller's CSpace and return the
+transferred byte count in R3.
 
 Logical operation 3 reads one 3390 ECKD data record into a DMA binding.
 R4 points to a 24-byte big-endian descriptor and R5 equals 24. A successful
@@ -280,7 +323,9 @@ The chained comparison uses the same two cached 4 KiB records and DMA
 addresses for both paths. It measures an 8 KiB pair as two independent
 submissions with two completions or one chain with one completion.
 
-The workload then delays ending status past the kernel's DMA deadline.
+The workload first verifies that a delayed DMA read can complete after
+the driver's Port wait expires. A second delayed read uses a shorter
+transfer timeout and enters quarantine.
 It checks the terminal result, retained Pool charge, executable mapping
 exclusion and Region ownership at timeout. It repeats the Region
 checks after the matching late interrupt and verifies that CSS
@@ -296,7 +341,8 @@ rejected, foreign bindings stay intact, and out-of-extent and
 end-of-track reads fail. The CSS stress workload also verifies a
 two-record DMA write starting one byte into a Region, with guard bytes
 on both sides of the transfer. With ``--css-stress``,
-the supervisor kills a replacement driver during a delayed read.
+the supervisor kills a replacement driver during a delayed read and
+revokes its Device grant while the DMA buffer is still pinned.
 The client receives ``server_gone``. Destruction of the driver's CSpace
 retires the binding, and the DMA pin survives the matching late interrupt.
 The test then resets the Device, starts a fresh driver, and checks that

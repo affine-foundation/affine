@@ -1,10 +1,10 @@
 Verification log
 ================
 
-This log records what was checked against the z17 Principles of Operation
-text supplied with the project. The text is OCR output and can contain
-transcription errors, so numerals (facility bit numbers, control-register bit
-numbers) are a risk. Sections below say what was read, not what was assumed.
+The PoP survey records checks against the z17 Principles of Operation text
+supplied with the project. The text is OCR output and can contain transcription
+errors, especially in facility and control-register bit numbers. Runtime
+results identify the target and workload exercised.
 
 Checked, consistent with the documentation
 ------------------------------------------
@@ -88,17 +88,16 @@ Checked, and different from an earlier statement
 * zPCI is not in the PoP.
 * SIE is not in the PoP.
 
-Open checks from the PoP survey
--------------------------------
+Scope of the PoP survey
+-----------------------
 
-* Linux, QEMU, Hercules, s390-tools, and the old ZXFoundation tree were not read.
-* No hardware model or emulator was run.
-* All performance statements.
+The original survey used the PoP text alone. The following entries record
+subsequent Hercules runs.
 
 Software root verifier on Hercules
 ----------------------------------
 
-A four-CPU IPL of the release nucleus verified a signed ``ZXF.INIT``
+A four-CPU IPL of the release nucleus verified a signed root image
 and ran it to exit status zero. A one-byte ELF mutation under the original
 signature and a noncanonical signature scalar both produced
 ``AFNSYEX022E``. An unsigned image produced ``AFNSYEX024E`` and a weak
@@ -106,3 +105,143 @@ configured trust key produced ``AFNSYEX026E``. These rejection cases
 failed before the nucleus parsed the ELF. Hercules reported facility 155
 disabled. The KDSA parity tests and the IBM Z measurements specified in
 :doc:`../binding/z-crypto` remain open.
+
+CSS and the 3270 service on Hercules
+------------------------------------
+
+``cargo xtask test --css-stress`` passed on 4 and 256 CPUs. In each
+run a delayed DMA read completed after the driver's 600 ms Port wait expired.
+A transfer configured for 250 ms entered quarantine at 250 ms in the fixture.
+Driver termination and capability revocation left the DMA Region pinned
+through late completion. Reset released it and a new driver completed a read.
+The legacy submit selector uses a 500 ms default. ``device_submit_timed`` takes
+the driver's relative transfer timeout. See :doc:`../binding/z-io`.
+
+``cargo xtask demo --test --cpus 256`` passed input, reconnect, driver restart
+both while idle and with I/O outstanding, and clean exit over TN3270.
+
+Budget overshoot samples on Hercules
+------------------------------------
+
+The scheduler IPL suite compares the CPU timer charge for each dispatch
+against the quota remaining before that dispatch. The fixture samples 16
+Budget exhaustions each from a problem-state spin loop and a userspace loop
+issuing successful ``obj_info`` calls. Both use a 500 microsecond quota, with
+20 ms and 37 ms periods respectively. Record ``AFNSYTS012I`` reports the
+largest overshoot per workload in CPU timer ticks.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Online CPUs
+     - Spin loop maximum
+     - ``obj_info`` loop maximum
+   * - 4
+     - 105 µs
+     - 5.5 µs
+   * - 256
+     - 533.5 µs
+     - 11.5 µs
+
+``AFNSYTS013I`` reports the largest observed charge for a range-unmap
+continuation and a capability revocation continuation. The range-unmap test
+removes 18 mapped pages across multiple dispatches with a 100 microsecond
+quota and a 1 ms period. The revocation measurement uses the existing Port
+revocation cases driven by ``cap_drop`` and ``obj_close``.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Online CPUs
+     - Range-unmap charge
+     - Range-unmap overshoot
+     - Revocation charge
+   * - 4
+     - 141 µs
+     - 125 µs
+     - 47.5 µs
+   * - 256
+     - 288.5 µs
+     - 195.5 µs
+     - 30.5 µs
+
+Each row is one IPL, with all measured Threads on the boot CPU. The
+continuation charge includes the steps completed during a single dispatch.
+The overshoot uses the quota left at dispatch, which can be smaller than
+the configured quota. BUD-2 qualification still requires worst-case
+analysis of kernel paths and measurements on IBM Z.
+
+Continuation phase samples on Hercules
+--------------------------------------
+
+``AFNSYTS014I`` records the count, total and maximum CPU timer ticks of
+each phase during a measured continuation. The range-unmap runs below each
+removed 18 base pages from a Space with a retained reference, which takes
+the configuration-wide invalidation path. The measured Thread ran on the
+boot CPU with a 100 microsecond quota per 1 ms window.
+
+.. list-table:: Largest phase samples in microseconds
+   :header-rows: 1
+
+   * - Online CPUs
+     - Leaf IPTE
+     - Mapping release
+     - Empty-table check
+     - Table reclamation
+     - Contended Space lock
+     - Port revocation step
+   * - 4
+     - 6.5
+     - 8.5
+     - 38
+     - 7
+     - 2
+     - 15.5
+   * - 256
+     - 891
+     - 63.5
+     - 39
+     - 48
+     - 2
+     - 16
+
+The lock column comes from a separate run of the same unmap workload with a
+peer holding the Space lock until the measured CPU queues for it. The peer
+releases the lock as soon as it observes a waiter. The sample therefore
+describes one forced handoff. Table reclamation includes parent-entry
+invalidation and backing release. Lock wait can also appear inside another
+phase's sample. CPU timer reads add measurement overhead.
+
+At 256 CPUs, the uncontended case recorded 6,453.5 microseconds total for
+18 leaf invalidations and 140.5 microseconds for 21 empty-table checks.
+Its largest quota overshoot was 931 microseconds. The variation between
+emulator runs and the synchronous invalidation cost leave the IBM Z
+overshoot bound open.
+
+The 4- and 256-CPU CSS stress runs also removed a range larger than one
+unmap batch while the delayed 3390 DMA read remained active. The workload
+checked that the mapping was gone and the Device still reported busy after
+unmap, then collected the read result and exercised timeout recovery.
+
+Budget replenishment on Hercules
+--------------------------------
+
+``AFNSYTS016I`` confirms the scheduler checked at least 16 resumes per
+workload following timer-charged exhaustion in the spin and ``obj_info``
+loops. The test also seeds both Budgets with enough debt to consume a full
+subsequent window. It checks the first dispatch and every observed resume
+after exhaustion against the recorded window and carried debt. The same
+assertions apply after exhaustion during both range-unmap cases, including
+the case with a second CPU holding the Space lock. The IPL and CSS stress
+suites passed at 4 and 256 online CPUs.
+
+Thread retirement on Hercules
+-----------------------------
+
+``AFNSYTS017I`` records the Thread retirement test. A Thread exits with a
+128-slot CSpace and 80 Region mappings. A higher-priority peer dispatches
+while the exiting Thread is closing and its exit outcome is still pending.
+The fixture checks the final outcome, returns the scratch Region and checks
+that the Pool charge returns to its initial value. The IPL and Rust root
+workloads pass on 4 and 256 online CPUs. The 256-CPU CSS stress workload
+also checks driver termination and restart with a DMA transfer outstanding.

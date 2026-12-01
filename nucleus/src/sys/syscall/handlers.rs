@@ -403,9 +403,6 @@ pub(super) fn thread_config(
         })?;
     let (initial, lend_slots) =
         InitialRegisters::decode_configuration(&bytes).ok_or(StatusCode::INVALID_ARGUMENT)?;
-    if lend_slots != 0 && !crate::sys::machine::art_verified() {
-        return Err(StatusCode::UNSUPPORTED);
-    }
     objects.configure_thread(
         context,
         call.handle,

@@ -160,11 +160,7 @@ fn write_line(line: &mut [u8], state: char, id: &str, text: fmt::Arguments<'_>) 
     let _ = write!(writer, " {id} ");
     let _ = writer.write_fmt(text);
     let len = writer.len;
-    if state == super::state::State::Quiesce as u8 as char {
-        console::write_emergency_ascii(&line[..len]);
-    } else {
-        console::write_ascii(&line[..len]);
-    }
+    console::write_ascii(&line[..len]);
 }
 
 pub(super) fn crash_record(

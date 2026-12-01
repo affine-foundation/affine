@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
+mod art;
+pub(crate) mod budget_timing;
 mod cmdline;
 mod cpacf;
 mod cspace;
@@ -44,6 +46,8 @@ enum Suite {
     Css,
     Cpacf,
     ProgramCall,
+    Art,
+    Retirement,
 }
 
 static ACTIVE_SUITE: AtomicU8 = AtomicU8::new(0);
@@ -80,8 +84,9 @@ pub fn run(
     run_suite(Suite::Css, || css::ipl_test(context, &frames.root_pool()));
     run_suite(Suite::Dat, || {
         dat::run(context, frames, dat);
-        roots.with_test_page(|region| dat::check_shared_region(context, frames, dat, region));
+        roots.with_test_page(|region| (dat::check_shared_region(context, frames, dat, region), ()));
     });
+    run_suite(Suite::Art, || art::run(context, frames, dat, roots));
     run_suite(Suite::UserSyscall, || {
         // This fixture tears down every Space and Region grant before return.
         unsafe {
@@ -92,6 +97,9 @@ pub fn run(
     });
     run_suite(Suite::Scheduler, || {
         scheduler::run(context, frames, dat, roots)
+    });
+    run_suite(Suite::Retirement, || {
+        scheduler::run_retirement(context, frames, dat, roots)
     });
     run_suite(Suite::ProgramCall, || ipc_benchmark::run(context, frames, dat));
 }
@@ -105,6 +113,7 @@ pub fn secondary(context: &mut KernelContext<'_>) {
     pool::secondary(context);
     qspinlock::secondary(context);
     interrupt::ipl_user::secondary(context);
+    budget_timing::secondary(context);
 }
 
 pub fn failure(info: &PanicInfo<'_>) -> Option<Record> {

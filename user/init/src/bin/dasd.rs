@@ -9,13 +9,24 @@ use affine_abi::{
     fault::REPLY_TOKEN_BIT,
     object::Handle,
     status::StatusCode,
-    syscall::{DEVICE_FENCE, PORT_RECV, PORT_REPLY, REPLY_DETACH, REPLY_SEND},
+    syscall::{DEVICE_FENCE, PORT_RECV, PORT_REPLY, REPLY_DETACH, REPLY_SEND, TIME_NOW},
 };
 use affine_zx::{css, dasd::ReadRecords, syscall};
 use core::panic::PanicInfo;
 
 const COMPLETION_BADGE: u64 = 1;
 const REPLY_SLOT: u64 = 4;
+const TRANSFER_TIMEOUT_NS: u64 = if cfg!(feature = "css-stress") {
+    10_000_000_000
+} else {
+    750_000_000
+};
+const COMPLETION_WAIT_NS: u64 = 2_000_000_000;
+
+fn wait_deadline() -> Result<u64, StatusCode> {
+    syscall::call(TIME_NOW, Handle::from_raw(0), [0; 4])
+        .map(|[now, ..]| now.saturating_add(COMPLETION_WAIT_NS))
+}
 
 #[unsafe(link_section = ".text.entry")]
 #[unsafe(no_mangle)]
@@ -42,7 +53,13 @@ fn serve(
     if !(1..=CSS_DMA_MAX).contains(&len) {
         return Err(StatusCode::INVALID_ARGUMENT);
     }
-    css::bind_3390(device, completion, COMPLETION_BADGE)?;
+    css::bind_3390(
+        device,
+        completion,
+        COMPLETION_BADGE,
+        TRANSFER_TIMEOUT_NS,
+        wait_deadline()?,
+    )?;
     let binding = css::map_from_device(device, buffer, 0, len)?;
     loop {
         let [operation, address, count, reply] = syscall::call_registers(PORT_RECV, port, [0; 4])?;
@@ -86,7 +103,7 @@ fn serve(
             count: read.read.count,
         };
         let submission = if read.records == 1 {
-            css::read_3390(device, request)
+            css::read_3390(device, request, TRANSFER_TIMEOUT_NS)
         } else {
             css::read_3390_records(
                 device,
@@ -94,12 +111,18 @@ fn serve(
                     read: request,
                     records: read.records,
                 },
+                TRANSFER_TIMEOUT_NS,
             )
         };
         let result = match submission {
-            Ok(ticket) => {
-                css::receive(completion, device, ticket, COMPLETION_BADGE)?.map(|[bytes, ..]| bytes)
-            }
+            Ok(ticket) => css::receive(
+                completion,
+                device,
+                ticket,
+                COMPLETION_BADGE,
+                wait_deadline()?,
+            )?
+            .map(|[bytes, ..]| bytes),
             Err(error) => Err(error),
         };
         finish_reply(REPLY_SEND, reply, result)?;

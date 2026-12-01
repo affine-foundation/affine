@@ -16,17 +16,39 @@ pub enum Commands {
     Config(ConfigArgs),
     /// Build the nucleus, ZXFL or Rust root image
     Build(BuildArgs),
+    /// Generate the architecture guide and Rust API documentation
+    Doc(DocArgs),
     /// Stage binaries + scripts into dist/ and generate CCKD via dasdload
     Package(PackageArgs),
     /// Launch Hercules in xtask/.cache/dist/
     Run,
     /// Build and run the nucleus IPL tests in Hercules
     Test(TestArgs),
+    /// Build the 3270 demo and package as bootable DASD
+    Demo(DemoArgs),
     /// Inspect the nucleus message catalog and console records
     #[command(subcommand)]
     Msg(MsgCommand),
     /// Clean build/cache/deps artifacts
     Clean(CleanArgs),
+}
+
+#[derive(Args)]
+pub struct DocArgs {
+    /// Comma-separated components. Builds all components by default.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    pub component: Vec<DocComponent>,
+}
+
+#[derive(Copy, Clone, ValueEnum, PartialEq, Eq)]
+pub enum DocComponent {
+    Architecture,
+    Abi,
+    Nucleus,
+    User,
+    Messages,
+    Tools,
+    Xtask,
 }
 
 #[derive(Args)]
@@ -37,7 +59,7 @@ pub struct TestArgs {
     /// Maximum time to wait for each Hercules IPL
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout_seconds: u64,
-    /// Validate a supplied ZXF.INIT ELF in place of running the built-in root workload
+    /// Validate a supplied root ELF in place of running the built-in root workload
     #[arg(long, value_name = "ELF")]
     pub root_image: Option<PathBuf>,
     /// Run the staged/direct CSS comparison and force a late 3390 completion
@@ -49,6 +71,18 @@ pub struct TestArgs {
     /// Exercise verified IPL with signed, tampered and unsigned root images
     #[arg(long, conflicts_with_all = ["root_image", "css_stress"])]
     pub root_authentication: bool,
+}
+
+#[derive(Args, Clone)]
+pub struct DemoArgs {
+    /// Verify the demo through a real TN3270 session using s3270.
+    #[arg(long)]
+    pub test: bool,
+    /// Hercules CPU count for the automated test.
+    #[arg(long, default_value_t = 4, requires = "test", value_parser = clap::value_parser!(u16).range(1..=256))]
+    pub cpus: u16,
+    #[command(flatten)]
+    pub overrides: ConfigOverrides,
 }
 
 #[derive(Subcommand)]
@@ -120,6 +154,7 @@ pub enum BuildTarget {
     Zxfl,
     Init,
     IpcBenchmark,
+    Demo,
 }
 
 #[derive(Args)]

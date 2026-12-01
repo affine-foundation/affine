@@ -229,7 +229,13 @@ pub(super) fn bind_disk(disk: Handle, funding: Handle, slot: u64) -> Result<Hand
 }
 
 pub(super) fn attach_disk(disk: Handle, port: Handle) -> Result<(), StatusCode> {
-    affine_zx::css::bind_3390(disk, port, BADGE)
+    affine_zx::css::bind_3390(
+        disk,
+        port,
+        BADGE,
+        super::TRANSFER_TIMEOUT_NS,
+        super::console::now()?.saturating_add(super::COMPLETION_WAIT_NS),
+    )
 }
 
 pub(super) fn receive(

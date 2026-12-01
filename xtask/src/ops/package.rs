@@ -24,6 +24,17 @@ pub(super) struct RootFiles<'a> {
 }
 
 pub fn run(paths: &Paths, args: &PackageArgs) -> Result<()> {
+    run_with_profile(paths, args, &paths.dist_dir, |config, parmfile, _| {
+        Ok((config, parmfile))
+    })
+}
+
+pub(super) fn run_with_profile(
+    paths: &Paths,
+    args: &PackageArgs,
+    directory: &std::path::Path,
+    profile: impl FnOnce(String, String, &UserConfig) -> Result<(String, String)>,
+) -> Result<()> {
     paths.ensure_cache_dirs()?;
     let mut cfg = UserConfig::load_or_default(&paths.config_file)?;
     if args.release {
@@ -54,15 +65,20 @@ pub fn run(paths: &Paths, args: &PackageArgs) -> Result<()> {
         )
     };
 
+    let (config, parmfile) = profile(
+        fs::read_to_string(paths.scripts_dir.join("hercules.cnf"))?,
+        fs::read_to_string(paths.scripts_dir.join("affine.parm"))?,
+        &cfg,
+    )?;
     stage(
         paths,
         &cfg,
-        &paths.dist_dir,
+        directory,
         &nucleus_bin,
         &l0,
         &l1,
-        &std::fs::read_to_string(paths.scripts_dir.join("hercules.cnf"))?,
-        &fs::read_to_string(paths.scripts_dir.join("affine.parm"))?,
+        &config,
+        &parmfile,
         args.root_image.as_deref().map(|image| RootFiles {
             image,
             signature: args.root_signature.as_deref(),

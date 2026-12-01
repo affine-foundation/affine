@@ -28,14 +28,6 @@ pub(super) fn initialize(
     EXECUTION_FLAGS.store(flags.bits(), Ordering::Release);
 }
 
-pub(super) fn publish_art() {
-    EXECUTION_FLAGS.fetch_or(ExecutionFlags::ART_VERIFIED.bits(), Ordering::Release);
-}
-
-pub(super) fn art_verified() -> bool {
-    EXECUTION_FLAGS.load(Ordering::Acquire) & ExecutionFlags::ART_VERIFIED.bits() != 0
-}
-
 pub(super) fn info() -> MachineInfo {
     MachineInfo {
         version: INTERFACE_VERSION,

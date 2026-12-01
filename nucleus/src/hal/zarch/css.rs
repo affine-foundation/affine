@@ -13,7 +13,8 @@ pub(crate) use dma::DmaBuffer;
 pub(crate) use eckd::RecordAddress;
 pub(crate) use program::Command;
 pub(crate) use transfer::{
-    Completion, Error, Quarantined, ROUTES, ResetError, Transfer, ready_routes,
+    Completion, Error, Input, Listener, Quarantined, QuarantinedConfiguration, ROUTES, ResetError,
+    StartError, Transfer, ready_routes,
 };
 
 #[cfg(feature = "ipl-tests")]
@@ -83,8 +84,8 @@ fn enable_multiple_sets() -> bool {
     area.0[1] = CHSC_SET_DYNAMIC_ACTIVATION;
     area.0[3] = CHSC_ENABLE_MULTIPLE_SETS;
     let condition: u32;
-    // CHSC uses the same page for the request and response. The BSP is
-    // the sole caller during IPL.
+    
+    // SAFETY: CHSC uses the same page for the request and response. The BSP is the sole caller during IPL.
     unsafe {
         asm!(
             ".insn rre,0xb25f0000,{area},0",

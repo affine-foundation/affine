@@ -24,6 +24,11 @@ pub fn run(paths: &Paths, args: &BootstrapArgs) -> Result<()> {
     if let Some(p) = find_in_path("hercules") {
         cfg.dasd.hercules_path = p.display().to_string();
     }
+    if cfg.docs.sphinx_path == "sphinx-build"
+        && let Some(path) = find_in_path("sphinx-build")
+    {
+        cfg.docs.sphinx_path = path.canonicalize()?.display().to_string();
+    }
     if find_in_path("ninja").is_none() && find_in_path("make").is_some() {
         cfg.toolchain.generator = "Unix Makefiles".into();
     }

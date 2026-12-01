@@ -117,13 +117,30 @@ The scheduler charges the batch's CPU time to the caller's Budget. It
 checks the slice after each step and admits pending external
 interruptions and higher-priority work between batches.
 
+Thread retirement uses storage reserved at Thread creation. Its scheduler
+detaches the execution context and releases the private CSpace and its Space
+reference in batches. If that reference is the last one, DAT invalidates
+the ASCE before reclaiming its tables and mappings. A step processes one
+capability slot, tracked Device, waiting Port sender, or DAT cursor advance.
+A DAT cursor advance can scan up to 32 entries and processes at most one
+live entry. The scheduler services one batch before checking interrupts and
+choosing the next Thread. Retirement is scheduler overhead.
+
+The ``machine_info`` retirement limits query uses R3 equal to 3 and R2 and
+R4 through R6 zero. R3 returns the step limit per batch, currently 16.
+R4 and R5 return zero. Steps bound the amount of cursor work. Synchronous
+invalidation and lock acquisition still contribute to elapsed time.
+
 Termination
 -----------
 
 **REV-10.** ``thread_kill`` marks the Thread ``closing``, cancels its waits,
 unbinds its windows (WIN-14), detaches its reply records (``server_gone`` to
 waiting callers), and then finalizes. The thread's slot table and teardown
-record are already reserved.
+record are already reserved. The scheduler publishes the exit outcome after
+resource cleanup, then sends the waiting kill replies in batches. A pending
+outbound control request can retain the Thread's control page until its
+reply arrives.
 
 **REV-11.** A revoked capability queued in a Port is rejected on receive
 (IPC-6). A revoked ``LEND`` capability unbinds its window (WIN-14).

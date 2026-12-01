@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
-use super::{Addressing, Command, Completion, Error, ResetError, Transfer, irq};
+use super::{
+    Addressing, Command, Completion, Configuration, Error, QuarantinedConfiguration, ROUTE_BITS,
+    ResetError, SUBCLASS, Schib, StartError, State, SubchannelId, TABLE, Transfer, checked_slot,
+    configure, irq, read_configuration, reserve,
+};
 use crate::{
     hal::zarch::cpu::clock::{TimingFacilities, TodTicks, timer::TimerInterrupt},
     mm::pool::Pool,
     sync::KernelContext,
 };
+use affine_abi::device::CssDeviceInfo;
 
 const TIMEOUT: TodTicks = TodTicks::from_ns_ceil(500_000_000).unwrap();
 
@@ -36,7 +41,11 @@ pub(crate) fn run(context: &mut KernelContext<'_>, pool: &Pool<'_, '_>) {
     let check = |error: Error| -> ! { crate::sys::panic::terminate(Some(error.record(console))) };
     let start = |context: &mut KernelContext<'_>, addressing| {
         Transfer::start_with_addressing(context, pool, console, Command::SenseId, addressing)
-            .unwrap_or_else(|error| check(error))
+            .unwrap_or_else(|error| match error {
+                StartError::Failed(error) | StartError::UnverifiedConfiguration(error, _) => {
+                    check(error)
+                }
+            })
     };
     let run = |context: &mut KernelContext<'_>, addressing, cancel| {
         let transfer = start(context, addressing);
@@ -51,13 +60,17 @@ pub(crate) fn run(context: &mut KernelContext<'_>, pool: &Pool<'_, '_>) {
             Err((_, error)) => check(error),
         }
     };
-    let id = run(context, Addressing::Direct, false);
-    let Completion::SenseId { data, length } = id else {
+    let Completion::SenseId { data, length } = run(context, Addressing::Direct, false) else {
         panic!("MISSING SENSE ID");
     };
     assert!(length >= 7);
     assert_eq!(&data[..3], &[0xFF, 0x32, 0x15]);
-    assert_eq!(run(context, Addressing::Format2Idaw, false), id);
+    let same_id = |completion| {
+        matches!(completion, Completion::SenseId {
+        data: actual, length: actual_length
+    } if actual == data && actual_length == length)
+    };
+    assert!(same_id(run(context, Addressing::Format2Idaw, false)));
     let transfer = start(context, Addressing::Direct);
     await_status(context, &transfer);
     let mut quarantine = transfer.quarantine(context);
@@ -73,10 +86,68 @@ pub(crate) fn run(context: &mut KernelContext<'_>, pool: &Pool<'_, '_>) {
         TimerInterrupt::wait(context, TodTicks::from_ns_ceil(1_000_000).unwrap()).unwrap();
     }
     let cancelled = run(context, Addressing::Direct, true);
-    assert!(cancelled == Completion::Cancelled || cancelled == id);
-    assert_eq!(run(context, Addressing::Direct, false), id);
+    assert!(matches!(cancelled, Completion::Cancelled) || same_id(cancelled));
+    check_configuration_reset(context, console);
+    assert!(same_id(run(context, Addressing::Direct, false)));
     assert_eq!(
         pool.usage(context).unwrap().charged_bytes,
         before.charged_bytes
     );
+}
+
+fn check_configuration_reset(context: &mut KernelContext<'_>, console: CssDeviceInfo) {
+    let id = SubchannelId {
+        set: console.set,
+        number: console.subchannel,
+    };
+    let device_number = console.device_number;
+    let paths = console.installed_paths & console.available_paths;
+    let reserve_quarantine = || {
+        let mut slots = TABLE.0.borrow_mut();
+        let token = reserve(id, &mut slots).unwrap();
+        checked_slot(&mut slots, token)
+            .route
+            .as_mut()
+            .unwrap()
+            .state = State::UnverifiedConfiguration;
+        QuarantinedConfiguration(Configuration {
+            id,
+            device_number,
+            token,
+            paths,
+        })
+    };
+
+    irq::with_disabled(|| {
+        // Simulate failed readback after MSCH took effect, with no SSCH.
+        let quarantine = reserve_quarantine();
+        let foreign = Schib::routing(
+            quarantine.0.token.get() ^ (1 << ROUTE_BITS),
+            SUBCLASS,
+            true,
+            paths,
+        );
+        assert!(configure(id, device_number, &foreign).is_ok());
+        let Err((quarantine, ResetError::Hardware(Error::Readback))) = quarantine.reset(context)
+        else {
+            panic!("CSS RESET ACCEPTED FOREIGN ROUTING");
+        };
+        assert_eq!(reserve(id, &mut TABLE.0.borrow_mut()), Err(Error::Busy));
+        assert!(
+            read_configuration(id, device_number)
+                .unwrap()
+                .routing_matches(&foreign)
+        );
+
+        assert!(configure(id, device_number, &quarantine.0.enabled()).is_ok());
+        let old_token = quarantine.0.token;
+        assert!(quarantine.reset(context).is_ok());
+        let disabled = read_configuration(id, device_number).unwrap();
+        assert!(!disabled.enabled() && disabled.status().idle());
+
+        // An earlier disable may also have succeeded despite failed readback.
+        let already_disabled = reserve_quarantine();
+        assert_ne!(already_disabled.0.token, old_token);
+        assert!(already_disabled.reset(context).is_ok());
+    });
 }

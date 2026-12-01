@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
+mod listener;
 mod recovery;
 mod submit;
 
 use super::super::{Authority, DeviceRef, Operation, Reply, Request, release};
-use super::{CompletionBinding, DeviceClass, Quarantine, command::device_class, dma};
+use super::{
+    CompletionBinding, DeviceClass, Quarantine, Stop, TransferResult, command::device_class, dma,
+};
 use crate::{
     hal::zarch::{
         cpu::{
@@ -13,7 +16,7 @@ use crate::{
             inventory::CPUS,
             ipi,
         },
-        css::{self, Completion},
+        css::{self, Completion, Listener},
     },
     sync::KernelContext,
     sys::{logging::log, signal::SignalRef},
@@ -26,7 +29,9 @@ use affine_abi::{
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const NO_DEADLINE: u64 = u64::MAX;
-const TIMEOUT: TodTicks = TodTicks::from_ns_ceil(500_000_000).unwrap();
+// Revocation allows already accepted work to drain, bounded by the
+// original CSS recovery interval regardless of the submitter's timeout.
+const REVOCATION_DRAIN: TodTicks = TodTicks::from_ns_ceil(500_000_000).unwrap();
 
 static REVOKED: AtomicU64 = AtomicU64::new(0);
 
@@ -49,6 +54,7 @@ pub(in crate::sys::device) fn pending(context: &KernelContext<'_>) -> bool {
 /// runs the engine and owns the interruption subclass.
 pub(in crate::sys::device) struct Engine<'a, 'ipl> {
     owners: [Option<DeviceRef<'a, 'ipl>>; css::ROUTES],
+    listeners: [Option<Listener>; css::ROUTES],
     deadlines: [u64; css::ROUTES],
     next: u64,
 }
@@ -57,6 +63,7 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
     pub fn new() -> Self {
         Self {
             owners: [const { None }; css::ROUTES],
+            listeners: [const { None }; css::ROUTES],
             deadlines: [NO_DEADLINE; css::ROUTES],
             next: NO_DEADLINE,
         }
@@ -98,16 +105,23 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
         let cspace = objects.cspace_incarnation();
 
         match operation {
+            Operation::Listen | Operation::Events if extent.is_some() => {
+                Err(StatusCode::MISSING_RIGHT)
+            }
+            Operation::Listen => self.listen(context, access, cspace),
+            Operation::Events => self.events(context, device, cspace),
             Operation::Reset if extent.is_some() => Err(StatusCode::MISSING_RIGHT),
             Operation::Reset => self.reset(context, device),
             Operation::Bind { port, badge } => {
                 let (port, _, port_authority) = objects.port_authority(port, Rights::READ)?;
                 objects.track_device(device)?;
+                self.retire_closed_listener(context, timing, device)?;
                 let previous = hardware.runtime.with(context, |state, _| {
                     if state.quarantine.is_some() {
                         return Err(StatusCode::NOT_QUIESCENT);
                     }
-                    if state.active.is_some() || state.result.is_some() {
+                    if state.active.is_some() || state.result.is_some() || state.listener.is_some()
+                    {
                         return Err(StatusCode::BUSY);
                     }
                     Ok(state.signal.take())
@@ -190,48 +204,38 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                 operation,
                 address,
                 length,
+                timeout_ns,
             } => self.submit(
                 context,
                 timing,
                 request,
                 access,
                 [operation, address, length],
+                timeout_ns,
             ),
-            Operation::Result(ticket) => {
-                let (result, signal) = hardware.runtime.with(context, |state, _| {
-                    if state.request_owner.is_none()
-                        || (extent.is_some() && state.request_owner != Some(cspace))
-                    {
-                        return Err(StatusCode::INVALID_HANDLE);
-                    }
-                    if state.result.is_some_and(|(complete, _)| complete == ticket) {
-                        state.request_owner = None;
-                        return Ok((state.result.take().unwrap().1, state.signal.take()));
-                    }
-                    if state
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| active.ticket() == ticket)
-                    {
-                        return Err(StatusCode::WOULD_BLOCK);
-                    }
-                    Err(StatusCode::INVALID_HANDLE)
-                })?;
-                if let Some(signal) = signal {
-                    signal.signal.clear(context, DEVICE_COMPLETE);
-                    hardware
-                        .runtime
-                        .with(context, |state, _| state.signal = Some(signal));
-                }
-                result
-            }
+            Operation::Result {
+                ticket,
+                address,
+                capacity,
+            } => self.result(
+                context,
+                request,
+                device,
+                extent.is_some(),
+                [ticket, address, capacity],
+            ),
             Operation::Cancel(ticket) => hardware.runtime.with(context, |state, held| {
                 if state.request_owner.is_none()
-                    || (extent.is_some() && state.request_owner != Some(cspace))
+                    || ((extent.is_some() || state.listener.is_some())
+                        && state.request_owner != Some(cspace))
                 {
                     return Err(StatusCode::INVALID_HANDLE);
                 }
-                if state.result.is_some_and(|(complete, _)| complete == ticket) {
+                if state
+                    .result
+                    .as_ref()
+                    .is_some_and(|(complete, _)| *complete == ticket)
+                {
                     return Ok([0; 3]);
                 }
                 let transfer = state
@@ -245,7 +249,25 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                 Ok([0; 3])
             }),
             Operation::Fence => {
-                let (signal, dma) = hardware.runtime.with(context, |state, held| {
+                let listener = hardware.runtime.with(context, |state, _| {
+                    state.listener.as_ref().map(|listener| listener.slot)
+                });
+                if let Some(slot) = listener {
+                    if extent.is_some() {
+                        return Err(StatusCode::MISSING_RIGHT);
+                    }
+                    let active = hardware.runtime.with(context, |state, _| {
+                        state.listener.as_mut().unwrap().stop();
+                        state.cancel_request(Stop::Drain);
+                        state.active.is_some()
+                    });
+                    if active {
+                        request_revocation(context, slot);
+                        return Err(StatusCode::NOT_QUIESCENT);
+                    }
+                    return self.stop_listening(context, device, slot);
+                }
+                let (signal, dma, result) = hardware.runtime.with(context, |state, held| {
                     if extent.is_some()
                         && (state
                             .signal
@@ -268,11 +290,17 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                         }
                         return Err(StatusCode::NOT_QUIESCENT);
                     }
-                    state.result = None;
                     state.request_owner = None;
                     state.class = DeviceClass::Unknown;
-                    Ok((state.signal.take(), state.take_dma(hardware, held)))
+                    Ok((
+                        state.signal.take(),
+                        state.take_dma(hardware, held),
+                        state.result.take(),
+                    ))
                 })?;
+                if let Some((_, result)) = result {
+                    result.release(context);
+                }
                 if let Some(dma) = dma {
                     dma.release(context);
                 }
@@ -308,31 +336,45 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                 continue;
             };
             let hardware = device.get().css();
-            let Some((transfer, revoked)) = hardware.runtime.with(context, |state, _| {
+            if self.service_listener(context, timing, &device, slot) {
+                if self.finish_listener(context, &device, slot).is_err() {
+                    self.owners[slot] = Some(device);
+                } else {
+                    release(device, context);
+                }
+                continue;
+            }
+            let Some((transfer, stop)) = hardware.runtime.with(context, |state, _| {
                 state
                     .active
                     .take()
-                    .map(|transfer| (transfer, state.revoked))
+                    .map(|transfer| (transfer, state.stop))
             }) else {
                 // A revocation notice may still name a quarantined route.
                 self.owners[slot] = Some(device);
                 continue;
             };
             let ticket = transfer.ticket();
+            if stop == Some(Stop::Revoke) {
+                let drain_deadline = now.saturating_add(REVOCATION_DRAIN.0);
+                if drain_deadline < self.deadlines[slot] {
+                    self.set_deadline(slot, drain_deadline);
+                }
+            }
             let expired = now >= self.deadlines[slot];
             if !transfer.ready(context)
-                && (revoked || expired)
+                && (stop.is_some() || expired)
                 && let Err(error) = transfer.cancel(context)
             {
                 report(hardware.info, error);
             }
             if !transfer.ready(context) && !expired {
-                let newly_revoked = hardware.runtime.with(context, |state, _| {
+                let stop_changed = hardware.runtime.with(context, |state, _| {
                     state.active = Some(transfer);
-                    state.revoked && !revoked
+                    state.stop != stop
                 });
                 self.owners[slot] = Some(device);
-                if newly_revoked {
+                if stop_changed {
                     request_revocation(context, slot);
                 }
                 continue;
@@ -342,32 +384,51 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                     let class = device_class(&data, length);
                     let high = u64::from_be_bytes(data[..8].try_into().unwrap());
                     let low = u64::from_be_bytes(data[8..16].try_into().unwrap());
-                    (Ok([u64::from(length), high, low]), None, Some(class))
+                    (
+                        TransferResult::Words(Ok([u64::from(length), high, low])),
+                        None,
+                        Some(class),
+                    )
                 }
-                Ok(Ok(Completion::Written(length) | Completion::Read(length))) => {
-                    (Ok([u64::from(length), 0, 0]), None, None)
-                }
-                Ok(Ok(Completion::Cancelled)) => (Err(StatusCode::CANCELLED), None, None),
-                Ok(Err(error)) => (Err(report(hardware.info, error)), None, None),
+                Ok(Ok(Completion::Written(length) | Completion::Read(length))) => (
+                    TransferResult::Words(Ok([u64::from(length), 0, 0])),
+                    None,
+                    None,
+                ),
+                Ok(Ok(Completion::Input(input))) => (TransferResult::Input(input), None, None),
+                Ok(Ok(Completion::Cancelled)) => (
+                    TransferResult::Words(Err(StatusCode::CANCELLED)),
+                    None,
+                    None,
+                ),
+                Ok(Err(error)) => (
+                    TransferResult::Words(Err(report(hardware.info, error))),
+                    None,
+                    None,
+                ),
                 Err((transfer, error)) => {
                     log!(error.record(hardware.info));
                     (
-                        Err(StatusCode::UNKNOWN_OUTCOME),
+                        TransferResult::Words(Err(StatusCode::UNKNOWN_OUTCOME)),
                         Some(transfer.quarantine(context)),
                         Some(DeviceClass::Unknown),
                     )
                 }
             };
             self.set_deadline(slot, NO_DEADLINE);
+            let mut result = Some(result);
             let (signal, authority, binding, pin_uncertain) =
                 hardware.runtime.with(context, |state, held| {
                     if let Some(class) = class {
                         state.class = class;
                     }
-                    state.revoked = false;
+                    state.stop = None;
                     let signal = state.request_owner.and_then(|_| {
-                        state.result = Some((ticket, result));
-                        state.signal.take()
+                        state.result = Some((ticket, result.take().unwrap()));
+                        state
+                            .signal
+                            .as_ref()
+                            .and_then(|binding| binding.signal.try_clone().ok())
                     });
                     unsafe { state.authority.unregister_use(held, &hardware.live_use) };
                     let pin_uncertain = quarantine.is_some()
@@ -390,18 +451,31 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
             });
             let quarantined = quarantine.is_some();
             if let Some(command) = quarantine {
+                if self.listeners[slot].is_some() {
+                    // The quarantined Transfer now owns the subchannel.
+                    let _ = self.detach_listener(context, &device, slot);
+                }
                 hardware.runtime.with(context, |state, _| {
                     state.quarantine = Some(Quarantine::Transfer { command, dma });
                 });
             }
             authority.release(context);
-            if let Some(signal) = signal {
-                signal.signal.raise_bound(context, DEVICE_COMPLETE, timing);
-                hardware
-                    .runtime
-                    .with(context, |state, _| state.signal = Some(signal));
+            if let Some(result) = result {
+                result.release(context);
             }
-            if quarantined {
+            if let Some(signal) = signal {
+                signal.raise_bound(context, DEVICE_COMPLETE, timing);
+                signal.close(context);
+            }
+            if quarantined || self.listeners[slot].is_some() {
+                if hardware.runtime.with(context, |state, _| {
+                    state
+                        .listener
+                        .as_ref()
+                        .is_some_and(|binding| binding.stopping)
+                }) {
+                    request_revocation(context, slot);
+                }
                 self.owners[slot] = Some(device);
             } else {
                 release(device, context);

@@ -58,10 +58,9 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                     TransferMode::Copy => {
                         objects.prepare_ipc_capability(context, transfer.handle, transfer.rights)?
                     }
-                    TransferMode::Lend if crate::sys::machine::art_verified() => {
+                    TransferMode::Lend => {
                         objects.prepare_ipc_lend(context, transfer)?
                     }
-                    TransferMode::Lend => return Err(StatusCode::UNSUPPORTED),
                 });
             }
             Ok(())

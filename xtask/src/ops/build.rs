@@ -41,6 +41,12 @@ pub fn run(paths: &Paths, args: &BuildArgs) -> Result<BuildOutputs> {
         let image = build_init(paths, args.only == BuildTarget::IpcBenchmark)?;
         eprintln!("Root image at {}", image.display());
     }
+
+    if matches!(args.only, BuildTarget::Demo) {
+        let image = build_demo(paths, false)?;
+        eprintln!("Demo binary at {}", image.display());
+    }
+
     Ok(out)
 }
 
@@ -96,7 +102,21 @@ pub fn build_ipl_tests(paths: &Paths) -> Result<PathBuf> {
     )
 }
 
-fn build_rust_binary(
+pub fn build_demo(paths: &Paths, recovery_test: bool) -> Result<PathBuf> {
+    let directory = paths.repo_root.join("user/demo");
+    let feature = recovery_test.then_some("recovery-test");
+    let terminal = build_rust_binary(&directory, "affine-terminal", true, feature, None, &[])?;
+    build_rust_binary(
+        &directory,
+        "affine-demo",
+        true,
+        feature,
+        None,
+        &[("AFFINE_TERMINAL_IMAGE", &terminal)],
+    )
+}
+
+pub(super) fn build_rust_binary(
     directory: &Path,
     name: &str,
     release: bool,

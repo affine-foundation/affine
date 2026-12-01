@@ -37,6 +37,12 @@ Userspace never names a translation level.
 executable through any combination of mappings, windows and device-write
 bindings.
 
+On z/Architecture, hardware enforcement of execute permissions requires
+instruction-execution protection. When that facility is absent, the
+nucleus still enforces DAT write protection, capability rights, and the
+exclusion of writable aliases for mappings granted execute rights. Data
+and stack mappings can be fetched as instructions in this profile.
+
 **MEM-8.** Mapping a Region needs ``READ``/``WRITE``/``EXEC`` rights on the
 Region capability that cover the requested mapping rights.
 

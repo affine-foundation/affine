@@ -13,7 +13,7 @@ use crate::{
             uaccess::{self, Direction},
         },
     },
-    libk::object_ref::ObjectRef,
+    libk::object_ref::{ObjectRef, RetiredRef},
     sync::{KernelContext, QSpinLock},
     sys::panic::terminate,
 };
@@ -35,6 +35,9 @@ use super::{
     pool::{Pool, PoolError, PoolId},
     region::{Region, RegionRef},
 };
+
+#[cfg(feature = "ipl-tests")]
+use crate::ipl_tests::budget_timing::{Phase, Probe};
 
 pub use crate::hal::zarch::cpu::dat::{Granule, Permissions};
 pub use crate::hal::zarch::cpu::uaccess::AccessFault;
@@ -801,6 +804,28 @@ impl<'a, 'ipl> SpaceRef<'a, 'ipl> {
             .release_in_place(context, AddressSpace::destroy_tables);
     }
 
+    pub(crate) fn retire(self, context: &KernelContext<'_>) -> Option<SpaceRetirement<'a, 'ipl>> {
+        let space = self.0.retire()?;
+        let cursor = space.get().begin_destroy(context);
+        Some(SpaceRetirement { space, cursor })
+    }
+
+    #[cfg(feature = "ipl-tests")]
+    pub(crate) fn hold_edit_until_contended(
+        &self,
+        context: &mut KernelContext<'_>,
+        acquired: impl FnOnce(),
+        finished: impl Fn() -> bool,
+    ) {
+        let lock = &self.get().edit;
+        lock.with(context, |_, held| {
+            acquired();
+            while !lock.has_waiter() && !finished() {
+                crate::hal::zarch::cpu::spin::yield_slice(held.cpu());
+            }
+        });
+    }
+
     pub(super) fn revoke_mapping(
         &self,
         context: &mut KernelContext<'_>,
@@ -851,6 +876,10 @@ impl<'a, 'ipl> SpaceOwner<'a, 'ipl> {
         &self.0
     }
 
+    pub(crate) fn retire(self, context: &KernelContext<'_>) -> Option<SpaceRetirement<'a, 'ipl>> {
+        self.0.retire(context)
+    }
+
     pub(crate) fn asce_bits(&self) -> u64 {
         self.0.get().asce().into_bits()
     }
@@ -877,10 +906,6 @@ impl<'a, 'ipl> SpaceOwner<'a, 'ipl> {
 
     pub fn translate(&self, context: &mut KernelContext<'_>, address: VirtAddr) -> Option<Mapping> {
         self.0.get().mapping(context, address)
-    }
-
-    pub(crate) fn has_execute_protection(&self) -> bool {
-        self.0.get().has_execute_protection()
     }
 
     #[cfg(feature = "ipl-tests")]
@@ -989,11 +1014,11 @@ impl<'a, 'ipl> SpaceOwner<'a, 'ipl> {
                 |held, retained, seal| {
                     space.check_leaf(held, address, Granule::Page)?;
                     let physical = owner.get().physical();
-                    if seal && space.dat.iep {
+                    if seal {
                         space.dat.seal_direct(space.frames, held, physical)?;
                     }
                     let replacement =
-                        Level::Page.leaf(physical.start(), permissions, space.dat.iep);
+                        Level::Page.space_leaf(physical.start(), permissions, space.dat.iep);
                     space.dat.replace_attached(
                         slot.table,
                         slot.index,
@@ -1016,7 +1041,7 @@ impl<'a, 'ipl> SpaceOwner<'a, 'ipl> {
                     }))
                 },
             )?;
-            space.release_mapping(held, old, space.permissions(slot.entry));
+            space.release_mapping(held, old, space.permissions(slot));
             Ok(())
         })
     }
@@ -1156,6 +1181,26 @@ pub struct AddressSpace<'a, 'ipl> {
     region_leaves: usize,
 }
 
+struct TableDrain {
+    path: heapless::Vec<(Table, usize), 5>,
+}
+
+pub(crate) struct SpaceRetirement<'a, 'ipl> {
+    space: RetiredRef<'a, 'ipl, AddressSpace<'a, 'ipl>>,
+    cursor: TableDrain,
+}
+
+impl SpaceRetirement<'_, '_> {
+    pub(crate) fn step(&mut self, context: &mut KernelContext<'_>) -> bool {
+        self.space.get().drain_step(context, &mut self.cursor)
+    }
+
+    pub(crate) fn finish(self, context: &mut KernelContext<'_>) {
+        assert!(self.cursor.path.is_empty());
+        self.space.finish(context);
+    }
+}
+
 impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
     pub(crate) fn asce(&self) -> Asce {
         self.root
@@ -1170,10 +1215,6 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         address: VirtAddr,
     ) -> Option<Mapping> {
         self.edit.with(context, |_, _| self.lookup_mapping(address))
-    }
-
-    pub(crate) fn has_execute_protection(&self) -> bool {
-        self.dat.iep
     }
 
     /// Copy from this space into a kernel buffer. On a fault, `copied`
@@ -1334,7 +1375,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
     fn lookup_mapping(&self, address: VirtAddr) -> Option<Mapping> {
         self.dat
             .lookup(self.root, address)
-            .map(|slot| slot.mapping(address, self.is_executable(slot.entry)))
+            .map(|slot| slot.mapping(address, self.is_executable(slot)))
     }
 
     pub fn map(
@@ -1531,7 +1572,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
                 branch[count] = child;
                 bottom = child;
             }
-            if seal_direct && self.dat.iep {
+            if seal_direct {
                 self.dat.seal_direct(self.frames, context, physical)?;
             }
             Ok(())
@@ -1544,7 +1585,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
             return Err(error);
         }
 
-        let leaf = target.leaf(physical.start(), rights, self.dat.iep);
+        let leaf = target.space_leaf(physical.start(), rights, self.dat.iep);
         let index = target.index(address);
         if region.is_some() {
             // The unpublished leaf's software slot now owns the reference.
@@ -1591,18 +1632,18 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         }
         let scope = self.invalidation_scope(context);
         let base = slot.entry.physical(slot.granule);
-        let replacement = slot.table.level.leaf(base, permissions, self.dat.iep);
+        let replacement = slot.table.level.space_leaf(base, permissions, self.dat.iep);
         self.check_leaf(context, address, slot.granule)?;
         if replacement == slot.entry {
             return Ok(());
         }
         let backing = physical_range(base, slot.granule.bytes())?;
-        let was_executable = self.is_executable(slot.entry);
-        if self.dat.iep && permissions == Permissions::ReadExecute && !was_executable {
+        let was_executable = self.is_executable(slot);
+        if permissions == Permissions::ReadExecute && !was_executable {
             self.dat.seal_direct(self.frames, context, backing)?;
         }
         self.invalidate(context, slot, address, scope);
-        if self.dat.iep && was_executable && permissions != Permissions::ReadExecute {
+        if was_executable && permissions != Permissions::ReadExecute {
             self.dat.open_direct(self.frames, context, backing);
         }
         self.dat.store(slot.table, slot.index, replacement);
@@ -1619,7 +1660,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         permissions: Permissions,
     ) -> Result<(), DatError> {
         let region = mapping.owner.get();
-        let previous = self.permissions(slot.entry);
+        let previous = self.permissions(slot);
         if permissions == previous {
             return Ok(());
         }
@@ -1631,13 +1672,13 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
             }
             self.check_leaf(held, address, slot.granule)?;
             let next = others.with(permissions).ok_or(DatError::MappingLimit)?;
-            if self.dat.iep && next.executable() && !aliases.executable() {
+            if next.executable() && !aliases.executable() {
                 self.dat.seal_direct(self.frames, held, physical)?;
             }
             let leaf = |rights| {
                 slot.table
                     .level
-                    .leaf(physical.start(), rights, self.dat.iep)
+                    .space_leaf(physical.start(), rights, self.dat.iep)
             };
             let mut expected = slot.entry;
             if matches!(
@@ -1656,7 +1697,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
             // CSPG keeps the entry valid and drains old accesses before return.
             self.dat
                 .replace_attached(slot.table, slot.index, expected, leaf(permissions), address);
-            if self.dat.iep && aliases.executable() && !next.executable() {
+            if aliases.executable() && !next.executable() {
                 self.dat.open_direct(self.frames, held, physical);
             }
             *aliases = next;
@@ -1688,7 +1729,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         let base = slot.entry.physical(slot.granule);
         let physical = physical_range(base, slot.granule.bytes())?;
         self.invalidate(context, slot, address, scope);
-        if self.dat.iep && self.is_executable(slot.entry) {
+        if self.is_executable(slot) {
             self.dat.open_direct(self.frames, context, physical);
         }
         match slot.granule {
@@ -1713,8 +1754,16 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         slot: Slot,
         scope: InvalidationScope,
     ) {
+        #[cfg(feature = "ipl-tests")]
+        let invalidate = Probe::start(context.cpu().logical_id, Phase::LeafInvalidation);
         self.invalidate(context, slot, address, scope);
+        #[cfg(feature = "ipl-tests")]
+        drop(invalidate);
+        #[cfg(feature = "ipl-tests")]
+        let release = Probe::start(context.cpu().logical_id, Phase::MappingRelease);
         self.release_region(context, slot);
+        #[cfg(feature = "ipl-tests")]
+        drop(release);
         self.prune_empty(context, address, slot.table, scope);
     }
 
@@ -1726,7 +1775,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
                 DatError::FrameOwnership(slot.entry.physical(slot.granule)).record(),
             ));
         };
-        self.release_mapping(context, owner, self.permissions(slot.entry));
+        self.release_mapping(context, owner, self.permissions(slot));
     }
 
     fn release_mapping<const HELD: u8>(
@@ -1738,7 +1787,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         let region = mapping.owner.get();
         region.mappings.with(context, |aliases, held| {
             let next = aliases.without(permissions);
-            if self.dat.iep && aliases.executable() && !next.executable() {
+            if aliases.executable() && !next.executable() {
                 self.dat.open_direct(self.frames, held, mapping.physical);
             }
             *aliases = next;
@@ -1795,14 +1844,14 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         }
     }
 
-    fn is_executable(&self, entry: Entry) -> bool {
-        !self.dat.iep || entry.executable()
+    fn is_executable(&self, slot: Slot) -> bool {
+        slot.table.level.space_executable(slot.entry, self.dat.iep)
     }
 
-    fn permissions(&self, entry: Entry) -> Permissions {
-        if self.is_executable(entry) {
+    fn permissions(&self, slot: Slot) -> Permissions {
+        if self.is_executable(slot) {
             Permissions::ReadExecute
-        } else if entry.writable() {
+        } else if slot.entry.writable() {
             Permissions::ReadWrite
         } else {
             Permissions::ReadOnly
@@ -1816,13 +1865,23 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         mut leaf: Table,
         scope: InvalidationScope,
     ) {
-        while leaf.level != self.root.level
-            && self
-                .dat
-                .entries(leaf)
+        while leaf.level != self.root.level {
+            #[cfg(feature = "ipl-tests")]
+            let scan = Probe::start(context.cpu().logical_id, Phase::TableScan);
+            // Range unmap advances in address order. Look beyond the
+            // removed entry before rescanning the preceding holes.
+            let (prefix, suffix) = self.dat.entries(leaf).split_at(leaf.level.index(address));
+            let empty = suffix
                 .iter()
-                .all(|word| leaf.level.is_invalid(Entry(word.load(Ordering::Relaxed))))
-        {
+                .chain(prefix)
+                .all(|word| leaf.level.is_invalid(Entry(word.load(Ordering::Relaxed))));
+            #[cfg(feature = "ipl-tests")]
+            drop(scan);
+            if !empty {
+                break;
+            }
+            #[cfg(feature = "ipl-tests")]
+            let _reclaim = Probe::start(context.cpu().logical_id, Phase::TableReclaim);
             let mut parent = self.root;
             loop {
                 let index = parent.level.index(address);
@@ -1870,16 +1929,36 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
     }
 
     fn destroy_tables<const RANK: u8>(&self, context: &mut KernelContext<'_, RANK>) {
+        let mut cursor = self.begin_destroy(context);
+        while !self.drain_step(context, &mut cursor) {}
+    }
+
+    fn begin_destroy<const RANK: u8>(&self, context: &KernelContext<'_, RANK>) -> TableDrain {
         // Clear any cached root designation before returning even an empty root.
         let scope = self.invalidation_scope(context);
         unsafe { dat::clear_asce(self.asce(), scope) };
-        self.drain(context, self.root);
-        self.dat
-            .release_table(self.frames, self.pool, context, self.root, true);
+        let mut path = heapless::Vec::new();
+        assert!(path.push((self.root, 0)).is_ok());
+        TableDrain { path }
     }
 
-    fn drain<const RANK: u8>(&self, context: &mut KernelContext<'_, RANK>, table: Table) {
-        for index in 0..table.level.entries() {
+    fn drain_step<const RANK: u8>(
+        &self,
+        context: &mut KernelContext<'_, RANK>,
+        cursor: &mut TableDrain,
+    ) -> bool {
+        let (table, next) = cursor.path.last_mut().unwrap();
+        let table = *table;
+        if *next == table.level.entries() {
+            cursor.path.pop();
+            self.dat.release_table(self.frames, self.pool, context, table, true);
+            return cursor.path.is_empty();
+        }
+        // Bound the scan even when most of the remaining table is empty.
+        let stop = (*next + 32).min(table.level.entries());
+        while *next < stop {
+            let index = *next;
+            *next += 1;
             let entry = self.dat.load(table, index);
             if table.level.is_invalid(entry) {
                 continue;
@@ -1893,7 +1972,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
                 };
                 if self.mapped_region(slot).is_some() {
                     self.release_region(context, slot);
-                    continue;
+                    return false;
                 }
                 // The root-wide invalidation drained all hardware users.
                 let run = unsafe {
@@ -1904,17 +1983,16 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
                         PoolId::Root,
                     )
                 };
-                if self.dat.iep && self.is_executable(slot.entry) {
+                if self.is_executable(slot) {
                     self.dat.open_direct(self.frames, context, run.physical());
                 }
                 unsafe { run.release(context) };
             } else if let Some(level) = table.level.child() {
-                let child = table.child(entry, level);
-                self.drain(context, child);
-                self.dat
-                    .release_table(self.frames, self.pool, context, child, true);
+                assert!(cursor.path.push((table.child(entry, level), 0)).is_ok());
             }
+            break;
         }
+        false
     }
 }
 

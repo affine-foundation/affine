@@ -46,11 +46,22 @@ pub const CONSOLE_WRITE_MAX: usize = 256;
 
 /// A bound Port uses this bit to indicate that TRANSFER_QUERY can be read.
 pub const DEVICE_COMPLETE: u64 = 1;
+/// Unsolicited status is available through DEVICE_EVENTS.
+pub const DEVICE_ATTENTION: u64 = 2;
 
 /// Read one 3390 ECKD data record into a device-write DMA binding.
 pub const CSS_ECKD_READ: u64 = 3;
 /// Read consecutive equal-sized records on one 3390 track.
 pub const CSS_ECKD_READ_RECORDS: u64 = 4;
+/// A 3270 Erase/Write. The buffer starts with the Write Control Character.
+pub const CSS_3270_ERASE_WRITE: u64 = 5;
+/// A 3270 Read Modified. Supply the maximum count and query into a user buffer.
+pub const CSS_3270_READ_MODIFIED: u64 = 6;
+pub const CSS_3270_MAX: usize = 3072;
+
+/// Unit status observed without a solicited command.
+pub const CSS_STATUS_ATTENTION: u64 = 0x80;
+pub const CSS_STATUS_DEVICE_END: u64 = 0x04;
 pub const DMA_FROM_DEVICE: u64 = 1;
 pub const CSS_DMA_MAX: u64 = u16::MAX as u64;
 pub const CSS_ECKD_MAX_RECORDS: u8 = 16;

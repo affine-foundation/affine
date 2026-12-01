@@ -27,6 +27,23 @@ struct Record<'a, 'ipl, T> {
 #[must_use]
 pub struct ObjectRef<'a, 'ipl, T>(NonNull<Record<'a, 'ipl, T>>);
 
+/// The final owner after the count reaches zero. Published lookups can no
+/// longer retain the record. Its address stays stable until finalization.
+#[must_use]
+pub(crate) struct RetiredRef<'a, 'ipl, T>(ObjectRef<'a, 'ipl, T>);
+
+impl<T> RetiredRef<'_, '_, T> {
+    pub(crate) fn get(&self) -> &T {
+        self.0.get()
+    }
+
+    pub(crate) fn finish<const RANK: u8>(self, context: &mut KernelContext<'_, RANK>) {
+        let Record { backing, value, .. } = unsafe { self.0.take_record() };
+        drop(value);
+        unsafe { backing.release(context) };
+    }
+}
+
 // References may be sent or shared only if the value itself supports both
 // operations. The final decrement transfers ownership of the value.
 unsafe impl<T: Send + Sync> Send for ObjectRef<'_, '_, T> {}
@@ -168,6 +185,11 @@ impl<'a, 'ipl, T> ObjectRef<'a, 'ipl, T> {
             finalize(value, context);
             unsafe { backing.release(context) };
         }
+    }
+
+    pub(crate) fn retire(self) -> Option<RetiredRef<'a, 'ipl, T>> {
+        let count = unsafe { &self.0.as_ref().references };
+        (count.fetch_sub(1, Ordering::AcqRel) == 1).then_some(RetiredRef(self))
     }
 
     pub fn try_unwrap(self, context: &mut KernelContext<'_>) -> Result<T, Self> {

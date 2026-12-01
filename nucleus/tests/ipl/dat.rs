@@ -132,11 +132,7 @@ pub fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>, dat: &D
         .new_space(&frames.root_pool(), context, Root::RegionFirst)
         .unwrap();
     let va = VirtAddr::new((1 << 53) | (2 << 42) | (3 << 31) | (4 << 20) | (5 << 12));
-    let map_permissions = if iep {
-        Permissions::ReadWrite
-    } else {
-        Permissions::ReadExecute
-    };
+    let map_permissions = Permissions::ReadWrite;
     let mut backing = dat.allocate(frames, context, Granule::Page).unwrap();
     let physical = backing.physical();
     backing.write(0, &[0x37]).unwrap();
@@ -180,30 +176,13 @@ pub fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>, dat: &D
         let mut byte = [0];
         space.copy_from_user(context, &mut byte, va).unwrap();
         assert_eq!(byte, [0x37]);
-        if iep {
-            space.copy_to_user(context, va, &[0x52]).unwrap();
-        }
+        space.copy_to_user(context, va, &[0x52]).unwrap();
         assert_eq!(unsafe { Cr1::read() }, original);
     }
 
-    let read_only = space.protect(context, va, Permissions::ReadOnly);
-    if iep {
-        read_only.unwrap();
-    } else {
-        assert_eq!(read_only, Err(DatError::ExecuteProtectionUnavailable));
-        let read_only_backing = dat.allocate(frames, context, Granule::Page).unwrap();
-        let (error, read_only_backing) = space
-            .map(
-                context,
-                VirtAddr::new(0x2000),
-                read_only_backing,
-                Permissions::ReadOnly,
-            )
-            .unwrap_err();
-        assert_eq!(error, DatError::ExecuteProtectionUnavailable);
-        read_only_backing.release(context);
-    }
-    assert!(!space.translate(va).unwrap().writable);
+    space.protect(context, va, Permissions::ReadOnly).unwrap();
+    let mapping = space.translate(va).unwrap();
+    assert!(!mapping.writable && !mapping.executable);
     if mvcos {
         assert_eq!(
             space.copy_to_user(context, va, &[0x63]),
@@ -215,7 +194,7 @@ pub fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>, dat: &D
         );
         let mut byte = [0];
         space.copy_from_user(context, &mut byte, va).unwrap();
-        assert_eq!(byte, [if iep { 0x52 } else { 0x37 }]);
+        assert_eq!(byte, [0x52]);
 
         let last = VirtAddr::new(va.get() + 4095);
         let next = VirtAddr::new(va.get() + 4096);
@@ -292,13 +271,8 @@ pub fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>, dat: &D
         let mut backing = dat.allocate(frames, context, Granule::Segment).unwrap();
         let segment_physical = backing.physical();
         backing.write((1 << 20) - 1, &[0x94]).unwrap();
-        let large_permissions = if iep {
-            Permissions::ReadWrite
-        } else {
-            Permissions::ReadExecute
-        };
         space
-            .map(context, large, backing, large_permissions)
+            .map(context, large, backing, Permissions::ReadWrite)
             .map_err(|(error, _)| error)
             .unwrap();
         assert_eq!(space.translate(large).unwrap().granule, Granule::Segment);
@@ -309,19 +283,11 @@ pub fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>, dat: &D
             assert_eq!(buffer[4096], 0x94);
             assert!(buffer[..4096].iter().all(|&byte| byte == 0));
         }
-        let protected = space.protect(context, large, Permissions::ReadOnly);
-        if iep {
-            protected.unwrap();
-        } else {
-            assert_eq!(protected, Err(DatError::ExecuteProtectionUnavailable));
-            let alias = dat
-                .boot_mapping(
-                    context,
-                    VirtAddr::new(KERNEL_VIRTUAL_OFFSET + segment_physical.start().get()),
-                )
-                .unwrap();
-            assert!(!alias.writable);
-        }
+        space
+            .protect(context, large, Permissions::ReadOnly)
+            .unwrap();
+        let mapping = space.translate(large).unwrap();
+        assert!(!mapping.writable && !mapping.executable);
         if mvcos {
             assert_eq!(
                 space.copy_to_user(context, large, &[3]),
@@ -385,13 +351,8 @@ pub fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>, dat: &D
             .unwrap_err();
         assert_eq!(error, DatError::Address);
         let last_page = VirtAddr::new(limit - 4096);
-        let shallow_permissions = if iep {
-            Permissions::ReadOnly
-        } else {
-            Permissions::ReadExecute
-        };
         shallow
-            .map(context, last_page, backing, shallow_permissions)
+            .map(context, last_page, backing, Permissions::ReadOnly)
             .map_err(|(error, _)| error)
             .unwrap();
         assert!(shallow.translate(last_page).is_some());
@@ -473,20 +434,18 @@ pub fn check_shared_region(
         assert_eq!(bytes, [0xa5, 0]);
     }
 
-    if dat.has_execute_protection() {
-        second
-            .protect(context, second_va, Permissions::ReadWrite)
-            .unwrap();
-        assert!(dat.boot_mapping(context, alias).unwrap().writable);
-        let other_va = VirtAddr::new(second_va.get() + 4096);
-        assert_eq!(
-            second.map_region(context, other_va, &owner, Permissions::ReadExecute),
-            Err(DatError::MappingPermissions)
-        );
-        assert!(second.translate(other_va).is_none());
-        if mvcos {
-            second.copy_to_user(context, second_va, &[0x5a]).unwrap();
-        }
+    second
+        .protect(context, second_va, Permissions::ReadWrite)
+        .unwrap();
+    assert!(dat.boot_mapping(context, alias).unwrap().writable);
+    let other_va = VirtAddr::new(second_va.get() + 4096);
+    assert_eq!(
+        second.map_region(context, other_va, &owner, Permissions::ReadExecute),
+        Err(DatError::MappingPermissions)
+    );
+    assert!(second.translate(other_va).is_none());
+    if mvcos {
+        second.copy_to_user(context, second_va, &[0x5a]).unwrap();
     }
 
     assert!(second.unmap(context, second_va).unwrap().is_none());

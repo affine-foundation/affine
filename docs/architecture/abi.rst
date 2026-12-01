@@ -156,7 +156,8 @@ Renamed and added codes are marked.
 Selectors
 ---------
 
-The selector numbering is by group. A group has 64 numbers.
+The selector numbering is by group. A group has 64 numbers. This table
+lists the selectors exposed by the nucleus.
 
 .. list-table::
    :header-rows: 1
@@ -172,7 +173,7 @@ The selector numbering is by group. A group has 64 numbers.
    * - 0x40--0x7F
      - Pool, Region
      - ``pool_split``, ``pool_merge``, ``region_split``, ``region_zero``,
-       ``region_activity``, ``pool_usage``, ``region_info``, ``region_load``, ``region_merge``
+       ``pool_usage``, ``region_info``, ``region_load``, ``region_merge``
    * - 0x80--0xBF
      - Space, Window
      - ``space_map``, ``space_unmap``, ``space_protect``, ``space_query``, ``space_replace``,
@@ -181,13 +182,14 @@ The selector numbering is by group. A group has 64 numbers.
      - Thread, Budget
      - ``thread_config``, ``thread_start``, ``thread_stop``,
        ``thread_resume``, ``thread_kill``, ``thread_regs``,
-       ``thread_set_fault``, ``thread_bind_budget``,
+       ``thread_set_fault``, ``thread_fault_status``,
        ``thread_set_priority``, ``thread_cancel_wait``, ``thread_yield``,
        ``thread_exit``, ``budget_config``, ``thread_wait_info``, ``thread_exit_info``
    * - 0x100--0x13F
      - Port
      - ``port_send``, ``port_recv``, ``port_call``, ``port_reply``,
-       ``port_reply_recv``, ``reply_detach``
+       ``fault_info``, ``fault_reply``, ``port_call_info``, ``reply_detach``,
+       ``reply_send``, ``port_reply_recv``, ``port_call_record``, ``port_recv_record``
    * - 0x140--0x17F
      - Signal, Futex
      - ``signal_raise``, ``signal_wait``, ``signal_clear``, ``signal_bind``,
@@ -197,12 +199,10 @@ The selector numbering is by group. A group has 64 numbers.
      - ``device_css_info``, ``device_bind``, ``device_map_dma``, ``device_submit``,
        ``transfer_query``, ``transfer_cancel``, ``device_fence``,
        ``device_unmap_dma``, ``device_reset``, ``device_derive_extent``,
-       ``device_mmio``
+       ``device_listen``, ``device_events``, ``device_submit_timed``
    * - 0x1C0--0x1FF
      - Machine
-     - ``machine_info``, ``machine_ctl``, ``time_now``, ``cpu_summary``, ``cpu_topology``
-
-About 50 selectors in all. The previous design had about 100.
+     - ``machine_info``, ``time_now``, ``cpu_summary``, ``cpu_topology``
 
 ``machine_info`` uses selector ``0x1C0``. It takes no handle or arguments and
 returns the interface version in R3, execution flags in R4 and the base
@@ -215,6 +215,13 @@ Ed25519 verification of the staged root ELF by the nucleus.
 With R3 equal to 1 and R2 and R4 through R6 zero, ``machine_info``
 returns the batch limits for range unmap and capability revocation
 in R3 and R4. R5 returns zero.
+
+With R3 equal to 2 and R2 and R4 through R6 zero, ``machine_info``
+returns the number of per-Thread ART window slots in R3. R4 and R5 return zero.
+
+With R3 equal to 3 and R2 and R4 through R6 zero, ``machine_info``
+returns the maximum steps per Thread retirement batch in R3.
+R4 and R5 return zero.
 
 ``time_now`` uses selector ``0x1C2``. It takes no handle or arguments and
 returns monotonic nanoseconds in R3 on success.
@@ -257,8 +264,9 @@ stopped, runnable or faulted Thread, keeping its identity until the last
 capability is closed. ``thread_exit_info`` can query its terminal outcome.
 The target's scheduler performs the operation. The calling Thread can
 wait for the result while its scheduler dispatches other Threads.
-Killing a Thread with an outgoing lend waits for the receiver's CPU to
-invalidate the lent windows before publishing exit and completing the syscall.
+Killing a Thread waits for its retirement before completing the syscall.
+If the Thread has an outgoing lend, retirement waits for the receiver's CPU
+to invalidate the lent windows before publishing exit.
 A stop or resume of a caller waiting for control changes whether
 it can run after the reply. Killing a caller retires its execution domain.
 An already queued request can still complete, with its reserved control
@@ -269,8 +277,8 @@ the Thread state, saved PSW instruction address and saved R15. State
 codes are 0 (unconfigured), 1 (configured), 2 (runnable), 3 (waiting for
 Budget replenishment), 4 (stopped), 5 (faulted), 6 (waiting for Thread
 control), 7 (waiting for a Port request or reply), 8 (waiting for a futex)
-and 9 (closing). When the Thread has
-exited or been killed the call returns ``peer_closed``. A remote query
+and 9 (closing). A Thread stays closing while the scheduler reclaims its
+execution domain. After retirement the call returns ``peer_closed``. A remote query
 returns the latest published state and saved registers from the target CPU.
 A running Thread's snapshot describes its last saved continuation.
 
@@ -289,12 +297,14 @@ tail of its new priority FIFO. A waiting target retains its eligibility
 deadline.
 
 
-Register rendezvous
--------------------
+Port operations
+---------------
 
-``obj_create`` accepts object type 7 with capacity 0 in R6 for a
-rendezvous Port. The supported rights are ``READ``, ``WRITE``, ``QUERY``
-and ``DUP``. ``cap_dup`` (0x03) takes the source Port in R2, the target
+``obj_create`` accepts object type 7 with capacity 0 through 64 in R6.
+Capacity zero uses rendezvous for one-way sends. A positive capacity
+allows that many one-way messages to be queued. The supported rights are
+``READ``, ``WRITE``, ``QUERY``, ``DUP``, ``SET_BADGE`` and ``REVOKE``.
+``cap_dup`` (0x03) takes the source Port in R2, the target
 slot in R3 and the attenuated rights in R4. R5 and R6 are zero. The source
 requires ``DUP`` and all requested rights. The installed handle returns
 in R3 and can be moved into another CSpace. A Port issuer with
@@ -318,15 +328,23 @@ the reply and selects or queues the next receive under the Port lock. The
 receive has no deadline and returns the same register results as
 ``port_recv``. A bad receive capability leaves the reply available.
 
+``port_send`` (0x100) takes a Port with ``WRITE`` in R2, two message words
+in R3 and R4, zero in R5, and the rendezvous deadline in R6. A buffered
+send returns when admitted and reports ``queue_full`` if the buffer is full.
+
 ``port_call`` (0x102) takes a Port with ``WRITE`` in R2, three request
-words in R3 through R5 and zero in R6. It blocks until the reply and returns
-the three reply words in R3 through R5. ``port_recv`` (0x101) takes a Port
-with ``READ`` in R2 and zeros in R3 through R6. It returns the three request
-words in R3 through R5 and a nonzero reply token in R6 for a call.
+words in R3 through R5 and the deadline in R6. It blocks until the reply
+or failure and returns the three reply words in R3 through R5 on success.
+``port_recv`` (0x101) takes a Port with ``READ`` in R2, zeros in R3 through
+R5, and the deadline in R6. For a call, it returns the three request words
+in R3 through R5 and the reply token in R6. For a one-way message, R3 and
+R4 contain the message words, R5 contains the invoking badge, and R6 contains
+the ``PORT_MESSAGE`` marker. The marker grants no reply authority.
 A Signal returns ``SIGNAL_LABEL`` (``u64::MAX``) in R3, the binding badge
 in R4, the delivered bits in R5, and zero in R6. The zero token distinguishes
-a Signal from a call whose first payload word equals ``SIGNAL_LABEL``. A
-second receive with an outstanding reply token returns ``busy``.
+a Signal from a call whose first payload word equals ``SIGNAL_LABEL``.
+Fault delivery uses its own token and register layout in :doc:`faults-boot`.
+A second receive with an outstanding reply token returns ``busy``.
 
 ``port_reply`` (0x103) takes the token in R2, three reply words in R3
 through R5 and zero in R6. A successful reply consumes the token. An
@@ -350,16 +368,18 @@ the race returns ``cancelled`` to the waiter, including after delivery.
 A stale or already completed generation returns ``not_quiescent`` to the
 supervisor. A stopped waiter retains its stopped state after completion.
 
-Register rendezvous uses label and badge zero, with no capability transfers.
-The buffered and block forms, detached replies and Budget donation remain open.
+Register messages carry payload words without a label or capability transfers.
+For labeled calls and capability transfers, ``port_call_record`` (0x10A) and
+``port_recv_record`` (0x10B) use the layout and delivery rules in :doc:`ipc`.
+Budget donation remains open.
 
 
 Signals
 -------
 
 ``obj_create`` accepts object type 8 with zero in R6. Supported rights
-are ``MANAGE``, ``WRITE``, ``QUERY`` and ``DUP``. ``cap_dup`` supports
-Signals under the same rights attenuation rules as Ports.
+are ``READ``, ``MANAGE``, ``WRITE``, ``QUERY``, ``DUP`` and ``REVOKE``.
+``cap_dup`` supports Signals under the same rights attenuation rules as Ports.
 
 ``signal_bind`` (0x143) takes a Signal with ``MANAGE`` in R2, a Port with
 ``READ`` in R3 and a badge in R4. R5 and R6 are zero. The binding

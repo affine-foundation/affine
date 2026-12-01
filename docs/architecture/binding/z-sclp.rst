@@ -1,34 +1,38 @@
 SCLP service interface
 ======================
 
-Affine uses SCLP as a firmware transport for platform information and
-control-program messages. The implementation is in
-hal/zarch/cpu/sclp.rs.
+ZXFL uses READ SCP INFO for boot storage discovery and hands the result to
+the nucleus. If firmware rejects the query, ZXFL tries DIAG 260, then TPROT.
+The nucleus uses its own SCLP transport for firmware commands and line-mode
+logging.
 
-The raw boundary is SERVC (opcode B220). It accepts a command word in R1 and
-a real, doubleword-aligned SCCB address in R2. The SCCB is restricted below
-2 GiB by the architecture and by Hercules. The wrapper validates that
-address before issuing the instruction and serializes the one kernel-owned
-transaction.
+The DASD IPL image places the initial PSW at zero and the ZXFL00 text at
+``0x2000``, above the prefix area. ZXFL00 installs its interruption PSWs
+and negotiates line output before the first loader record. ZXFL01 runs at
+``0x20000`` and initializes its own SCCB and console state. Both stages
+can wait for a service signal before DAT is enabled. DIAG 8 is a fallback
+on hosts that provide it.
 
-The driver exposes typed command words for READ SCP INFO, READ EVENT DATA,
-WRITE EVENT DATA and WRITE EVENT MASK, plus raw_call for commands that do not
-yet have a typed decoder. The SCCB header, response class, event masks and
-message control data stay in the caller's page, so firmware-specific payloads
-remain inspectable and extensible.
+SERVC (opcode B220) takes a command word in its first register operand and
+the real SCCB address in its second. The nucleus serializes requests in one
+permanent, page-aligned SCCB below 2 GiB. ``raw_call`` takes the command
+word and a caller buffer up to one page. It copies back the firmware data and
+returns the full 16-bit SCCB response word. Transport failures use a separate
+error result.
 
-Initialization reads the SCP information block and installs the operator
-command and message event masks. Hercules line mode is selected when the
-returned masks advertise operator-command receive and message send support.
-Line-mode records use the SCLP message event format with EBCDIC text.
+The BSP handles SCLP service signals through external interruption code
+``0x2401`` and the CR0 service-signal subclass mask. For asynchronous
+requests the handler matches the returned SCCB address. Raw calls wait with
+interrupts enabled and use the local CPU timer to bound retries and
+completion waits. A timed-out asynchronous request retains the SCCB until
+its matching completion arrives. Any other storage referenced by the
+command also needs to outlive firmware access.
 
-SCLP service signals use external interruption code 0x2401 and CR0's
-service-signal subclass mask. The external dispatcher completes the
-serialized request without taking an ordinary lock or allocating. A request
-that cannot be completed falls back to the DIAG 8 emergency console.
-
-The SCLP path is initialized after secondary CPUs are online, because the
-service-signal interruption must have a live external-interruption path.
-QEMU VT220 event buffers and asynchronous event consumers remain separate
-bindings. They use the same raw SCCB interface and do not change the line-mode
-console contract.
+The nucleus negotiates line output with WRITE EVENT MASK once the BSP
+context and external dispatcher are ready, before bringing secondary CPUs
+online. It requests message and priority-message output with an eight-byte
+mask and tries the four-byte form if firmware rejects the length. It sends
+EBCDIC records with WRITE EVENT DATA. Logging attempts one submission and
+uses DIAG 8 if the transport is busy, unavailable, or immediately rejects
+the record. Terminal logging saves the crash record before attempting
+console output. The configured console requests output events only.

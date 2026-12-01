@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
-mod art;
-
 use super::{
     budget::Budget,
     device::Device,
@@ -95,6 +93,9 @@ pub(crate) unsafe fn start(ipl: IplState<'static>) -> ! {
     });
 
     let dispatch_root = development || verified;
+    if root_image.is_some() && !dispatch_root {
+        log!(AFNSYEX028W);
+    }
     machine::initialize(
         development,
         root_image.is_some(),
@@ -103,7 +104,7 @@ pub(crate) unsafe fn start(ipl: IplState<'static>) -> ! {
     );
     let pages = pool_reserve(&command_line, boot_memory.layout().free_bytes())
         .unwrap_or_else(|record| terminate(Some(record)));
-    let (frames, mut root_regions) = unsafe { FrameAllocator::from_boot(boot_memory, pages) }
+    let (frames, root_regions) = unsafe { FrameAllocator::from_boot(boot_memory, pages) }
         .unwrap_or_else(|error| {
             let record = match error {
                 BootAllocError::Exhausted => ids::AFNMMBT010E(pages.get() as u64),
@@ -112,8 +113,6 @@ pub(crate) unsafe fn start(ipl: IplState<'static>) -> ! {
             terminate(Some(record))
         });
 
-    // The IPL CPU alone initializes these values. Thread ownership transfers
-    // to APs retain references to them after the sender returns from SVC.
     static mut DAT: MaybeUninit<Dat> = MaybeUninit::uninit();
     static mut FRAMES: MaybeUninit<FrameAllocator<'static>> = MaybeUninit::uninit();
     let dat: &'static Dat = unsafe { (&mut *(&raw mut DAT)).write(dat) };
@@ -125,49 +124,33 @@ pub(crate) unsafe fn start(ipl: IplState<'static>) -> ! {
             css::initialize(context);
             let usage = frames.root_usage(context);
             log!(AFNMMBT011I, usage.total_bytes, root_regions.byte_len());
-            if dat.has_execute_protection() {
-                match art::qualify(context, frames, dat, &mut root_regions) {
-                    Ok(()) => {
-                        machine::publish_art();
-                        log!(AFNHLAR004I);
-                    }
-                    Err(record) => log!(record),
-                }
-            }
             #[cfg(feature = "ipl-tests")]
-            crate::hal::zarch::cpu::irq::with_external_enabled(|| {
-                crate::ipl_tests::run(
+            let root_regions = {
+                let mut regions = root_regions;
+                crate::hal::zarch::cpu::irq::with_external_enabled(|| {
+                    crate::ipl_tests::run(context, frames, dat, &mut regions, root_image.is_some());
+                });
+                crate::ipl_tests::finish();
+                regions
+            };
+            state::finish_initialization();
+            if let Some(image) = root_image.filter(|_| dispatch_root) {
+                let mut scheduler =
+                    Scheduler::on_cpu(bsp.logical_id, DispatchResources { frames });
+                let thread = start_initial_thread(
                     context,
                     frames,
                     dat,
-                    &mut root_regions,
-                    root_image.is_some(),
-                );
-            });
-            #[cfg(feature = "ipl-tests")]
-            crate::ipl_tests::finish();
-            state::finish_initialization();
-            if let Some(image) = root_image.filter(|_| dispatch_root) {
-                if dat.has_execute_protection() {
-                    let mut scheduler =
-                        Scheduler::on_cpu(bsp.logical_id, DispatchResources { frames });
-                    let thread = start_initial_thread(
-                        context,
-                        frames,
-                        dat,
-                        root_regions,
-                        &mut scheduler,
-                        |context, space| image.map(context, dat, frames, space),
-                    )
-                    .unwrap_or_else(|record| terminate(Some(record)));
-                    if development {
-                        log!(AFNSYEX019W);
-                    }
-                    log!(AFNSYEX015I, thread);
-                    dispatch(context, scheduler);
-                } else {
-
+                    root_regions,
+                    &mut scheduler,
+                    |context, space| image.map(context, dat, frames, space),
+                )
+                .unwrap_or_else(|record| terminate(Some(record)));
+                if development {
+                    log!(AFNSYEX019W);
                 }
+                log!(AFNSYEX015I, thread);
+                dispatch(context, scheduler);
             }
         });
     }
@@ -194,7 +177,6 @@ fn dispatch(context: &mut KernelContext<'_>, mut scheduler: Scheduler<'static, '
             continue;
         };
         match dispatch.event {
-            Event::Exit(value) => log!(AFNSYEX016I, dispatch.thread, value),
             Event::Fault(fault) if dispatch.fault_status != Some(StatusCode::WOULD_BLOCK) => {
                 log!(
                     AFNSYEX017E,

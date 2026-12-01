@@ -3,13 +3,14 @@
 
 use crate::{
     hal::zarch::cpu::{
-        clock::TimingFacilities,
+        clock::{MONOTONIC_CLOCK, TimingFacilities, TodTicks},
         dat::Granule,
         facility::Facility,
         user::{Context, Event, PortOperation},
     },
     mm::{
-        dat::{Dat, Permissions, Root, SpaceRef},
+        boot::PAGE_SIZE,
+        dat::{Dat, Permissions, Root, SpaceRef, UNMAP_BATCH_STEPS},
         frames::FrameAllocator,
         lineage::SweepStep,
         region::{RegionRef, RootRegions},
@@ -18,8 +19,8 @@ use crate::{
     sys::{
         budget::{BoundBudget, Budget, Error as BudgetError},
         logging::log,
-        objects::ObjectSpace,
-        scheduler::Scheduler,
+        objects::{ObjectSpace, close_thread},
+        scheduler::{Dispatch, Scheduler},
     },
 };
 use affine_abi::{
@@ -28,11 +29,13 @@ use affine_abi::{
     status::StatusCode,
     syscall::{
         CAP_DROP, CAP_REVOKE, FUTEX_WAIT, OBJ_CLOSE, OBJ_INFO, PORT_RECV, SIGNAL_RAISE,
-        SIGNAL_WAIT, THREAD_CONFIG, THREAD_EXIT, THREAD_SET_PRIORITY, THREAD_YIELD,
+        SIGNAL_WAIT, SPACE_UNMAP, THREAD_CONFIG, THREAD_EXIT, THREAD_SET_PRIORITY, THREAD_YIELD,
     },
-    thread::InitialRegisters,
+    thread::{InitialRegisters, ThreadExit, ThreadState},
 };
 use core::{arch::global_asm, slice};
+
+use super::budget_timing::{self, Phase, Workload};
 
 unsafe extern "C" {
     static scheduler_first_start: u8;
@@ -41,6 +44,10 @@ unsafe extern "C" {
     static scheduler_second_end: u8;
     static scheduler_busy_start: u8;
     static scheduler_busy_end: u8;
+    static scheduler_svc_loop_start: u8;
+    static scheduler_svc_loop_end: u8;
+    static scheduler_unmap_start: u8;
+    static scheduler_unmap_end: u8;
     static scheduler_fault_start: u8;
     static scheduler_fault_end: u8;
     static scheduler_revoked_wait_start: u8;
@@ -61,6 +68,7 @@ global_asm!(
     yield_selector = const THREAD_YIELD,
     exit_selector = const THREAD_EXIT,
     obj_info = const OBJ_INFO,
+    space_unmap = const SPACE_UNMAP,
     signal_wait = const SIGNAL_WAIT,
     signal_bits = const SIGNAL_BITS,
     call_result = const CALL_RESULT,
@@ -133,6 +141,7 @@ fn spawn<'a, 'ipl>(
         .unwrap()
 }
 
+#[inline(never)]
 pub fn run<'a, 'ipl>(
     context: &mut KernelContext<'_>,
     frames: &'a FrameAllocator<'ipl>,
@@ -143,15 +152,8 @@ pub fn run<'a, 'ipl>(
     let timing = TimingFacilities::detect(&context.cpu().facilities);
     let baseline = frames.root_usage(context).charged_bytes;
     let mut scheduler = Scheduler::new(cpu, frames);
-    let budget = |context: &mut KernelContext<'_>, quota_ns, period_ns| {
-        let owner = Budget::allocate(context, &frames.root_pool()).unwrap();
-        owner
-            .get()
-            .configure(context, cpu, quota_ns, period_ns, u8::MAX)
-            .unwrap();
-        let bound = Budget::bind(&owner, context, u8::MAX).unwrap();
-        owner.release(context, |_, _| {});
-        bound
+    let budget = |context: &mut KernelContext<'_>, quota, period| {
+        bind_budget(context, frames, quota, period)
     };
     let mut check_wait =
         |context: &mut KernelContext<'_>, selector, region: Option<&RegionRef<'a, 'ipl>>| {
@@ -234,6 +236,7 @@ pub fn run<'a, 'ipl>(
                 exited.event,
                 Event::Exit(u64::from(StatusCode::CAP_REVOKED.raw()))
             );
+            assert!(scheduler.step(context, &timing).unwrap().is_none());
             branch.complete_revocation(context, epoch).unwrap();
             branch.release(context);
             assert_eq!(frames.root_usage(context), before);
@@ -244,9 +247,10 @@ pub fn run<'a, 'ipl>(
         dat.initialize_region_page(&mut region, &[]).unwrap();
         let owner = region.share(context, &frames.root_pool()).ok().unwrap();
         check_wait(context, FUTEX_WAIT, Some(&owner));
-        owner.try_unwrap(context).ok().unwrap()
+        (owner.try_unwrap(context).ok().unwrap(), ())
     });
 
+    let mut max_revocation_charge = None::<u64>;
     for selector in [CAP_REVOKE, CAP_DROP, OBJ_CLOSE] {
         let pool = frames.root_pool();
         let (mut objects, funding) =
@@ -310,12 +314,26 @@ pub fn run<'a, 'ipl>(
                 }
             }
         } else {
-            let exit = (0..4)
-                .map(|_| revoker.step(context, &timing).unwrap().unwrap())
-                .find(|dispatch| matches!(dispatch.event, Event::Exit(_)))
-                .unwrap();
+            let exit = budget_timing::measure(
+                cpu,
+                Workload::PortRevocation,
+                &[Phase::RevocationStep, Phase::LockWait],
+                || {
+                    core::iter::from_fn(|| revoker.step(context, &timing).unwrap())
+                        .take(4)
+                        .inspect(|dispatch| {
+                            if let Some(charge) = dispatch.continuation_charge {
+                                max_revocation_charge =
+                                    Some(max_revocation_charge.unwrap_or(0).max(charge.0));
+                            }
+                        })
+                        .find(|dispatch| matches!(dispatch.event, Event::Exit(_)))
+                        .unwrap()
+                },
+            );
             assert_eq!(exit.thread, caller);
             assert_eq!(exit.event, Event::Exit(0));
+            assert!(revoker.step(context, &timing).unwrap().is_none());
         }
         assert_eq!(branch.active_revocation(), None);
         outside.close(context);
@@ -482,43 +500,384 @@ pub fn run<'a, 'ipl>(
         }
     }
 
-    let busy = [20_000_000, 37_000_000].map(|period| {
-        let space = program_space(
-            context,
-            frames,
-            dat,
+    const QUOTA_NS: u64 = 500_000;
+    let mut workloads = [
+        (
             [
                 &raw const scheduler_busy_start,
                 &raw const scheduler_busy_end,
             ],
-        );
-        let budget = budget(context, 500_000, period);
-        spawn(&mut scheduler, context, frames, dat, space, 0, budget)
+            20_000_000,
+        ),
+        (
+            [
+                &raw const scheduler_svc_loop_start,
+                &raw const scheduler_svc_loop_end,
+            ],
+            37_000_000,
+        ),
+    ]
+    .map(|(program, period)| {
+        let space = program_space(context, frames, dat, program);
+        let mut bound = budget(context, QUOTA_NS, period);
+        let mut replenishment = Replenishment::new(QUOTA_NS, period);
+        let start = MONOTONIC_CLOCK.elapsed_ticks(&timing).unwrap();
+        bound.replenish(start.0);
+        // Start with enough debt to skip an entire subsequent window and
+        // reduce the allowance in the first window that can run again.
+        let overshoot = TodTicks(replenishment.quota + 3);
+        bound.charge(replenishment.quota + overshoot.0);
+        replenishment.exhausted = Some((start, overshoot));
+        let thread = spawn(&mut scheduler, context, frames, dat, space, 0, bound);
+        (thread, replenishment)
     });
+    const SAMPLES: u32 = 16;
     let mut exhausted = [0; 2];
-    for _ in 0..64 {
+    let mut maxima = [0; 2];
+    let mut resumed = [0u32; 2];
+    for _ in 0..256 {
         let dispatch = scheduler.step(context, &timing).unwrap().unwrap();
-        let index = busy
+        let index = workloads
             .iter()
-            .position(|&thread| thread == dispatch.thread)
+            .position(|(thread, _)| *thread == dispatch.thread)
             .unwrap();
-        assert_eq!(dispatch.event, Event::SliceExpired);
-        exhausted[index] += usize::from(dispatch.exhausted);
-        if exhausted.iter().all(|&count| count >= 2) {
+        assert!(matches!(
+            dispatch.event,
+            Event::SliceExpired | Event::Interrupted
+        ));
+        let replenishment = &mut workloads[index].1;
+        // The seeded debt is checked on first dispatch. Count subsequent
+        // resumptions separately, after real CPU timer charges.
+        if replenishment.observe(dispatch) && exhausted[index] != 0 {
+            resumed[index] += 1;
+        }
+        if dispatch.exhausted && exhausted[index] < SAMPLES {
+            exhausted[index] += 1;
+            maxima[index] = maxima[index].max(dispatch.budget.overshoot.0);
+        }
+        if resumed.iter().all(|&count| count >= SAMPLES) {
             break;
         }
     }
-    assert!(
-        exhausted.iter().all(|&count| count >= 2),
-        "EACH BUDGET MUST EXHAUST AND REPLENISH"
-    );
+    assert!(resumed.iter().all(|&count| count >= SAMPLES));
+    log!(AFNSYTS012I, SAMPLES, maxima[0], maxima[1]);
+    log!(AFNSYTS016I, resumed[0], resumed[1]);
     scheduler.destroy(context);
+    assert_eq!(frames.root_usage(context).charged_bytes, baseline);
+    let bound = budget(context, UNMAP_QUOTA_NS, UNMAP_PERIOD_NS);
+    let (unmap_charge, unmap_overshoot) =
+        check_range_unmap_charge(context, frames, dat, roots, &timing, bound, false);
+    let revocation_charge = max_revocation_charge.expect("no revocation continuation measured");
+    log!(
+        AFNSYTS013I,
+        unmap_charge,
+        unmap_overshoot,
+        revocation_charge
+    );
+    let bound = budget(context, UNMAP_QUOTA_NS, UNMAP_PERIOD_NS);
+    let (unmap_charge, unmap_overshoot) =
+        check_range_unmap_charge(context, frames, dat, roots, &timing, bound, true);
+    log!(AFNSYTS015I, unmap_charge, unmap_overshoot);
     assert_eq!(frames.root_usage(context).charged_bytes, baseline);
     check_local_wakeup(context, frames, dat, &timing, budget);
     check_priority_preemption(context, frames, dat, &timing, budget);
     if context.cpu().facilities.has(Facility::AsnLxReuse) {
         check_program_call(context, frames, dat, &timing, budget);
     }
+}
+
+fn bind_budget<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    quota: u64,
+    period: u64,
+) -> BoundBudget<'a, 'ipl> {
+    let owner = Budget::allocate(context, &frames.root_pool()).unwrap();
+    let cpu = context.cpu().logical_id;
+    owner
+        .get()
+        .configure(context, cpu, quota, period, u8::MAX)
+        .unwrap();
+    let bound = Budget::bind(&owner, context, u8::MAX).unwrap();
+    owner.release(context, |_, _| {});
+    bound
+}
+
+// Keep this fixture's Scheduler off the main scheduler suite's IPL stack frame.
+#[inline(never)]
+pub fn run_retirement<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    dat: &'a Dat,
+    roots: &mut RootRegions<'_>,
+) {
+    let timing = &TimingFacilities::detect(&context.cpu().facilities);
+    let initial = frames.root_usage(context);
+    roots.with_test_page(|mut region| {
+        const BASE: u64 = 0x0020_0000;
+        const PAGES: u64 = 80;
+        const SLOTS: u32 = 128;
+        let pool = frames.root_pool();
+        dat.initialize_region_page(&mut region, &[]).unwrap();
+        let owner = region.share(context, &pool).ok().unwrap();
+        let mut space = program_space(
+            context,
+            frames,
+            dat,
+            [
+                &raw const scheduler_first_start,
+                &raw const scheduler_first_end,
+            ],
+        );
+        for page in 0..PAGES {
+            space
+                .get_mut()
+                .unwrap()
+                .map_region(
+                    context,
+                    VirtAddr::new(BASE + page * PAGE_SIZE),
+                    &owner,
+                    Permissions::ReadOnly,
+                )
+                .unwrap();
+        }
+        let (mut observer, funding) =
+            ObjectSpace::bootstrap(context, frames.root_pool(), dat, 2, 2).unwrap();
+        let identity = {
+            let mut access = observer.access();
+            let handle = access
+                .create_thread(context, funding, 1, Rights::MANAGE)
+                .unwrap();
+            access.take_scheduler_identity(context, handle).unwrap()
+        };
+        let retained = identity.try_clone().unwrap();
+        let (mut objects, funding) =
+            ObjectSpace::bootstrap(context, frames.root_pool(), dat, SLOTS, SLOTS).unwrap();
+        for slot in (1..SLOTS).step_by(7) {
+            objects
+                .access()
+                .create_port(context, funding, slot, Rights::READ, 0)
+                .unwrap();
+        }
+
+        let mut scheduler = Scheduler::new(context.cpu().logical_id, frames);
+        let victim_budget = bind_budget(context, frames, 1_000_000_000, 1_000_000_000);
+        let victim = scheduler
+            .spawn_with_identity(
+                context,
+                &pool,
+                Context::new(ENTRY, VirtAddr::new(0), [funding.raw(), 0, 0, 0, 0]),
+                space,
+                objects,
+                Some(identity),
+                1,
+                victim_budget,
+                None,
+            )
+            .unwrap();
+        loop {
+            let dispatch = scheduler.step(context, timing).unwrap().unwrap();
+            assert_eq!(dispatch.thread, victim);
+            match dispatch.event {
+                Event::Exit(1) => break,
+                Event::Yield | Event::Interrupted | Event::SliceExpired => {}
+                event => panic!("unexpected retirement fixture event: {event:?}"),
+            }
+        }
+        assert_eq!(
+            retained.get().read_snapshot(context).unwrap()[0],
+            ThreadState::Closing as u64
+        );
+        assert_eq!(
+            retained.get().exit_info(context),
+            Err(StatusCode::WOULD_BLOCK)
+        );
+
+        let space = program_space(
+            context,
+            frames,
+            dat,
+            [
+                &raw const scheduler_second_start,
+                &raw const scheduler_second_end,
+            ],
+        );
+        let peer_budget = bind_budget(context, frames, 1_000_000_000, 1_000_000_000);
+        let peer = spawn(&mut scheduler, context, frames, dat, space, 2, peer_budget);
+        let dispatch = scheduler.step(context, timing).unwrap().unwrap();
+        assert_eq!(dispatch.thread, peer);
+        assert_eq!(
+            retained.get().exit_info(context),
+            Err(StatusCode::WOULD_BLOCK)
+        );
+        while scheduler.step(context, timing).unwrap().is_some() {}
+        assert_eq!(
+            retained.get().exit_info(context),
+            Ok(ThreadExit::Exited(1).words())
+        );
+        scheduler.destroy(context);
+        close_thread(context, retained);
+        observer.destroy(context);
+        (owner.try_unwrap(context).ok().unwrap(), ())
+    });
+    assert_eq!(frames.root_usage(context), initial);
+    log!(AFNSYTS017I);
+}
+
+struct Replenishment {
+    quota: u64,
+    period: u64,
+    exhausted: Option<(TodTicks, TodTicks)>,
+}
+
+impl Replenishment {
+    fn new(quota_ns: u64, period_ns: u64) -> Self {
+        Self {
+            quota: TodTicks::from_ns_ceil(quota_ns).unwrap().0,
+            period: TodTicks::from_ns_ceil(period_ns).unwrap().0,
+            exhausted: None,
+        }
+    }
+
+    fn observe(&mut self, dispatch: Dispatch) -> bool {
+        let sample = dispatch.budget;
+        let previous = self.exhausted.take();
+        self.exhausted = dispatch
+            .exhausted
+            .then_some((sample.start, sample.overshoot));
+        let Some((start, overshoot)) = previous else {
+            return false;
+        };
+        let earliest_window = start.0 / self.period + 1;
+        let resumed_window = sample.start.0 / self.period;
+        assert!(
+            resumed_window >= earliest_window,
+            "BUDGET RESUMED BEFORE REPLENISHMENT"
+        );
+        let later_quota = (resumed_window - earliest_window).saturating_mul(self.quota);
+        let debt = overshoot.0.saturating_sub(later_quota);
+        assert!(
+            debt < self.quota,
+            "BUDGET RESUMED WITH A FULL WINDOW OF DEBT"
+        );
+        assert_eq!(
+            sample.remaining.0,
+            self.quota - debt,
+            "WRONG REPLENISHED ALLOWANCE"
+        );
+        true
+    }
+}
+
+const UNMAP_QUOTA_NS: u64 = 100_000;
+const UNMAP_PERIOD_NS: u64 = 1_000_000;
+
+fn check_range_unmap_charge<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    dat: &'a Dat,
+    roots: &mut RootRegions<'_>,
+    timing: &TimingFacilities,
+    budget: BoundBudget<'a, 'ipl>,
+    contended: bool,
+) -> (u64, u64) {
+    const BASE: u64 = 0x0020_0000;
+    const PAGES: u64 = UNMAP_BATCH_STEPS + 2;
+    roots.with_test_page(|mut region| {
+        dat.initialize_region_page(&mut region, &[]).unwrap();
+        let pool = frames.root_pool();
+        let owner = region.share(context, &pool).ok().unwrap();
+        let (mut objects, funding) =
+            ObjectSpace::bootstrap(context, frames.root_pool(), dat, 2, 2).unwrap();
+        let (target, shared) = {
+            let mut access = objects.access();
+            let target = access
+                .create_space(context, funding, 1, Rights::MANAGE)
+                .unwrap();
+            let space = access.managed_space(target).unwrap();
+            for page in 0..PAGES {
+                space
+                    .map_region(
+                        context,
+                        VirtAddr::new(BASE + page * PAGE_SIZE),
+                        &owner,
+                        Permissions::ReadOnly,
+                    )
+                    .unwrap();
+            }
+            (target, space.reference().try_clone().unwrap())
+        };
+        let code = program_space(
+            context,
+            frames,
+            dat,
+            [
+                &raw const scheduler_unmap_start,
+                &raw const scheduler_unmap_end,
+            ],
+        );
+        let registers = Context::new(
+            ENTRY,
+            VirtAddr::new(0),
+            [target.raw(), BASE, PAGES * PAGE_SIZE, 0, 0],
+        );
+        let mut scheduler = Scheduler::new(context.cpu().logical_id, frames);
+        let thread = scheduler
+            .spawn(context, &pool, registers, code, objects, 0, budget)
+            .unwrap();
+        let mut max_charge = 0;
+        let mut max_overshoot = 0;
+        let mut slices = 0;
+        let mut replenishment = Replenishment::new(UNMAP_QUOTA_NS, UNMAP_PERIOD_NS);
+        let cpu = context.cpu().logical_id;
+        let mut run = |context: &mut KernelContext<'_>| {
+            budget_timing::measure(
+                cpu,
+                if contended {
+                    Workload::ContendedRangeUnmap
+                } else {
+                    Workload::RangeUnmap
+                },
+                &[
+                    Phase::LeafInvalidation,
+                    Phase::MappingRelease,
+                    Phase::TableScan,
+                    Phase::TableReclaim,
+                    Phase::LockWait,
+                ],
+                || loop {
+                    let dispatch = scheduler.step(context, timing).unwrap().unwrap();
+                    assert_eq!(dispatch.thread, thread);
+                    replenishment.observe(dispatch);
+                    match dispatch.event {
+                        Event::Exit(pages) => {
+                            assert_eq!(pages, PAGES);
+                            break;
+                        }
+                        Event::Interrupted | Event::SliceExpired => {}
+                        event => panic!("unexpected range unmap event: {event:?}"),
+                    }
+                    if let Some(charge) = dispatch.continuation_charge {
+                        slices += 1;
+                        max_charge = max_charge.max(charge.0);
+                        max_overshoot = max_overshoot.max(dispatch.budget.overshoot.0);
+                    }
+                },
+            )
+        };
+        if contended {
+            budget_timing::with_contended_edit(context, &shared, run);
+        } else {
+            run(context);
+        }
+        assert!(slices >= 2);
+        shared.close(context);
+        scheduler.destroy(context);
+        (
+            owner.try_unwrap(context).ok().unwrap(),
+            (max_charge, max_overshoot),
+        )
+    })
 }
 
 fn check_local_wakeup<'a, 'ipl>(

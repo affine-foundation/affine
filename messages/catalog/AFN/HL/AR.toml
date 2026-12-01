@@ -31,17 +31,17 @@ solution = "Collect the preceding ART, DAT, and Pool diagnostics."
 number = 4
 severity = "I"
 status = "active"
-text = "ART WINDOWS QUALIFIED"
-description = "Problem-state window reads, writes, protection and stale-token rejection passed during IPL."
+text = "ART WINDOW TESTS PASSED"
+description = "Problem-state window reads, writes, protection and stale-token rejection passed in the IPL test image."
 solution = ""
 
 [[message]]
 number = 5
 severity = "W"
 status = "active"
-text = "ART WINDOW QUALIFICATION SETUP FAILED STATUS {status}"
+text = "ART WINDOW TEST SETUP FAILED STATUS {status}"
 args = [{ name = "status", ty = "u32", fmt = "dec", description = "Status from setting up the probe." }]
-description = "IPL could not set up a scratch execution domain for ART. Window operations are unavailable."
+description = "The IPL test image could not set up a scratch execution domain for the ART window tests."
 solution = "Check the status code and preceding Pool or DAT messages."
 
 [[message]]
@@ -53,13 +53,13 @@ args = [
     { name = "check", ty = "u16", fmt = "dec", description = "Check 1 is read/write, 2 unbound, 3 replaced, 4 read-only, 5 protection and 6 preservation." },
     { name = "code", ty = "u16", fmt = "hex", description = "Program interruption code, or zero for a different result." },
 ]
-description = "The ART window probe observed unexpected behavior. Window operations are unavailable."
+description = "The IPL test image observed unexpected behavior in the ART window tests."
 solution = "Check the ART behavior of the CPU or emulator and the probe's program interruption."
 
 [[message]]
 number = 7
 severity = "E"
 status = "active"
-text = "ART QUALIFICATION SCRATCH REGION STILL REFERENCED"
-description = "The nucleus could not reclaim exclusive ownership of the scratch Region after ART qualification."
+text = "ART TEST SCRATCH REGION STILL REFERENCED"
+description = "The IPL test image could not reclaim exclusive ownership of the scratch Region after the ART window tests."
 solution = "Preserve the crash record and check window and DAT teardown."

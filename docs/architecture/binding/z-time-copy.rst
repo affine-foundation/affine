@@ -11,23 +11,30 @@ only while the CPU is operating, and it raises an external interrupt with
 code 1005 (hex) when it goes negative, if the CPU-timer subclass mask in
 CR0 bit 53 and the PSW external mask allow it. ``[PoP]``
 
-**Z-TIME-2.** At dispatch the kernel sets the CPU timer to the smaller of the
-thread's remaining Budget and the scheduling quantum. At the next kernel
-entry it stores the timer and computes consumed time as the difference.
-``[Design]``
+**Z-TIME-2.** At dispatch the kernel sets the CPU timer to the minimum of
+the remaining Budget, the remaining turn, the time to the Budget window
+boundary and the next scheduler deadline. The scheduler charges elapsed
+CPU timer ticks, including the SVC work that runs before its accounting
+sample. ``[Design]``
 
-**Z-TIME-3.** Budget exhaustion is delivered by the CPU-timer interrupt. The
-overshoot is bounded by interrupt latency, which ``machine_info`` reports
-(BUD-2). The overshoot is debited from the next window.
+**Z-TIME-3.** The CPU-timer interrupt returns an expired user slice to the
+scheduler. The SVC exit path also checks the timer before returning to
+userspace. CPU time charged beyond the remaining quota becomes debt and
+reduces the next window's allowance. Debt can span more than one window.
+BUD-2 requires a bound that covers deferred preemption and indivisible
+kernel work. Qualification and publication through ``machine_info`` are open.
 
 **Z-TIME-4.** ``[PoP]`` states that the CPU timer may stop under extreme I/O
-interference on some models. The effect is that a thread is charged *less* than
-the wall time it used. The kernel therefore calls this a CPU-time budget, not
-an exact one, and ``machine_info`` reports whether the model documents the
-stop condition.
+interference on some models. A thread can be charged less than the wall
+time it used. The CPU-time guarantee must account for the documented
+behavior of the target model. Reporting that behavior through
+``machine_info`` remains open.
 
-**Z-TIME-5.** The monotonic clock (TIME-1) is derived from the TOD clock. How
-steering and clock-synchronization adjustments are handled is OQ-9.
+**Z-TIME-5.** The monotonic clock (TIME-1) uses the physical clock from
+PTFF Query Physical Clock (QPT). The boot CPU samples the IPL epoch before
+admitting other CPUs. Subsequent reads subtract the epoch and convert elapsed
+ticks to nanoseconds. Guest TOD offsets are outside this calculation.
+OQ-9 tracks qualification of the clock on IBM Z.
 
 User-memory copies
 ------------------

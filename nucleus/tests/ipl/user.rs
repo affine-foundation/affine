@@ -31,7 +31,8 @@ use affine_abi::{
     object::{CSpaceSize, Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        BUDGET_CONFIG, CAP_DROP, CAP_DUP, CAP_MOVE, CSPACE_GROW, MACHINE_INFO, OBJ_CLOSE,
+        BUDGET_CONFIG, CAP_DROP, CAP_DUP, CAP_MOVE, CSPACE_GROW, MACHINE_INFO,
+        MACHINE_INFO_RETIREMENT_LIMITS, OBJ_CLOSE,
         OBJ_CREATE, OBJ_INFO, POOL_MERGE, POOL_SPLIT, POOL_USAGE, REGION_INFO, REGION_LOAD,
         REGION_MERGE, REGION_SPLIT, REGION_ZERO, SPACE_MAP, SPACE_PROTECT, SPACE_QUERY,
         SPACE_UNMAP, THREAD_SET_FAULT, TIME_NOW,
@@ -149,6 +150,14 @@ pub fn run(
     assert_eq!(status, u64::from(StatusCode::OK.raw()));
     assert_eq!(info.version, INTERFACE_VERSION);
     assert_eq!(info.base_page_bytes, PAGE_SIZE);
+    assert_eq!(
+        space
+            .with_primary(context, || {
+                call(MACHINE_INFO, 0, [MACHINE_INFO_RETIREMENT_LIMITS, 0, 0, 0], false)
+            })
+            .unwrap(),
+        [u64::from(StatusCode::OK.raw()), 16, 0, 0],
+    );
     let root_checks =
         ExecutionFlags::ROOT_LAYOUT_VALIDATED | ExecutionFlags::ROOT_BACKING_INITIALIZED;
     assert_eq!(
@@ -1292,16 +1301,14 @@ fn region_calls<'a, 'ipl>(
         invoke(SPACE_PROTECT, space, [address, lower.raw(), rx, 0]),
         [0; 4]
     );
-    let protect_result = invoke(SPACE_PROTECT, space, [address, lower.raw(), rw, 0]);
-    if dat.has_execute_protection() {
-        assert_eq!(protect_result, [0; 4]);
-        assert_eq!(
-            invoke(SPACE_PROTECT, space, [address, lower.raw(), rx, 0]),
-            [0; 4]
-        );
-    } else {
-        assert_eq!(protect_result, reply(StatusCode::UNSUPPORTED));
-    }
+    assert_eq!(
+        invoke(SPACE_PROTECT, space, [address, lower.raw(), rw, 0]),
+        [0; 4]
+    );
+    assert_eq!(
+        invoke(SPACE_PROTECT, space, [address, lower.raw(), rx, 0]),
+        [0; 4]
+    );
     // Replace the mapping's authority with an independently derived grant.
     assert_eq!(invoke(OBJ_CLOSE, small_pool, [0; 4]), [0; 4]);
     let [status, derived, ..] = invoke(CAP_DUP, lower, [4, rx, 0, 0]);

@@ -335,10 +335,29 @@ unsafe fn remove_timer(timers: &mut RBTree<Timers>, signal: &PendingSignal) -> R
     signal.timer_authority.0.replace(RetainedLineage::empty())
 }
 
+type DetachCallback = fn(&KernelContext<'_>, usize);
+
 struct Binding<'a, 'ipl> {
     port: Option<PortRef<'a, 'ipl>>,
     port_authority: [Lineage<'a, 'ipl>; 2],
     pool: Option<&'a FrameAllocator<'ipl>>,
+    on_detach: Option<(DetachCallback, usize)>,
+}
+
+impl Binding<'_, '_> {
+    fn check_port<const RANK: u8>(
+        &self,
+        context: &mut KernelContext<'_, RANK>,
+    ) -> Result<(), StatusCode> {
+        let port = self.port.as_ref().ok_or(StatusCode::HANDLER_UNAVAILABLE)?;
+        for authority in &self.port_authority {
+            authority.check_live()?;
+        }
+        if !port.get().can_receive(context) {
+            return Err(StatusCode::PEER_CLOSED);
+        }
+        Ok(())
+    }
 }
 
 struct Signal<'a, 'ipl> {
@@ -370,6 +389,7 @@ impl<'a, 'ipl> SignalRef<'a, 'ipl> {
                     port: None,
                     port_authority: [Lineage::new(), Lineage::new()],
                     pool: None,
+                    on_detach: None,
                 }),
                 binding_entries: [const { LiveUse::new() }; 2],
                 pending: PendingSignal::new(),
@@ -499,14 +519,24 @@ impl<'a, 'ipl> SignalRef<'a, 'ipl> {
         &self,
         context: &mut KernelContext<'_, RANK>,
     ) -> Result<(), StatusCode> {
+        self.0
+            .get()
+            .binding
+            .with(context, |binding, held| binding.check_port(held))
+    }
+
+    pub(super) fn notify_on_detach(
+        &self,
+        context: &mut KernelContext<'_>,
+        callback: DetachCallback,
+        argument: usize,
+    ) -> Result<(), StatusCode> {
         self.0.get().binding.with(context, |binding, held| {
-            let port = binding.port.as_ref().ok_or(StatusCode::HANDLER_UNAVAILABLE)?;
-            for authority in &binding.port_authority {
-                authority.check_live()?;
+            binding.check_port(held)?;
+            if binding.on_detach.is_some() {
+                return Err(StatusCode::BUSY);
             }
-            if !port.get().can_receive(held) {
-                return Err(StatusCode::PEER_CLOSED);
-            }
+            binding.on_detach = Some((callback, argument));
             Ok(())
         })
     }
@@ -759,11 +789,15 @@ impl<'a, 'ipl> Signal<'a, 'ipl> {
                     [Lineage::new(), Lineage::new()],
                 ),
                 timer,
+                binding.on_detach.take(),
             ))
         });
-        let Some((port, authority, timer)) = result else {
+        let Some((port, authority, timer, notification)) = result else {
             return false;
         };
+        if let Some((callback, argument)) = notification {
+            callback(context, argument);
+        }
         if let Some(port) = port {
             port.release(context, |_, _| {});
         }

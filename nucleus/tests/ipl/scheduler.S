@@ -69,6 +69,39 @@ scheduler_busy_start:
     j       scheduler_busy_start
 scheduler_busy_end:
 
+    .globl scheduler_svc_loop_start
+    .globl scheduler_svc_loop_end
+scheduler_svc_loop_start:
+    lgr     %r9,%r2
+    lghi    %r1,{obj_info}
+.Lquery:
+    lgr     %r2,%r9
+    lghi    %r3,0
+    lghi    %r4,0
+    lghi    %r5,0
+    lghi    %r6,0
+    svc     0
+    ltgr    %r2,%r2
+    jz      .Lquery
+    .short  0
+scheduler_svc_loop_end:
+
+    .globl scheduler_unmap_start
+    .globl scheduler_unmap_end
+scheduler_unmap_start:
+    lghi    %r1,{space_unmap}
+    svc     0
+    ltgr    %r2,%r2
+    jnz     .Lunmap_failed
+    lghi    %r1,{exit_selector}
+    lghi    %r4,0
+    lghi    %r5,0
+    lghi    %r6,0
+    svc     0
+.Lunmap_failed:
+    .short  0
+scheduler_unmap_end:
+
     .globl scheduler_fault_start
     .globl scheduler_fault_end
 scheduler_fault_start:

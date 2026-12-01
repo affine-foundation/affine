@@ -4,7 +4,11 @@
 use super::KernelContext;
 use crate::hal::zarch::{
     config::CONFIG_NR_CPUS,
-    cpu::{inventory::CPUS, irq, spin::SpinWait},
+    cpu::{
+        inventory::{CPUS, LogicalCpuId},
+        irq,
+        spin::SpinWait,
+    },
 };
 use core::{
     cell::UnsafeCell,
@@ -68,7 +72,7 @@ impl<T, const RANK: u8> QSpinLock<T, RANK> {
             let wait = SpinWait::new(cpu);
             // The context pins execution to this CPU. With IRQs masked, its
             // queue node is exclusively available until acquisition detaches it.
-            self.acquire(cpu.logical_id.get(), wait);
+            self.acquire(cpu.logical_id, wait);
             let _release = Release(self);
             let value = unsafe { &mut *self.value.get() };
             context.with_rank(|held| operation(value, held))
@@ -86,6 +90,11 @@ impl<T, const RANK: u8> QSpinLock<T, RANK> {
     }
 
     #[cfg(feature = "ipl-tests")]
+    pub fn has_waiter(&self) -> bool {
+        self.word.load(Ordering::Relaxed) & !OWNER_MASK != 0
+    }
+
+    #[cfg(feature = "ipl-tests")]
     pub fn owner(&self) -> Option<u16> {
         owner_cpu(self.word.load(Ordering::Relaxed))
     }
@@ -96,10 +105,16 @@ impl<T, const RANK: u8> QSpinLock<T, RANK> {
             .is_ok()
     }
 
-    fn acquire(&self, cpu: u16, mut wait: SpinWait<'_>) {
-        if self.try_acquire(cpu) {
+    fn acquire(&self, cpu: LogicalCpuId, mut wait: SpinWait<'_>) {
+        if self.try_acquire(cpu.get()) {
             return;
         }
+        #[cfg(feature = "ipl-tests")]
+        let _wait = crate::ipl_tests::budget_timing::Probe::start(
+            cpu,
+            crate::ipl_tests::budget_timing::Phase::LockWait,
+        );
+        let cpu = cpu.get();
         let owner = u32::from(cpu) + 1;
 
         let mut word = wait.observe(&self.word);

@@ -25,7 +25,7 @@ pub fn write_ascii(ascii: &[u8]) {
 }
 
 /// The DIAG 8 buffer fits within one DAT page and needs no lock.
-pub(crate) fn write_emergency_ascii(ascii: &[u8]) {
+fn write_emergency_ascii(ascii: &[u8]) {
     let mut command = CommandBuffer([0; MAX_COMMAND_LEN]);
     command.0[..PREFIX.len()].copy_from_slice(PREFIX);
     let payload = &ascii[..ascii.len().min(MAX_RECORD_LEN)];
