@@ -49,8 +49,26 @@ text = "CSS {set}.{number} OP {operation} FAILED {detail}"
 args = [
     { name = "set", ty = "u16", fmt = "dec", description = "Subchannel set." },
     { name = "number", ty = "u16", fmt = "hex", description = "Subchannel number." },
-    { name = "operation", ty = "u8", fmt = "dec", description = "1 lookup, 2 claim, 3 path selection, 4 enable, 5 start, 6 clear, 7 disable, 8 completion, 9 invalid command, 10 cancel, 11 readback, 12 test, 13 start rollback, 14 ending status timeout." },
+    { name = "operation", ty = "u8", fmt = "dec", description = "1 lookup, 2 claim, 3 path selection, 4 enable, 5 start, 6 clear, 7 disable, 8 completion, 9 invalid command, 10 cancel, 11 readback, 12 test, 13 start rollback, 14 ending status timeout, 15 channel report." },
     { name = "detail", ty = "u64", fmt = "hex", description = "Condition code or subchannel status when available." },
 ]
 description = "A CSS control operation or channel program failed."
 solution = "Check the subchannel state, available paths, and reported status before retrying."
+
+[[message]]
+number = 6
+severity = "I"
+status = "active"
+text = "CSS DRAINED {count} CHANNEL REPORT WORDS"
+args = [{ name = "count", ty = "u8", fmt = "dec", description = "Report words removed in this scheduler batch." }]
+description = "The CSS owner consumed a batch of pending channel reports."
+solution = ""
+
+[[message]]
+number = 7
+severity = "C"
+status = "active"
+text = "STCRW RETURNED CC {condition}"
+args = [{ name = "condition", ty = "u8", fmt = "dec", description = "Unexpected instruction condition code." }]
+description = "The channel subsystem returned a condition code outside the defined STCRW results."
+solution = "Check the machine or emulator's STORE CHANNEL REPORT WORD implementation."

@@ -309,3 +309,15 @@ args = [{ name = "cpu", ty = "u16", fmt = "hex", description = "Logical CPU enco
 description = "A queued lock word referenced a CPU that is no longer published online."
 solution = "Stop the affected CPUs and inspect the lock word and CPU lifecycle state."
 
+[[message]]
+number = 66
+severity = "C"
+status = "active"
+text = "MACHINE CHECK CLASS {class} CODE {code}"
+args = [
+    { name = "class", ty = "u8", fmt = "hex", description = "Machine-check disposition." },
+    { name = "code", ty = "u64", fmt = "hex", description = "Machine-check interruption code." },
+]
+description = "The machine-check entry classified the MCIC before entering the terminal path."
+solution = "Use the MCIC class and lowcore crash record to select recovery and fencing procedures."
+

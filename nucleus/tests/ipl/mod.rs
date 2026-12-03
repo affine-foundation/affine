@@ -17,7 +17,10 @@ mod scheduler;
 pub use qspinlock::before_qspinlock_link;
 
 use crate::{
-    hal::zarch::{cpu::{clock, interrupt, inventory::CPUS}, css},
+    hal::zarch::{
+        cpu::{clock, interrupt, inventory::CPUS},
+        css,
+    },
     mm::{boot, dat::Dat, frames::FrameAllocator, region::RootRegions},
     sync::KernelContext,
     sys::logging::{self, log},
@@ -66,6 +69,7 @@ pub fn run(
     roots: &mut RootRegions<'_>,
     staged_root: bool,
 ) {
+    run_suite(Suite::Interrupt, machine_check_classification);
     run_suite(Suite::BootMemory, boot::ipl_tests::run);
     run_suite(Suite::CommandLine, cmdline::run);
     run_suite(Suite::Tod, || {
@@ -101,12 +105,38 @@ pub fn run(
     run_suite(Suite::Retirement, || {
         scheduler::run_retirement(context, frames, dat, roots)
     });
-    run_suite(Suite::ProgramCall, || ipc_benchmark::run(context, frames, dat));
+    run_suite(Suite::ProgramCall, || {
+        ipc_benchmark::run(context, frames, dat)
+    });
 }
 
 pub fn finish() {
     ACTIVE_SUITE.store(0, Ordering::Relaxed);
     log!(AFNSYTS002I, CPUS.count() as u16);
+}
+
+pub fn machine_check_classification() {
+    use affine_abi::crash::MachineCheckDisposition;
+    assert_eq!(
+        MachineCheckDisposition::from_mcic(1 << 54),
+        MachineCheckDisposition::ChannelReport
+    );
+    assert_eq!(
+        MachineCheckDisposition::from_mcic(1 << 55),
+        MachineCheckDisposition::Warning
+    );
+    assert_eq!(
+        MachineCheckDisposition::from_mcic(1 << 58),
+        MachineCheckDisposition::ExternalDamage
+    );
+    assert_eq!(
+        MachineCheckDisposition::from_mcic(1 << 61),
+        MachineCheckDisposition::Recovery
+    );
+    assert_eq!(
+        MachineCheckDisposition::from_mcic(1 << 63),
+        MachineCheckDisposition::Terminal
+    );
 }
 
 pub fn secondary(context: &mut KernelContext<'_>) {

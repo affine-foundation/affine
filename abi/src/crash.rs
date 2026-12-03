@@ -46,6 +46,54 @@ pub struct CrashRecord {
     pub frames: [u64; MAX_FRAMES],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum MachineCheckDisposition {
+    Terminal = 0,
+    ChannelReport = 1,
+    Warning = 2,
+    ExternalDamage = 3,
+    Recovery = 4,
+    Degradation = 5,
+}
+
+impl MachineCheckDisposition {
+    pub const fn from_mcic(mcic: u64) -> Self {
+        const SYSTEM_DAMAGE: u64 = 1 << 63;
+        const PROCESSING_DAMAGE: u64 = 1 << 62;
+        const SYSTEM_RECOVERY: u64 = 1 << 61;
+        const TIMING_DAMAGE: u64 = 1 << 59;
+        const EXTERNAL_DAMAGE: u64 = 1 << 58;
+        const DEGRADATION: u64 = 1 << 56;
+        const WARNING: u64 = 1 << 55;
+        const CHANNEL_REPORT: u64 = 1 << 54;
+        const SERVICE_PROCESSOR: u64 = 1 << 53;
+        const CHANNEL_SUBSYSTEM: u64 = 1 << 52;
+        if mcic
+            & (SYSTEM_DAMAGE
+                | PROCESSING_DAMAGE
+                | TIMING_DAMAGE
+                | SERVICE_PROCESSOR
+                | CHANNEL_SUBSYSTEM)
+            != 0
+        {
+            Self::Terminal
+        } else if mcic & SYSTEM_RECOVERY != 0 {
+            Self::Recovery
+        } else if mcic & EXTERNAL_DAMAGE != 0 {
+            Self::ExternalDamage
+        } else if mcic & DEGRADATION != 0 {
+            Self::Degradation
+        } else if mcic & WARNING != 0 {
+            Self::Warning
+        } else if mcic & CHANNEL_REPORT != 0 {
+            Self::ChannelReport
+        } else {
+            Self::Terminal
+        }
+    }
+}
+
 impl CrashRecord {
     pub const fn new(cause: Cause) -> Self {
         Self {

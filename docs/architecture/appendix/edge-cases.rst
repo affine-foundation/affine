@@ -119,3 +119,11 @@ Each case names the rule it exercises and the behavior to specify and test.
      - The recipient can observe the initial notification. Repeated
        crossings may coalesce and a snapshot returns the current quota
        (SIG-6, POOL-6).
+   * - 30
+     - A channel report names an active DMA transfer.
+     - Resume from a validated checkpoint and drain the reports. Return
+       ``unknown_outcome`` and keep the transfer's pins through late status
+       until the scoped fence succeeds (FLT-7, XFR-3).
+   * - 31
+     - Channel-report MCIC lacks required validity or a restart PSW.
+     - Save the machine-check crash record and enter terminal wait (FLT-7).

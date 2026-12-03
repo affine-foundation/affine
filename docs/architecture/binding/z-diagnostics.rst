@@ -64,6 +64,50 @@ and checks bounds, magic, version and field sizes before printing it.
 ``OSTAILOR +AFFINE`` and ``OSTAILOR -AFFINE`` change crash decoding while
 preserving the current program-interruption trace mask.
 
+Machine-check disposition
+-------------------------
+
+The BSP enables channel-report-pending interruptions at scheduler waits
+and at a supervisor checkpoint before CSS services completions or accepts a
+request. Only a channel-report MCIC with valid PSW, GPR, control register,
+access register, logical storage and timer state can resume from one of
+these known PSWs. The floating-point control register must also be valid.
+The machine-check entry uses the emergency stack and records that reports
+are pending. It restores the saved registers and timers and returns with
+machine checks masked. All other delivered machine checks
+enter the terminal path with the original MCIC.
+
+The BSP drains up to 16 words per scheduler pass using STCRW until
+condition code 1. An unfinished chain persists across passes. While reports
+remain pending, the CSS engine defers completion and fencing work and
+returns ``busy`` to new device requests. Runnable Threads can still execute.
+A subchannel report identifies a route by its subchannel set and number.
+Loss of reports, malformed chains and reports without a qualified
+subchannel scope force reconciliation of all open CSS routes.
+
+An affected active request enters quarantine and completes to its owner
+with ``unknown_outcome``. The route retains the channel program and active
+DMA pins across late status until an authorized reset verifies the fence.
+An affected idle listener is stopped through the existing route teardown.
+The device service chooses whether to reset and rebind. Newly attached
+devices and replacement subchannel identities still require discovery and
+grant reconciliation.
+
+Hercules machine-check diagnostics
+----------------------------------
+
+At the Hercules panel, enable the injector with ``cmdlvl +debug``.
+``mckinject crw <word> [word ...]`` queues hexadecimal channel-report words
+as one batch. The guest receives the architectural notification at the
+scheduler wait or checkpoint, and ``STCRW`` retrieves the words in order.
+
+``mckinject raw <cpu> <mcic> [xdmg] [fsta]`` delivers synthetic evidence
+through the machine-check vector on the specified running z/Architecture
+CPU. All operands are hexadecimal. This mode overrides the interruption
+masks so a test can exercise Affine's terminal handling in other contexts.
+It models interruption delivery and the saved evidence. With
+``OSTAILOR AFFINE``, inspect the crash at the resulting disabled wait.
+
 Hardware debugging
 ------------------
 

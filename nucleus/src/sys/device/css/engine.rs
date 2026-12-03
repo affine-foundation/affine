@@ -13,10 +13,10 @@ use crate::{
     hal::zarch::{
         cpu::{
             clock::{TimingFacilities, TodTicks},
-            inventory::CPUS,
+            interrupt, inventory::CPUS,
             ipi,
         },
-        css::{self, Completion, Listener},
+        css::{self, ChannelReports, Completion, Listener, ReportScope},
     },
     sync::KernelContext,
     sys::{logging::log, signal::SignalRef},
@@ -26,6 +26,7 @@ use affine_abi::{
     object::Rights,
     status::StatusCode,
 };
+use affine_messages::ids;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const NO_DEADLINE: u64 = u64::MAX;
@@ -47,7 +48,9 @@ pub(super) fn request_revocation(context: &KernelContext<'_>, slot: usize) {
 
 pub(in crate::sys::device) fn pending(context: &KernelContext<'_>) -> bool {
     context.cpu().logical_id == CPUS.bsp_id()
-        && (css::ready_routes(context) != 0 || REVOKED.load(Ordering::Acquire) != 0)
+        && (interrupt::channel_report_pending()
+            || css::ready_routes(context) != 0
+            || REVOKED.load(Ordering::Acquire) != 0)
 }
 
 /// Owns the references charged to in-flight hardware requests. The IPL CPU
@@ -57,6 +60,8 @@ pub(in crate::sys::device) struct Engine<'a, 'ipl> {
     listeners: [Option<Listener>; css::ROUTES],
     deadlines: [u64; css::ROUTES],
     next: u64,
+    reports: ChannelReports,
+    reported_routes: u64,
 }
 
 impl<'a, 'ipl> Engine<'a, 'ipl> {
@@ -66,6 +71,8 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
             listeners: [const { None }; css::ROUTES],
             deadlines: [NO_DEADLINE; css::ROUTES],
             next: NO_DEADLINE,
+            reports: ChannelReports::default(),
+            reported_routes: 0,
         }
     }
 
@@ -92,6 +99,10 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
     ) -> Reply {
         if context.cpu().logical_id != CPUS.bsp_id() {
             return Err(StatusCode::UNSUPPORTED);
+        }
+        interrupt::probe_channel_report(context);
+        if interrupt::channel_report_pending() {
+            return Err(StatusCode::BUSY);
         }
         let Authority {
             device,
@@ -321,7 +332,32 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
         if context.cpu().logical_id != CPUS.bsp_id() {
             return;
         }
-        let mut ready = css::ready_routes(context) | REVOKED.swap(0, Ordering::AcqRel);
+        interrupt::probe_channel_report(context);
+        if interrupt::channel_report_pending() {
+            let count = self.reports.drain(|scope| match scope {
+                ReportScope::AllRoutes => self.reported_routes = u64::MAX,
+                ReportScope::Subchannel { set, number } => {
+                    for (slot, device) in self.owners.iter().enumerate() {
+                        if let Some(device) = device {
+                            let info = device.get().css().info;
+                            if info.set == set && info.subchannel == number {
+                                self.reported_routes |= 1 << slot;
+                            }
+                        }
+                    }
+                }
+            });
+            if count != 0 {
+                log!(AFNHLIO006I, count);
+            }
+            // Keep the same hardware owners through the entire drain. A
+            // later report can change how an already queued IRB is handled.
+            if interrupt::channel_report_pending() {
+                return;
+            }
+        }
+        let reported_routes = core::mem::take(&mut self.reported_routes);
+        let mut ready = reported_routes | css::ready_routes(context) | REVOKED.swap(0, Ordering::AcqRel);
         if self.next <= now {
             for (slot, deadline) in self.deadlines.iter().enumerate() {
                 if *deadline <= now {
@@ -331,12 +367,22 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
         }
         while ready != 0 {
             let slot = ready.trailing_zeros() as usize;
+            let reported = reported_routes & (1 << slot) != 0;
             ready &= ready - 1;
             let Some(device) = self.owners[slot].take() else {
                 continue;
             };
             let hardware = device.get().css();
-            if self.service_listener(context, timing, &device, slot) {
+            let close_listener = if reported {
+                self.listeners[slot].is_some()
+                    && hardware.runtime.with(context, |state, _| {
+                        state.listener.as_mut().unwrap().stop();
+                        state.active.is_none()
+                    })
+            } else {
+                self.service_listener(context, timing, &device, slot)
+            };
+            if close_listener {
                 if self.finish_listener(context, &device, slot).is_err() {
                     self.owners[slot] = Some(device);
                 } else {
@@ -362,13 +408,13 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                 }
             }
             let expired = now >= self.deadlines[slot];
-            if !transfer.ready(context)
+            if !reported && !transfer.ready(context)
                 && (stop.is_some() || expired)
                 && let Err(error) = transfer.cancel(context)
             {
                 report(hardware.info, error);
             }
-            if !transfer.ready(context) && !expired {
+            if !reported && !transfer.ready(context) && !expired {
                 let stop_changed = hardware.runtime.with(context, |state, _| {
                     state.active = Some(transfer);
                     state.stop != stop
@@ -379,7 +425,12 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                 }
                 continue;
             }
-            let (result, quarantine, class) = match transfer.finish(context) {
+            let completion = if reported {
+                Err((transfer, css::Error::ChannelReport))
+            } else {
+                transfer.finish(context)
+            };
+            let (result, quarantine, class) = match completion {
                 Ok(Ok(Completion::SenseId { data, length })) => {
                     let class = device_class(&data, length);
                     let high = u64::from_be_bytes(data[..8].try_into().unwrap());

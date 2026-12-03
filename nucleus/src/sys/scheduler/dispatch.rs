@@ -31,7 +31,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 && !context.cpu().wakes.pending()
                 && context.cpu().signal_timers.deadline() == u64::MAX
             {
-                interrupt::wait_for_interrupt();
+                interrupt::wait_for_scheduler_interrupt(context);
             }
         });
     }
@@ -149,7 +149,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 {
                     return Ok(());
                 }
-                TimerInterrupt::wait(context, TodTicks(delay.min(i64::MAX as u64)))
+                TimerInterrupt::wait_scheduler(context, TodTicks(delay.min(i64::MAX as u64)))
                     .map_err(Error::IdleTimer)
             })?;
         }

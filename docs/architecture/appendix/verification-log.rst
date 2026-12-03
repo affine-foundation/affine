@@ -245,3 +245,17 @@ The fixture checks the final outcome, returns the scratch Region and checks
 that the Pool charge returns to its initial value. The IPL and Rust root
 workloads pass on 4 and 256 online CPUs. The 256-CPU CSS stress workload
 also checks driver termination and restart with a DMA transfer outstanding.
+
+Channel-report recovery on Hercules
+-----------------------------------
+
+``cargo xtask test --css-stress --cpus 4`` and the 256-CPU run queue 18
+channel-report words while a 3390 read is outstanding. The reports name
+the same subchannel number in a different set. The nucleus drains 16
+and then 2 words, and the original read completes.
+
+A second, delayed read receives a report for its own subchannel. The
+client observes ``unknown_outcome``, and a console write completes before
+the read's late ending interruption. The test checks that the Region
+cannot split both before and after late status. Reset matches clear
+completion, releases the pin, and a fresh binding can read again.

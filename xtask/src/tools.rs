@@ -2,16 +2,35 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn check_executable(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let pathext = std::env::var_os("PATHEXT")
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+        for ext in pathext.to_string_lossy().split(';').filter(|s| !s.is_empty()) {
+            let mut candidate = path.as_os_str().to_os_string();
+            candidate.push(ext);
+            let candidate_path = PathBuf::from(candidate);
+            if candidate_path.is_file() {
+                return Some(candidate_path);
+            }
+        }
+    }
+    None
+}
+
 pub fn find_in_path(bin: &str) -> Option<PathBuf> {
     let candidate = Path::new(bin);
     if candidate.components().count() > 1 {
-        return candidate.exists().then(|| candidate.to_path_buf());
+        return check_executable(candidate);
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let full = dir.join(bin);
-        if full.is_file() {
-            return Some(full);
+        if let Some(found) = check_executable(&dir.join(bin)) {
+            return Some(found);
         }
     }
     None

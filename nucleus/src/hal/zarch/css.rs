@@ -7,11 +7,13 @@ mod dma;
 mod eckd;
 mod instruction;
 mod program;
+mod reports;
 mod transfer;
 
 pub(crate) use dma::DmaBuffer;
 pub(crate) use eckd::RecordAddress;
 pub(crate) use program::Command;
+pub(crate) use reports::{ChannelReports, ReportScope};
 pub(crate) use transfer::{
     Completion, Error, Input, Listener, Quarantined, QuarantinedConfiguration, ROUTES, ResetError,
     StartError, Transfer, ready_routes,
@@ -112,6 +114,7 @@ pub(crate) fn discover(
     mut visit: impl FnMut(&mut KernelContext<'_>, CssDeviceInfo) -> bool,
 ) -> Result<(), StoreError> {
     let last_set = if enable_multiple_sets() {
+        reports::enable_multiple_sets();
         MAX_SUBCHANNEL_SET
     } else {
         0

@@ -7,7 +7,7 @@ use super::{
     psw::PswMask,
     types::{IPL_STACK_SIZE, MCCK_STACK_SIZE, SF_RETADDR, STACK_FRAME_SIZE, STACK_SIZE},
 };
-use affine_abi::crash::{Cause, CrashRecord, Flags};
+use affine_abi::crash::{Cause, CrashRecord, Flags, MachineCheckDisposition};
 use core::{arch::asm, ops::Range, ptr};
 
 unsafe extern "C" {
@@ -55,6 +55,10 @@ pub(super) fn machine_check(mcic: u64) -> CrashRecord {
         report.flags |= Flags::GPRS;
     }
     report
+}
+
+pub(super) fn machine_check_disposition(mcic: u64) -> MachineCheckDisposition {
+    MachineCheckDisposition::from_mcic(mcic)
 }
 
 pub(crate) fn capture_trace(report: &mut CrashRecord) {

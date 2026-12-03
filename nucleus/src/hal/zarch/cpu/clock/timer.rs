@@ -102,10 +102,24 @@ impl TimerInterrupt {
     /// Wait for an external interruption, with a local relative wakeup
     /// through the CPU timer. The caller rechecks its monotonic deadline.
     pub(crate) fn wait(context: &mut KernelContext<'_>, ticks: TodTicks) -> Result<(), TimerError> {
+        Self::wait_with(context, ticks, |_| {
+            crate::hal::zarch::cpu::interrupt::wait_for_interrupt()
+        })
+    }
+
+    pub(crate) fn wait_scheduler(context: &mut KernelContext<'_>, ticks: TodTicks) -> Result<(), TimerError> {
+        Self::wait_with(context, ticks, crate::hal::zarch::cpu::interrupt::wait_for_scheduler_interrupt)
+    }
+
+    fn wait_with(
+        context: &mut KernelContext<'_>,
+        ticks: TodTicks,
+        wait: impl FnOnce(&KernelContext<'_>),
+    ) -> Result<(), TimerError> {
         irq::with_disabled(|| {
             let cpu = context.cpu();
             Self::CpuTimer.arm_owned(cpu, ticks, TimerOwner::Idle)?;
-            crate::hal::zarch::cpu::interrupt::wait_for_interrupt();
+            wait(context);
             Self::CpuTimer.cancel_local(cpu);
             Ok(())
         })

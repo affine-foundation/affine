@@ -9,11 +9,11 @@ use super::{
 use crate::{NULL, syscall};
 use affine_abi::{
     bootstrap::Manifest,
-    device::{CSS_SENSE_ID, EckdRead, EckdReadRecords},
+    device::{CSS_SENSE_ID, CssDeviceInfo, EckdRead, EckdReadRecords},
     object::{Handle, Rights},
     status::StatusCode,
     syscall::{
-        CAP_DUP, CAP_REVOKE, DEVICE_FENCE, DEVICE_RESET, DEVICE_UNMAP_DMA, MACHINE_INFO,
+        CAP_DUP, CAP_REVOKE, DEVICE_CSS_INFO, DEVICE_FENCE, DEVICE_RESET, DEVICE_UNMAP_DMA, MACHINE_INFO,
         MACHINE_INFO_RESTART_LIMITS, OBJ_CLOSE, POOL_USAGE, SPACE_MAP, SPACE_QUERY, SPACE_UNMAP,
         TRANSFER_QUERY,
     },
@@ -45,6 +45,7 @@ pub(super) fn run(
         device: disk,
         port: eckd::bind_disk(disk, funding, slot + 1)?,
     };
+    let info = io.info()?;
     let console = Console::open(console, funding, slot + 2)?;
     let token = io.bind(region, 3 * page)?;
     let map = |address, offset, rights: Rights| {
@@ -98,7 +99,9 @@ pub(super) fn run(
     for index in 0..pages {
         map(UNMAP_ALIASES + index * page, 0, Rights::READ)?;
     }
-    console.write(format_args!("ROOT TASK CSS TIMEOUT READY"))?;
+    console.write(format_args!(
+        "ROOT TASK CSS TIMEOUT READY {:04X} {:02X}", info.subchannel, info.set
+    ))?;
     wait_without_completion(io.port, 500_000_000)?;
     let ticket = css::read_3390(disk, block(token, 0, 4), LONG_TIMEOUT_NS)?;
     // The fixture delays ending status by 1.25 s. A Port wait can expire
@@ -165,17 +168,7 @@ pub(super) fn run(
     console.write(format_args!("ROOT TASK CSS QUARANTINE VERIFIED"))?;
 
     let retained = charged()?;
-    let deadline = now()? + 1_000_000_000;
-    loop {
-        match reset() {
-            Ok([0, 0, 0]) => break,
-            Err(StatusCode::NOT_QUIESCENT) if now()? < deadline => {
-                wait_without_completion(io.port, 10_000_000)?;
-            }
-            Err(error) => return Err(error),
-            Ok(_) => return Err(StatusCode::INTERNAL_FAILURE),
-        }
-    }
+    io.reset_when_quiescent()?;
     if charged()? + page > retained
         || syscall::call(DEVICE_UNMAP_DMA, disk, [token, 0, 0, 0])
             != Err(StatusCode::INVALID_HANDLE)
@@ -199,8 +192,8 @@ pub(super) fn run(
         return Err(StatusCode::INTERNAL_FAILURE);
     }
     syscall::call(DEVICE_FENCE, disk, [0; 4])?;
-    eckd::merge_regions(extent, region)?;
     console.write(format_args!("ROOT TASK CSS RESET VERIFIED"))?;
+    io.channel_report(&console, extent, region, funding, slot + 4, page)?;
     syscall::call(OBJ_CLOSE, io.port, [0; 4])?;
     console.close()
 }
@@ -211,6 +204,70 @@ struct Disk {
 }
 
 impl Disk {
+    fn info(&self) -> Result<CssDeviceInfo, StatusCode> {
+        CssDeviceInfo::from_words(syscall::call(DEVICE_CSS_INFO, self.device, [0; 4])?)
+            .ok_or(StatusCode::INTERNAL_FAILURE)
+    }
+
+    fn reset_when_quiescent(&self) -> Result<(), StatusCode> {
+        let deadline = now()? + 1_000_000_000;
+        loop {
+            match syscall::call(DEVICE_RESET, self.device, [0; 4]) {
+                Ok([0, 0, 0]) => return Ok(()),
+                Err(StatusCode::NOT_QUIESCENT) if now()? < deadline => {
+                    wait_without_completion(self.port, 10_000_000)?;
+                }
+                Err(error) => return Err(error),
+                Ok(_) => return Err(StatusCode::INTERNAL_FAILURE),
+            }
+        }
+    }
+
+    fn channel_report(
+        &self,
+        console: &Console,
+        extent: Handle,
+        region: Handle,
+        funding: Handle,
+        slot: u64,
+        page: u64,
+    ) -> Result<(), StatusCode> {
+        let disk = self.device;
+        let info = self.info()?;
+        eckd::attach_disk(disk, self.port)?;
+        let binding = self.bind(region, page)?;
+        console.write(format_args!(
+            "ROOT TASK CSS CRW READY {:04X} {:02X}", info.subchannel, info.set
+        ))?;
+        wait_without_completion(self.port, 500_000_000)?;
+        let ticket = css::read_3390(disk, block(binding, 0, 4), LONG_TIMEOUT_NS)?;
+        if eckd::receive(self.port, disk, ticket)? != Err(StatusCode::UNKNOWN_OUTCOME) {
+            return Err(StatusCode::INTERNAL_FAILURE);
+        }
+        let pinned = || -> Result<(), StatusCode> {
+            if eckd::split_region(region, page, slot, funding) != Err(StatusCode::BUSY)
+                || syscall::call(DEVICE_FENCE, disk, [0; 4]) != Err(StatusCode::NOT_QUIESCENT)
+            {
+                return Err(StatusCode::INTERNAL_FAILURE);
+            }
+            Ok(())
+        };
+        pinned()?;
+        console.write(format_args!("ROOT TASK CSS CRW PEER IO VERIFIED"))?;
+        wait_without_completion(self.port, 1_500_000_000)?;
+        pinned()?;
+        console.write(format_args!("ROOT TASK CSS CRW PIN VERIFIED"))?;
+        self.reset_when_quiescent()?;
+        let upper = eckd::split_region(region, page, slot, funding)?;
+        eckd::merge_regions(region, upper)?;
+        eckd::attach_disk(disk, self.port)?;
+        let binding = self.bind(region, page)?;
+        self.check_read(self.read(binding, 0)?, BLOCK as u64)?;
+        syscall::call(DEVICE_FENCE, disk, [0; 4])?;
+        eckd::merge_regions(extent, region)?;
+        console.write(format_args!("ROOT TASK CSS CRW RESET VERIFIED"))
+    }
+
     fn bind(&self, region: Handle, length: u64) -> Result<u64, StatusCode> {
         css::map_from_device(self.device, region, 0, length)
     }

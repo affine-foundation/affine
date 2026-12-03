@@ -16,7 +16,8 @@ pub(in crate::hal::zarch) use dispatch::{DispatchResult, RegistrationError, regi
 pub(in crate::hal::zarch) use entry::hal_early_setup;
 pub(super) use entry::{InterruptFrame, install};
 pub(crate) use io::IoInterruption;
-pub(crate) use wait::{wait_for_external_call, wait_for_interrupt};
+pub(crate) use machine::{channel_report_pending, channel_reports_drained, probe_channel_report};
+pub(crate) use wait::{wait_for_external_call, wait_for_interrupt, wait_for_scheduler_interrupt};
 
 #[cfg(feature = "ipl-tests")]
 pub use program::{ipl_tests, ipl_user};

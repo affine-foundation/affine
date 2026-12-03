@@ -68,8 +68,10 @@ I/O outstanding on 256 CPUs. See :doc:`verification-log` for run details.
    storage-protection, interruption and CSS fencing qualification when an
    IBM Z target is available.
 3. Complete the verified boot chain and machine-check qualification. ZXFL
-   must authenticate the nucleus. The nucleus has a terminal machine-check
-   path. Recovery requires proving which interruption states can resume.
+   must authenticate the nucleus. Channel-report recovery resumes only
+   validated scheduler checkpoints. Other delivered machine checks retain
+   the terminal path. Physical device replacement still requires discovery
+   and grant reconciliation.
 
 Native zPCI and QDIO require target-specific DMA and teardown qualification.
 User-registered PC-ss gates require the authority and lifecycle checks below.

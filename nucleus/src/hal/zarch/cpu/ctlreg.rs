@@ -461,11 +461,11 @@ pub fn init(facilities: &facility::FacilityList) {
     unsafe { cr6.write() };
 
     let mut cr14 = unsafe { Cr14::read() };
-    cr14.set_channel_report_pending_subclass_mask(true);
-    cr14.set_recovery_subclass_mask(true);
-    cr14.set_degradation_subclass_mask(true);
-    cr14.set_external_damage_subclass_mask(true);
-    cr14.set_warning_subclass_mask(true);
+    cr14.set_channel_report_pending_subclass_mask(false);
+    cr14.set_recovery_subclass_mask(false);
+    cr14.set_degradation_subclass_mask(false);
+    cr14.set_external_damage_subclass_mask(false);
+    cr14.set_warning_subclass_mask(false);
     unsafe { cr14.write() };
 }
 

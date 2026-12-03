@@ -2,11 +2,15 @@ use anyhow::{Context, Result, ensure};
 use std::{io::Write, process::ChildStdin};
 
 const BENCH_READY: &str = "/ROOT TASK CSS BENCH READY";
-const TIMEOUT_READY: &str = "/ROOT TASK CSS TIMEOUT READY";
+const TIMEOUT_READY: &str = "/ROOT TASK CSS TIMEOUT READY ";
 const UNMAP_DURING_DMA_VERIFIED: &str = "/ROOT TASK CSS UNMAP DURING DMA VERIFIED";
 const LONG_TIMEOUT_VERIFIED: &str = "/ROOT TASK CSS LONG TIMEOUT VERIFIED";
 const QUARANTINE_VERIFIED: &str = "/ROOT TASK CSS QUARANTINE VERIFIED";
 const RESET_VERIFIED: &str = "/ROOT TASK CSS RESET VERIFIED";
+const CRW_READY: &str = "/ROOT TASK CSS CRW READY ";
+const CRW_PEER_IO_VERIFIED: &str = "/ROOT TASK CSS CRW PEER IO VERIFIED";
+const CRW_PIN_VERIFIED: &str = "/ROOT TASK CSS CRW PIN VERIFIED";
+const CRW_RESET_VERIFIED: &str = "/ROOT TASK CSS CRW RESET VERIFIED";
 const CRASH_READY: &str = "/ROOT TASK DASD DRIVER CRASH READY";
 const DRIVER_KILLED: &str = "/ROOT TASK DASD DRIVER KILLED";
 const DRIVER_REVOKED: &str = "/ROOT TASK DASD DRIVER GRANT REVOKED";
@@ -22,7 +26,11 @@ pub(super) enum Stress {
     Preparing,
     Benchmarking,
     Delaying,
+    LongReadReported,
     Recovering,
+    ReportReadDelayed,
+    ReportDelivered,
+    ReportRecovered,
     DriverDelaying,
     DriverRestarting,
 }
@@ -34,11 +42,20 @@ impl Stress {
                 writeln!(input, "t-0110")?;
                 *self = Self::Benchmarking;
             }
-            Self::Benchmarking if console.lines().any(|line| line.ends_with(TIMEOUT_READY)) => {
+            Self::Benchmarking if console.contains(TIMEOUT_READY) => {
                 writeln!(input, "t+0110 (06)\niodelay {IO_DELAY_US}\niodelay")?;
                 *self = Self::Delaying;
             }
             Self::Delaying
+                if let Some(read) = after_marker(console, TIMEOUT_READY)
+                    && read_started(read) =>
+            {
+                let (number, set) = report_address(read)?;
+                let unrelated = report_chain(number, (set + 1) % 4).repeat(9);
+                writeln!(input, "cmdlvl +debug\nmckinject crw{unrelated}")?;
+                *self = Self::LongReadReported;
+            }
+            Self::LongReadReported
                 if console.split_once(TIMEOUT_READY).is_some_and(|(_, tail)| {
                     tail.lines()
                         .any(|line| line.contains("AFNHLIO005E") && line.contains(" OP 14 FAILED "))
@@ -49,7 +66,23 @@ impl Stress {
                 writeln!(input, "iodelay 0")?;
                 *self = Self::Recovering;
             }
-            Self::Recovering if console.lines().any(|line| line.ends_with(CRASH_READY)) => {
+            Self::Recovering if console.contains(CRW_READY) => {
+                writeln!(input, "iodelay {IO_DELAY_US}")?;
+                *self = Self::ReportReadDelayed;
+            }
+            Self::ReportReadDelayed => {
+                if let Some(read) = after_marker(console, CRW_READY)
+                    && read_started(read)
+                {
+                    let (number, set) = report_address(read)?;
+                    writeln!(input, "mckinject crw{}\niodelay 0", report_chain(number, set))?;
+                    *self = Self::ReportDelivered;
+                }
+            }
+            Self::ReportDelivered if console.contains(CRW_RESET_VERIFIED) => {
+                *self = Self::ReportRecovered;
+            }
+            Self::ReportRecovered if console.lines().any(|line| line.ends_with(CRASH_READY)) => {
                 writeln!(input, "iodelay {IO_DELAY_US}\niodelay")?;
                 *self = Self::DriverDelaying;
             }
@@ -106,6 +139,12 @@ impl Stress {
             long.lines()
                 .any(|line| line.ends_with(UNMAP_DURING_DMA_VERIFIED)),
             "guest did not finish range unmap with the delayed read outstanding"
+        );
+        ensure!(
+            long.contains("AFNHLIO006I CSS DRAINED 16 CHANNEL REPORT WORDS")
+                && long.contains("AFNHLIO006I CSS DRAINED 2 CHANNEL REPORT WORDS")
+                && !long.contains(" OP 15 FAILED "),
+            "the active transfer did not survive the unrelated channel reports"
         );
         ensure!(
             long.lines()
@@ -167,6 +206,32 @@ impl Stress {
             "Hercules did not deliver matching clear status"
         );
         self.verify_driver_crash(console)?;
+        let report = after_marker(console, CRW_READY).context("missing channel report test")?;
+        let (during, fenced) = report
+            .split_once(CRW_PIN_VERIFIED)
+            .context("missing CRW pin verification")?;
+        let (fencing, _) = fenced
+            .split_once(CRW_RESET_VERIFIED)
+            .context("missing CRW reset verification")?;
+        let (before_peer, after_peer) = during
+            .split_once(CRW_PEER_IO_VERIFIED)
+            .context("unrelated console I/O failed during CRW recovery")?;
+        let parameter = before_peer.lines().find_map(|line| {
+            line.split_once("0:0110 CHAN: ORB: IntP:")?.1.split_ascii_whitespace().next()
+        }).context("missing active CRW transfer")?;
+        let ending = |line: &str| {
+            line.contains("I/O interrupt code ") && line.contains(&format!(" parm {parameter} "))
+        };
+        ensure!(
+            before_peer.contains("AFNHLIO006I CSS DRAINED 2 CHANNEL REPORT WORDS")
+                && before_peer.contains(" OP 15 FAILED ")
+                && !before_peer.lines().any(ending)
+                && after_peer.lines().any(ending)
+                && !during.contains(CLEAR)
+                && fencing.contains(CLEAR_COMPLETE),
+            "CRW quarantine, unrelated I/O, late status or fencing occurred out of order"
+        );
+        println!("Channel reports drained in bounded batches. Unrelated I/O continued, and the affected DMA stayed pinned through late status until reset.");
         println!("3390 cached 4096-byte reads, median batch mean over 576 operations per path");
         let mib_per_second = |ns: u64| 1_000_000_000_f64 / (256.0 * ns as f64);
         println!(
@@ -252,6 +317,29 @@ impl Stress {
         );
         Ok(())
     }
+}
+
+fn after_marker<'a>(console: &'a str, marker: &str) -> Option<&'a str> {
+    console.split_once(marker).map(|(_, tail)| tail)
+}
+
+fn read_started(console: &str) -> bool {
+    console
+        .lines()
+        .any(|line| line.contains("0:0110 CHAN: idaw ") && line.contains(", len 1000=>"))
+}
+
+fn report_address(tail: &str) -> Result<(u16, u8)> {
+    let mut address = tail.split_ascii_whitespace();
+    let number = u16::from_str_radix(address.next().context("missing subchannel")?, 16)?;
+    let set = u8::from_str_radix(address.next().context("missing subchannel set")?, 16)?;
+    ensure!(set < 4, "invalid subchannel set");
+    Ok((number, set))
+}
+
+fn report_chain(number: u16, set: u8) -> String {
+    let extension = u16::from(set) << 4;
+    format!(" 1384{number:04X} 0384{extension:04X}")
 }
 
 fn timings(output: &str, first: &str, second: &str) -> Result<(u64, u64)> {

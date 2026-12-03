@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     hal::zarch::cpu::{
-        ctlreg::Cr6,
+        ctlreg::{Cr6, Cr14},
         interrupt::{self, DispatchResult, IoInterruption, IrqContext, RegistrationError},
         inventory::CPUS,
         irq,
@@ -49,6 +49,7 @@ pub(crate) enum Error {
     Disable(u8),
     DeviceStatus(u64),
     Timeout,
+    ChannelReport,
 }
 
 impl Error {
@@ -69,6 +70,7 @@ impl Error {
             Self::Test(cc) => (12, u64::from(cc)),
             Self::Rollback(cc) => (13, u64::from(cc)),
             Self::Timeout => (14, 0),
+            Self::ChannelReport => (15, 0),
             Self::DeviceStatus(status) => (8, status),
         };
         ids::AFNHLIO005E(u16::from(device.set), device.subchannel, operation, detail)
@@ -178,6 +180,9 @@ pub(super) fn initialize(context: &mut KernelContext<'_>) -> Result<(), Registra
         let mut cr6 = unsafe { Cr6::read() };
         cr6.set_io_interruption_ssm(cr6.io_interruption_ssm() | (0x80 >> SUBCLASS));
         unsafe { cr6.write() };
+        let mut cr14 = unsafe { Cr14::read() };
+        cr14.set_channel_report_pending_subclass_mask(true);
+        unsafe { cr14.write() };
         Ok(())
     })
 }

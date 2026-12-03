@@ -48,8 +48,33 @@
     interrupt_entry io_entry,{irq_gprs},{io_old_psw},{irq_stack},{io}
     interrupt_entry svc_entry,{irq_gprs},{svc_old_psw},{irq_stack},{svc}
 
-    // Machine check has separate validity and register-save rules. The
-    // terminal handlers consume evidence and never reload an old PSW.
+    .globl machine_check_entry
+    .type machine_check_entry,@function
+machine_check_entry:
+    lg      %r15,{emergency_stack}
+    aghi    %r15,-{frame}
+    xc      0(8,%r15),0(%r15)
+    brasl   %r14,{machine_check}
+    // Return is permitted only after the Rust handler validated the MCIC
+    // and saved PSW. The architectural save areas own the old registers.
+    lctlg   %c0,%c15,{mcck_control_regs}
+    ptlb
+    palb
+    lay     %r1,{mcck_access_regs}
+    lam     %a0,%a15,0(%r1)
+    lay     %r1,{mcck_fpc}
+    lfpc    0(%r1)
+    lay     %r1,{mcck_cpu_timer}
+    spt     0(%r1)
+    // The save area holds the comparator's 56 bits right-aligned.
+    lg      %r0,{mcck_comparator}
+    sllg    %r0,%r0,8
+    stg     %r0,0(%r15)
+    sckc    0(%r15)
+    lmg     %r0,%r15,{mcck_gprs}
+    lpswe   {mcck_return_psw}
+    .size machine_check_entry,.-machine_check_entry
+
     .macro terminal_entry name, handler
     .globl \name
     .type \name,@function
@@ -61,7 +86,6 @@
     .size \name,.-\name
     .endm
 
-    terminal_entry machine_check_entry,{machine_check}
     terminal_entry unexpected_restart_entry,{unexpected_restart}
 
     .globl interrupt_wait
@@ -70,6 +94,18 @@ interrupt_wait:
     .globl interrupt_wait_return
 interrupt_wait_return:
     br      %r14
+
+    .globl channel_report_probe
+    .type channel_report_probe,@function
+channel_report_probe:
+    lpswe   0(%r2)
+    .globl channel_report_probe_return
+channel_report_probe_return:
+    lpswe   {psw_size}(%r2)
+    .globl channel_report_probe_done
+channel_report_probe_done:
+    br      %r14
+    .size channel_report_probe,.-channel_report_probe
 
     .section .bss,"aw",@nobits
     .balign 16
