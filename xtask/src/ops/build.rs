@@ -8,6 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub(super) const DEFAULT_DEMO_DEVICES: [u16; 2] = [0x001F, 0x0110];
+
 pub struct BuildOutputs {
     pub nucleus_bin: Option<PathBuf>,
     pub loader00: Option<PathBuf>,
@@ -44,7 +46,7 @@ pub fn run(paths: &Paths, args: &BuildArgs) -> Result<BuildOutputs> {
     }
 
     if matches!(args.only, BuildTarget::Demo) {
-        let image = build_demo(paths, false, [0x001F, 0x0110])?;
+        let image = build_demo(paths, false, DEFAULT_DEMO_DEVICES)?;
         eprintln!("Demo binary at {}", image.display());
     }
 
@@ -104,6 +106,35 @@ pub fn build_ipl_tests(paths: &Paths) -> Result<PathBuf> {
 }
 
 pub(super) fn build_demo(paths: &Paths, recovery_test: bool, devices: [u16; 2]) -> Result<PathBuf> {
+    let storage = build_rust_binary(
+        &paths.repo_root.join("user/init"),
+        "affine-dasd",
+        true,
+        None,
+        None,
+        &[],
+    )?;
+    let feature = recovery_test.then_some("recovery-test");
+    with_demo_environment(
+        paths,
+        devices,
+        feature,
+        None,
+        &storage,
+        |directory, environment| {
+            build_rust_binary(directory, "affine-demo", true, feature, None, environment)
+        },
+    )
+}
+
+pub(super) fn with_demo_environment<T>(
+    paths: &Paths,
+    devices: [u16; 2],
+    feature: Option<&str>,
+    target: Option<&Path>,
+    storage: &Path,
+    run: impl FnOnce(&Path, &[(&str, &Path)]) -> Result<T>,
+) -> Result<T> {
     let metadata = tempfile::tempdir()?;
     let profile = metadata.path().join("devices");
     let [console, disk] = devices.map(u16::to_be_bytes);
@@ -118,39 +149,29 @@ pub(super) fn build_demo(paths: &Paths, recovery_test: bool, devices: [u16; 2]) 
         .context("the kernel package has no version")?;
     ensure!(
         version.len() <= 20
-            && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte)),
+            && version
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte)),
         "the kernel package version does not fit the demo label"
     );
     let kernel_version = metadata.path().join("kernel-version");
     fs::write(&kernel_version, version)?;
 
     let directory = paths.repo_root.join("user/demo");
-    let feature = recovery_test.then_some("recovery-test");
     let terminal = build_rust_binary(
         &directory,
         "affine-terminal",
         true,
         feature,
-        None,
+        target,
         &[("AFFINE_DEMO_KERNEL_VERSION", &kernel_version)],
     )?;
-    let storage = build_rust_binary(
-        &paths.repo_root.join("user/init"),
-        "affine-dasd",
-        true,
-        None,
-        None,
-        &[],
-    )?;
-    build_rust_binary(
+    run(
         &directory,
-        "affine-demo",
-        true,
-        feature,
-        None,
         &[
             ("AFFINE_TERMINAL_IMAGE", &terminal),
-            ("AFFINE_DASD_IMAGE", &storage),
+            ("AFFINE_DASD_IMAGE", storage),
+            ("AFFINE_DEMO_KERNEL_VERSION", &kernel_version),
             ("AFFINE_DEMO_DEVICES", &profile),
         ],
     )

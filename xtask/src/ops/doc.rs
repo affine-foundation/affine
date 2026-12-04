@@ -1,4 +1,4 @@
-use super::build::build_rust_binary;
+use super::build::{DEFAULT_DEMO_DEVICES, build_rust_binary, with_demo_environment};
 use crate::{
     cli::{DocArgs, DocComponent},
     config::UserConfig,
@@ -169,13 +169,19 @@ fn user_docs(paths: &Paths, target: &Path, index: &mut String) -> Result<()> {
     }
     let demo = paths.repo_root.join("user/demo");
     if demo.join("Cargo.toml").is_file() {
-        let terminal = build_rust_binary(&demo, "affine-terminal", true, None, Some(target), &[])?;
-        rustdoc(
+        with_demo_environment(
             paths,
-            target,
-            "user/demo",
-            true,
-            &[("AFFINE_TERMINAL_IMAGE", &terminal)],
+            DEFAULT_DEMO_DEVICES,
+            None,
+            Some(target),
+            &dasd,
+            |_, environment| {
+                // The helper library and supervisor binary share a crate name.
+                run_checked(
+                    rustdoc_command(paths, target, "user/demo", true, environment).arg("--bins"),
+                    "document the 3270 demo binaries",
+                )
+            },
         )?;
         link(index, "api/s390x/affine_demo/index.html", "3270 supervisor");
         link(
@@ -194,6 +200,19 @@ fn rustdoc(
     zarch: bool,
     environment: &[(&str, &Path)],
 ) -> Result<()> {
+    run_checked(
+        &mut rustdoc_command(paths, target, component, zarch, environment),
+        &format!("document {component}"),
+    )
+}
+
+fn rustdoc_command(
+    paths: &Paths,
+    target: &Path,
+    component: &str,
+    zarch: bool,
+    environment: &[(&str, &Path)],
+) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(paths.repo_root.join(component))
         .args([
@@ -207,7 +226,7 @@ fn rustdoc(
     if zarch {
         cmd.args(["--target", ZARCH]);
     }
-    run_checked(&mut cmd, &format!("document {component}"))
+    cmd
 }
 
 fn link(index: &mut String, path: &str, title: &str) {
