@@ -3,7 +3,8 @@
 #![no_std]
 #![no_main]
 
-mod control;
+mod menu;
+mod operator;
 mod panels;
 mod protocol;
 mod terminal;
@@ -14,28 +15,25 @@ use affine_abi::{
     status::StatusCode,
     syscall::PORT_SEND,
 };
+use affine_demo::{
+    control::{self, now},
+    evidence::{self, Samples},
+};
 use affine_zx::syscall;
-use control::now;
 use core::panic::PanicInfo;
-use panels::{Panel, View};
+use operator::{Action, Page};
+use panels::{Notice, View};
 use terminal::Terminal;
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.entry")]
-extern "C" fn _start(
-    device: u64,
-    completion: u64,
-    supervisor: u64,
-    generation: u64,
-    previous: u64,
-) -> ! {
+extern "C" fn _start(device: u64, completion: u64, supervisor: u64, storage: u64, _: u64) -> ! {
     let result = Terminal::open(Handle::from_raw(device), Handle::from_raw(completion)).and_then(
         |terminal| {
             interact(
                 &terminal,
                 Handle::from_raw(supervisor),
-                generation,
-                previous,
+                Handle::from_raw(storage),
             )
         },
     );
@@ -47,20 +45,15 @@ fn panic(_: &PanicInfo<'_>) -> ! {
     syscall::exit(u64::from(StatusCode::INTERNAL_FAILURE.raw()))
 }
 
-fn interact(
-    terminal: &Terminal,
-    supervisor: Handle,
-    generation: u64,
-    previous: u64,
-) -> Result<(), StatusCode> {
-    let mut view = View::new(generation, previous);
-    view.draw(terminal)?;
+fn interact(terminal: &Terminal, supervisor: Handle, storage: Handle) -> Result<(), StatusCode> {
+    let mut view = View::open(supervisor)?;
+    view.draw(terminal, supervisor)?;
     let mut input = [0; CSS_3270_MAX];
     loop {
         let events = terminal.wait_events()?;
         if events & CSS_STATUS_ATTENTION == 0 {
             if events & CSS_STATUS_DEVICE_END != 0 {
-                view.draw(terminal)?;
+                view.draw(terminal, supervisor)?;
             }
             continue;
         }
@@ -68,38 +61,118 @@ fn interact(
             Err(StatusCode::DEVICE_ERROR) => continue,
             result => result?,
         };
-        view.notice = b"";
-        match read.split_first() {
-            Some((0xF1, _)) => view.panel = Panel::Home,
-            Some((0xF2, _)) => view.panel = Panel::System,
-            Some((0xF3, _)) => return View::goodbye(terminal),
-            Some((0xF4, _)) => view.panel = Panel::Color,
-            Some((0x7D, record)) => match command(record) {
-                Command::Quit => return View::goodbye(terminal),
-                Command::Info => view.panel = Panel::System,
-                Command::Color => view.panel = Panel::Color,
-                Command::Restart => {
-                    report(supervisor, control::RESTART, 0)?;
-                    loop {
-                        terminal.wait_events()?;
-                    }
+        let action = operator::input(read, view.page, view.menu);
+        view.notice = Notice::message(b"");
+        match action {
+            Action::OpenMenu(menu) => view.menu = Some(menu),
+            Action::CloseMenu => view.menu = None,
+            Action::UnassignedKey => {
+                view.notice = Notice::message(b"KEY NOT ASSIGNED. PRESS PF10 FOR MENUS.")
+            }
+            Action::InvalidCommand => {
+                view.notice = Notice::message(b"COMMAND NOT RECOGNIZED. TYPE HELP.")
+            }
+            action => {
+                view.menu = None;
+                if execute(action, &mut view, terminal, supervisor, storage)? {
+                    return View::goodbye(terminal);
                 }
-                #[cfg(feature = "recovery-test")]
-                Command::Probe => {
-                    let started = terminal.probe()?;
-                    report(supervisor, control::PROBE, started)?;
-                    loop {
-                        terminal.wait_events()?;
-                    }
-                }
-                Command::Next => view.panel = view.panel.next(),
-                Command::Unknown => view.notice = b"UNKNOWN COMMAND. TRY INFO, COLOR, OR RESTART.",
-            },
-            Some((0x6D, _)) => {} // CLEAR requests a fresh screen.
-            _ => view.notice = b"KEY NOT ASSIGNED. USE THE MENU ABOVE.",
+            }
         }
-        view.draw(terminal)?;
+        view.draw(terminal, supervisor)?;
     }
+}
+
+fn execute(
+    action: Action,
+    view: &mut View,
+    terminal: &Terminal,
+    supervisor: Handle,
+    storage: Handle,
+) -> Result<bool, StatusCode> {
+    match action {
+        Action::Show(page) => view.page = page,
+        Action::Next => view.scroll(true),
+        Action::Previous => view.scroll(false),
+        Action::Refresh => {}
+        Action::Exit => return Ok(true),
+        Action::ReadLabel => {
+            view.page = Page::Storage;
+            view.notice = Notice::result(
+                evidence::action(supervisor, evidence::READ),
+                b"RECORD READ AND VERIFIED.",
+                b"READ FAILED. NO VALID LABEL RETURNED.",
+            );
+        }
+        Action::TestAccess => {
+            view.page = Page::Capabilities;
+            view.notice = Notice::result(
+                evidence::action(supervisor, evidence::DENY),
+                b"KERNEL DENIED THE READ OF TRACK 1.",
+                b"COULD NOT VERIFY OUT OF RANGE DENIAL.",
+            );
+        }
+        Action::RestartDriver => {
+            view.page = Page::Recovery;
+            view.notice = Notice::result(
+                evidence::action(supervisor, evidence::FAILOVER),
+                b"DISK DRIVER REPLACED. VOLUME LABEL VERIFIED.",
+                b"DISK DRIVER RESTART FAILED.",
+            );
+        }
+        Action::InjectFailure => {
+            view.page = Page::Recovery;
+            view.notice = Notice::message(b"STARTING READ AND CHECKING DMA DURING DRIVER EXIT.");
+            view.draw(terminal, supervisor)?;
+            let result = interrupt_storage(supervisor, storage);
+            view.notice = match result {
+                Err(StatusCode::TIMED_OUT | StatusCode::WOULD_BLOCK) => {
+                    Notice::message(b"NO DMA PIN OBSERVED. ARM HERCULES IODELAY AND RETRY.")
+                }
+                result => Notice::result(
+                    result,
+                    b"IN-FLIGHT CALL LOST. REPLACEMENT READ VERIFIED.",
+                    b"IN-FLIGHT RECOVERY FAILED.",
+                ),
+            };
+        }
+        Action::Benchmark => {
+            view.page = Page::Performance;
+            view.notice = Notice::message(b"MEASURING PORT ROUND TRIPS AND CHANNEL READS.");
+            view.draw(terminal, supervisor)?;
+            view.notice = Notice::result(
+                benchmark(supervisor).map(|samples| view.port_samples = Some(samples)),
+                b"LATENCY SAMPLES CAPTURED ON THIS RUN.",
+                b"BENCHMARK FAILED.",
+            );
+        }
+        Action::RestartConsole => {
+            report(supervisor, control::RESTART, 0)?;
+            loop {
+                terminal.wait_events()?;
+            }
+        }
+        #[cfg(feature = "recovery-test")]
+        Action::ProbeConsole => {
+            report(supervisor, control::PROBE, terminal.probe()?)?;
+            loop {
+                terminal.wait_events()?;
+            }
+        }
+        _ => return Err(StatusCode::INTERNAL_FAILURE),
+    }
+    Ok(false)
+}
+
+fn benchmark(supervisor: Handle) -> Result<Samples, StatusCode> {
+    let samples = Samples::measure(|| {
+        if evidence::request(supervisor, evidence::ECHO, 0xAFF1)? != [0xAFF1, 0, 0] {
+            return Err(StatusCode::INTERNAL_FAILURE);
+        }
+        Ok(())
+    })?;
+    evidence::action(supervisor, evidence::BENCH)?;
+    Ok(samples)
 }
 
 fn report(supervisor: Handle, operation: u64, detail: u64) -> Result<(), StatusCode> {
@@ -111,49 +184,14 @@ fn report(supervisor: Handle, operation: u64, detail: u64) -> Result<(), StatusC
     Ok(())
 }
 
-enum Command {
-    Next,
-    Info,
-    Color,
-    Restart,
-    Quit,
-    #[cfg(feature = "recovery-test")]
-    Probe,
-    Unknown,
-}
-
-fn command(record: &[u8]) -> Command {
-    let field = match record {
-        [] | [_, _] => return Command::Next,
-        [_, _, 0x11, _, _, field @ ..] => field,
-        _ => return Command::Unknown,
-    };
-    let mut command = [0; 12];
-    let mut length = 0;
-    for byte in field.iter().copied() {
-        command[length] = match byte {
-            0xC1..=0xC9 => b'A' + (byte - 0xC1),
-            0xD1..=0xD9 => b'J' + (byte - 0xD1),
-            0xE2..=0xE9 => b'S' + (byte - 0xE2),
-            0x81..=0x89 => b'A' + (byte - 0x81),
-            0x91..=0x99 => b'J' + (byte - 0x91),
-            0xA2..=0xA9 => b'S' + (byte - 0xA2),
-            0 | 0x40 => b' ',
-            _ => return Command::Unknown,
-        };
-        length += 1;
-        if length == command.len() {
-            break;
-        }
-    }
-    match command[..length].trim_ascii_end() {
-        b"" => Command::Next,
-        b"INFO" => Command::Info,
-        b"COLOR" => Command::Color,
-        b"RESTART" => Command::Restart,
-        b"QUIT" => Command::Quit,
-        #[cfg(feature = "recovery-test")]
-        b"PROBE" => Command::Probe,
-        _ => Command::Unknown,
+fn interrupt_storage(supervisor: Handle, storage: Handle) -> Result<(), StatusCode> {
+    evidence::action(supervisor, evidence::ARM_FAULT)?;
+    let result =
+        evidence::LABEL_READ.call(storage, now()?.saturating_add(evidence::ACTION_TIMEOUT_NS));
+    evidence::action(supervisor, evidence::FAULT_RESULT)?;
+    if result == Err(StatusCode::SERVER_GONE) {
+        Ok(())
+    } else {
+        Err(StatusCode::INTERNAL_FAILURE)
     }
 }

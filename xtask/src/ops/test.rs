@@ -114,7 +114,7 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
             signature: None,
         }),
     )?;
-    stage_dasd_fixture(&cfg, &test_dir, &config)?;
+    stage_dasd_fixture(&cfg, &test_dir, true)?;
     let mut stress = args.css_stress.then(css::Stress::default);
     run_ipl(&cfg, &test_dir, timeout, |console, input| {
         if let Some(stress) = &mut stress {
@@ -134,7 +134,18 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
     Ok(())
 }
 
-fn stage_dasd_fixture(cfg: &UserConfig, test_dir: &Path, config: &str) -> Result<()> {
+pub(super) fn stage_dasd_fixture(cfg: &UserConfig, test_dir: &Path, trace: bool) -> Result<()> {
+    stage_dasd_at(cfg, test_dir, 0x0110, trace)
+}
+
+pub(super) fn stage_dasd_at(
+    cfg: &UserConfig,
+    test_dir: &Path,
+    device: u16,
+    trace: bool,
+) -> Result<()> {
+    let config_path = test_dir.join("hercules.cnf");
+    let config = fs::read_to_string(&config_path)?;
     let fixture = test_dir.join(DASD_FIXTURE);
     if fixture.exists() {
         fs::remove_file(&fixture)?;
@@ -160,14 +171,15 @@ fn stage_dasd_fixture(cfg: &UserConfig, test_dir: &Path, config: &str) -> Result
             .next()
             .is_some_and(|key| key.eq_ignore_ascii_case("IPL"))
         {
-            fixture_config.push_str(&format!(
-                "0110 3390 {DASD_FIXTURE} cu=2107 ro\nt+0110 (06)\n"
-            ));
+            fixture_config.push_str(&format!("{device:04X} 3390 {DASD_FIXTURE} cu=2107 ro\n"));
+            if trace {
+                fixture_config.push_str(&format!("t+{device:04X} (06)\n"));
+            }
         }
         fixture_config.push_str(line);
         fixture_config.push('\n');
     }
-    fs::write(test_dir.join("hercules.cnf"), fixture_config)?;
+    fs::write(config_path, fixture_config)?;
     Ok(())
 }
 

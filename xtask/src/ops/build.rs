@@ -3,7 +3,8 @@ use crate::cmake::generate_zxfl_cmake;
 use crate::config::UserConfig;
 use crate::paths::Paths;
 use crate::tools::run_checked;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -43,7 +44,7 @@ pub fn run(paths: &Paths, args: &BuildArgs) -> Result<BuildOutputs> {
     }
 
     if matches!(args.only, BuildTarget::Demo) {
-        let image = build_demo(paths, false)?;
+        let image = build_demo(paths, false, [0x001F, 0x0110])?;
         eprintln!("Demo binary at {}", image.display());
     }
 
@@ -102,17 +103,56 @@ pub fn build_ipl_tests(paths: &Paths) -> Result<PathBuf> {
     )
 }
 
-pub fn build_demo(paths: &Paths, recovery_test: bool) -> Result<PathBuf> {
+pub(super) fn build_demo(paths: &Paths, recovery_test: bool, devices: [u16; 2]) -> Result<PathBuf> {
+    let metadata = tempfile::tempdir()?;
+    let profile = metadata.path().join("devices");
+    let [console, disk] = devices.map(u16::to_be_bytes);
+    fs::write(&profile, [console[0], console[1], disk[0], disk[1]])?;
+
+    let manifest_path = paths.nucleus_dir.join("Cargo.toml");
+    let manifest = fs::read_to_string(&manifest_path)?.parse::<toml::Table>()?;
+    let version = manifest
+        .get("package")
+        .and_then(|package| package.get("version"))
+        .and_then(toml::Value::as_str)
+        .context("the kernel package has no version")?;
+    ensure!(
+        version.len() <= 20
+            && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte)),
+        "the kernel package version does not fit the demo label"
+    );
+    let kernel_version = metadata.path().join("kernel-version");
+    fs::write(&kernel_version, version)?;
+
     let directory = paths.repo_root.join("user/demo");
     let feature = recovery_test.then_some("recovery-test");
-    let terminal = build_rust_binary(&directory, "affine-terminal", true, feature, None, &[])?;
+    let terminal = build_rust_binary(
+        &directory,
+        "affine-terminal",
+        true,
+        feature,
+        None,
+        &[("AFFINE_DEMO_KERNEL_VERSION", &kernel_version)],
+    )?;
+    let storage = build_rust_binary(
+        &paths.repo_root.join("user/init"),
+        "affine-dasd",
+        true,
+        None,
+        None,
+        &[],
+    )?;
     build_rust_binary(
         &directory,
         "affine-demo",
         true,
         feature,
         None,
-        &[("AFFINE_TERMINAL_IMAGE", &terminal)],
+        &[
+            ("AFFINE_TERMINAL_IMAGE", &terminal),
+            ("AFFINE_DASD_IMAGE", &storage),
+            ("AFFINE_DEMO_DEVICES", &profile),
+        ],
     )
 }
 

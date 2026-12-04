@@ -11,4 +11,7 @@ fn main() {
         println!("cargo::rustc-link-arg-bin={binary}=-T{script}");
     }
     println!("cargo::rerun-if-env-changed=AFFINE_TERMINAL_IMAGE");
+    println!("cargo::rerun-if-env-changed=AFFINE_DASD_IMAGE");
+    println!("cargo::rerun-if-env-changed=AFFINE_DEMO_DEVICES");
+    println!("cargo::rerun-if-env-changed=AFFINE_DEMO_KERNEL_VERSION");
 }

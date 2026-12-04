@@ -1,127 +1,193 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod operations;
+mod system;
+
 use crate::{
-    control::{self, NULL, now},
-    protocol::Screen,
+    menu::{self, Menu},
+    operator::Page,
+    protocol::{Color, Screen},
     terminal::Terminal,
 };
-use affine_abi::{
-    machine::{CpuSummary, ExecutionFlags, MachineInfo},
-    status::StatusCode,
-    syscall::{CPU_SUMMARY, MACHINE_INFO},
+use affine_abi::{object::Handle, status::StatusCode};
+use affine_demo::{
+    control,
+    evidence::{self, Samples},
 };
-use affine_zx::syscall;
 
-const CYAN: u8 = 0xF5;
-const WHITE: u8 = 0xF7;
-const GREEN: u8 = 0xF4;
-const BLUE: u8 = 0xF1;
-const YELLOW: u8 = 0xF6;
+const DEVICES_PER_PAGE: u64 = 8;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Panel {
-    Home,
-    System,
-    Color,
+#[derive(Clone, Copy)]
+pub struct Devices {
+    count: u64,
+    console: u16,
+    disk: u16,
 }
 
-impl Panel {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Home => Self::System,
-            Self::System => Self::Color,
-            Self::Color => Self::Home,
+impl Devices {
+    fn get(supervisor: Handle) -> Result<Self, StatusCode> {
+        let [count, console, disk] = evidence::request(supervisor, evidence::DEVICES, 0)?;
+        Ok(Self {
+            count,
+            console: u16::try_from(console).map_err(|_| StatusCode::INTERNAL_FAILURE)?,
+            disk: u16::try_from(disk).map_err(|_| StatusCode::INTERNAL_FAILURE)?,
+        })
+    }
+}
+
+pub struct Notice {
+    text: &'static [u8],
+    status: Option<StatusCode>,
+}
+
+impl Notice {
+    pub const fn message(text: &'static [u8]) -> Self {
+        Self { text, status: None }
+    }
+
+    pub fn result(
+        result: Result<(), StatusCode>,
+        success: &'static [u8],
+        failure: &'static [u8],
+    ) -> Self {
+        match result {
+            Ok(()) => Self::message(success),
+            Err(status) => Self {
+                text: failure,
+                status: Some(status),
+            },
         }
     }
 
-    fn draw(self, screen: &mut Screen) -> Result<(), StatusCode> {
-        match self {
-            Self::Home => {
-                screen.line(7, 5, b"3270 TERMINAL DEMO", CYAN)?;
-                screen.line(9, 5, b"CHANNEL-ATTACHED DISPLAY", WHITE)?;
-                screen.line(10, 5, b"SUPERVISED USERSPACE SERVICE", WHITE)?;
-                screen.line(13, 5, b"TYPE RESTART TO REPLACE THE SERVICE", WHITE)?;
-                screen.line(14, 5, b"IN THIS TERMINAL SESSION.", WHITE)
-            }
-            Self::System => {
-                let cpu = CpuSummary::from_words(syscall::call(CPU_SUMMARY, NULL, [0; 4])?)
-                    .ok_or(StatusCode::INTERNAL_FAILURE)?;
-                let machine = MachineInfo::from_words(syscall::call(MACHINE_INFO, NULL, [0; 4])?);
-                screen.line(7, 5, b"SYSTEM INFORMATION", CYAN)?;
-                screen.number(9, 5, b"CPUS ONLINE       ", u64::from(cpu.online))?;
-                screen.number(10, 5, b"CPUS DISCOVERED   ", u64::from(cpu.discovered))?;
-                screen.number(11, 5, b"IPL CPU           ", u64::from(cpu.bsp))?;
-                screen.number(12, 5, b"BASE PAGE BYTES   ", machine.base_page_bytes)?;
-                screen.number(13, 5, b"UPTIME SECONDS    ", now()? / 1_000_000_000)?;
-                let iep = machine
-                    .execution
-                    .contains(ExecutionFlags::INSTRUCTION_EXECUTION_PROTECTION);
-                screen.line(
-                    14,
-                    5,
-                    if iep {
-                        b"EXECUTE PROTECTION AVAILABLE"
-                    } else {
-                        b"EXECUTE PROTECTION UNAVAILABLE"
-                    },
-                    WHITE,
-                )
-            }
-            Self::Color => {
-                screen.line(7, 5, b"3270 COLOR DEMO", CYAN)?;
-                screen.bar(9, 5, 18, b" BLUE", BLUE)?;
-                screen.bar(9, 26, 18, b" RED", 0xF2)?;
-                screen.bar(11, 5, 18, b" GREEN", GREEN)?;
-                screen.bar(11, 26, 18, b" YELLOW", YELLOW)
-            }
+    fn draw(&self, screen: &mut Screen) -> Result<(), StatusCode> {
+        screen.line(20, 3, self.text, Color::Yellow)?;
+        if let Some(status) = self.status {
+            screen.format(
+                20,
+                62,
+                Color::Red,
+                format_args!("STATUS {:08X}", status.raw()),
+            )?;
         }
+        Ok(())
     }
 }
 
 pub struct View {
-    pub panel: Panel,
-    pub notice: &'static [u8],
+    pub page: Page,
+    pub menu: Option<Menu>,
+    pub notice: Notice,
+    pub port_samples: Option<Samples>,
+    devices: Devices,
+    first_device: u64,
     generation: u64,
     previous: u64,
 }
 
 impl View {
-    pub fn new(generation: u64, previous: u64) -> Self {
-        Self {
-            panel: if generation == 1 {
-                Panel::Home
+    pub fn open(supervisor: Handle) -> Result<Self, StatusCode> {
+        let [generation, previous, _] = evidence::request(supervisor, evidence::CONSOLE, 0)?;
+        Ok(Self {
+            page: if generation == 1 {
+                Page::Home
             } else {
-                Panel::System
+                Page::Recovery
             },
-            notice: b"",
+            menu: None,
+            notice: Notice::message(b""),
+            port_samples: None,
+            devices: Devices::get(supervisor)?,
+            first_device: 0,
             generation,
             previous,
+        })
+    }
+
+    pub fn scroll(&mut self, forward: bool) {
+        if self.page != Page::Devices {
+            self.notice = Notice::message(b"NEXT AND PREV PAGE THE DEVICE INVENTORY.");
+        } else if forward {
+            let next = self.first_device + DEVICES_PER_PAGE;
+            if next < self.devices.count {
+                self.first_device = next;
+            }
+        } else {
+            self.first_device = self.first_device.saturating_sub(DEVICES_PER_PAGE);
         }
     }
 
-    pub fn draw(&self, terminal: &Terminal) -> Result<(), StatusCode> {
+    pub fn draw(&self, terminal: &Terminal, supervisor: Handle) -> Result<(), StatusCode> {
         let mut screen = Screen::new();
-        screen.bar(1, 2, 76, b"  AFFINE MICROKERNEL", CYAN)?;
-        for (column, panel, label) in [
-            (2, Panel::Home, b" PF1 HOME".as_slice()),
-            (21, Panel::System, b" PF2 SYSTEM".as_slice()),
-            (40, Panel::Color, b" PF4 COLORS".as_slice()),
-        ] {
-            if self.panel == panel {
-                screen.bar(3, column, 17, label, CYAN)?;
-            } else {
-                screen.line(3, column, label, WHITE)?;
+        screen.bar(
+            1,
+            1,
+            78,
+            b"  AFFINE / OPERATOR CONSOLE                                    Z/ARCH      ",
+            Color::Cyan,
+        )?;
+        screen.line(
+            4,
+            2,
+            b"----------------------------------------------------------------------------",
+            Color::Blue,
+        )?;
+        screen.frame(5, 18, 2, 47, Color::Blue)?;
+        screen.frame(5, 18, 51, 27, Color::Blue)?;
+        self.status(&mut screen, supervisor)?;
+        match self.page {
+            Page::Home => home(&mut screen)?,
+            Page::System => system::machine(&mut screen)?,
+            Page::Devices => {
+                system::inventory(&mut screen, supervisor, self.devices, self.first_device)?
             }
+            Page::Version => system::version(&mut screen)?,
+            Page::Capabilities => operations::capabilities(&mut screen, supervisor)?,
+            Page::Storage => operations::storage(&mut screen, supervisor, self.devices.disk)?,
+            Page::Recovery => operations::recovery(&mut screen, supervisor)?,
+            Page::Performance => {
+                operations::performance(&mut screen, supervisor, self.port_samples)?
+            }
+            Page::Help => help(&mut screen)?,
+            Page::Color => colors(&mut screen)?,
         }
-        screen.line(3, 68, b"PF3 EXIT", WHITE)?;
+        menu::draw(&mut screen, self.page.menu(), self.menu)?;
+        self.notice.draw(&mut screen)?;
+        screen.line(21, 3, b"COMMAND >", Color::Cyan)?;
+        screen.input_field(menu::COMMAND_ATTRIBUTE, menu::COMMAND_WIDTH)?;
+        screen.line(
+            21,
+            57,
+            if self.menu.is_some() {
+                b"ITEM NUMBER + ENTER"
+            } else {
+                b"TYPE HELP FOR SYNTAX"
+            },
+            Color::Cyan,
+        )?;
+        screen.line(
+            23,
+            3,
+            b"PF1 HOME   PF3 EXIT   PF9 DEVICES   PF10 MENU   PF11 NEXT MENU",
+            Color::White,
+        )?;
+        present(terminal, &screen)
+    }
 
-        screen.frame(5, 16, 2, 47, BLUE)?;
-        screen.frame(5, 16, 51, 27, BLUE)?;
-        self.panel.draw(&mut screen)?;
-        screen.line(7, 53, b"CONSOLE SERVICE", CYAN)?;
-        screen.number(9, 53, b"SERVICE GENERATION  ", self.generation)?;
-        screen.line(10, 53, b"DEVICE  3270", WHITE)?;
-
+    fn status(&self, screen: &mut Screen, supervisor: Handle) -> Result<(), StatusCode> {
+        let [generation, reads, _] = evidence::request(supervisor, evidence::STORAGE, 0)?;
+        screen.bar(6, 52, 25, b"  SESSION STATUS", Color::Cyan)?;
+        screen.number(8, 53, "SERVICE GENERATION  ", self.generation)?;
+        screen.number(9, 53, "DASD GENERATION     ", generation)?;
+        screen.number(10, 53, "LABEL READS         ", reads)?;
+        screen.format(
+            11,
+            53,
+            Color::White,
+            format_args!(
+                "3270 {:04X} / DASD {:04X}",
+                self.devices.console, self.devices.disk
+            ),
+        )?;
         let recovery = match self.previous {
             control::FIRST_START => b"RECOVERY  READY".as_slice(),
             control::IDLE_RESTART => b"RECOVERY  IDLE RESTART".as_slice(),
@@ -129,40 +195,102 @@ impl View {
             report => {
                 let timing = control::RecoveryTiming::decode(report);
                 screen.number(
-                    13,
+                    12,
                     53,
-                    b"QUARANTINE AFTER MS ",
+                    "QUARANTINE AFTER MS ",
                     u64::from(timing.quarantine_ms),
                 )?;
-                screen.number(14, 53, b"FENCE VERIFIED MS   ", u64::from(timing.fenced_ms))?;
+                screen.number(13, 53, "FENCE VERIFIED MS   ", u64::from(timing.fenced_ms))?;
                 b"RECOVERY  OUTSTANDING I/O FENCED"
             }
         };
-        screen.bar(18, 2, 76, recovery, GREEN)?;
-        if !self.notice.is_empty() {
-            screen.line(19, 3, self.notice, YELLOW)?;
-        }
-        screen.line(21, 3, b"COMMAND", CYAN)?;
-        screen.input_field(21, 13, 12)?;
-        screen.line(
-            21,
-            29,
-            b"ENTER NEXT   /   INFO   COLOR   RESTART   QUIT",
-            WHITE,
-        )?;
-        present(terminal, &screen)
+        screen.bar(19, 2, 76, recovery, Color::Green)
     }
 
     pub fn goodbye(terminal: &Terminal) -> Result<(), StatusCode> {
         let mut screen = Screen::new();
-        screen.bar(1, 2, 76, b"  AFFINE MICROKERNEL", CYAN)?;
-        screen.frame(6, 14, 14, 52, BLUE)?;
-        screen.line(8, 18, b"SESSION ENDED", GREEN)?;
-        screen.line(10, 18, b"THE CONSOLE SERVICE HAS FINISHED.", WHITE)?;
-        screen.line(12, 18, b"DISCONNECT USING YOUR TERMINAL CLIENT.", WHITE)?;
-        // Complete the final Erase/Write with keyboard restore before exit.
+        screen.bar(1, 1, 78, b"  AFFINE / OPERATOR CONSOLE", Color::Cyan)?;
+        screen.frame(6, 14, 14, 52, Color::Blue)?;
+        screen.line(8, 18, b"SESSION ENDED", Color::Green)?;
+        screen.line(10, 18, b"THE CONSOLE SERVICE HAS FINISHED.", Color::White)?;
         present(terminal, &screen)
     }
+}
+
+fn title(screen: &mut Screen, text: &[u8]) -> Result<(), StatusCode> {
+    screen.bar(6, 4, 43, text, Color::Cyan)
+}
+
+fn home(screen: &mut Screen) -> Result<(), StatusCode> {
+    title(screen, b"OPERATOR OVERVIEW")?;
+    screen.line(
+        8,
+        5,
+        b"3270  >  SUPERVISOR  >  DRIVER  >  DASD",
+        Color::Cyan,
+    )?;
+    for (row, command, purpose) in [
+        (
+            10,
+            b"READ LABEL".as_slice(),
+            b"Read a real volume record".as_slice(),
+        ),
+        (
+            11,
+            b"TEST ACCESS".as_slice(),
+            b"Show track access denied".as_slice(),
+        ),
+        (
+            12,
+            b"RUN BENCHMARK".as_slice(),
+            b"Compare channel programs".as_slice(),
+        ),
+        (
+            13,
+            b"RESTART DRIVER".as_slice(),
+            b"Replace the storage service".as_slice(),
+        ),
+    ] {
+        screen.line(row, 5, command, Color::Green)?;
+        screen.line(row, 21, purpose, Color::White)?;
+    }
+    screen.line(
+        16,
+        5,
+        b"PF10 OPENS DROPDOWNS. VERSION SHOWS BUILD.",
+        Color::White,
+    )
+}
+
+fn help(screen: &mut Screen) -> Result<(), StatusCode> {
+    title(screen, b"COMMAND REFERENCE")?;
+    for (row, text) in [
+        (8, b"MENU STORAGE / MENU RECOVERY".as_slice()),
+        (9, b"SHOW SYSTEM / SHOW DEVICES".as_slice()),
+        (10, b"SHOW CAPABILITIES / SHOW PERFORMANCE".as_slice()),
+        (11, b"READ LABEL / TEST ACCESS".as_slice()),
+        (12, b"RUN BENCHMARK / VERSION".as_slice()),
+        (13, b"RESTART DRIVER / RESTART CONSOLE".as_slice()),
+        (14, b"INJECT FAILURE / EXIT".as_slice()),
+        (16, b"INVENTORY PAGES ACCEPT NEXT AND PREV.".as_slice()),
+        (17, b"MENU ITEMS ACCEPT A NUMBER OR CURSOR.".as_slice()),
+    ] {
+        screen.line(row, 5, text, Color::White)?;
+    }
+    Ok(())
+}
+
+fn colors(screen: &mut Screen) -> Result<(), StatusCode> {
+    title(screen, b"3270 COLOR DEMO")?;
+    for (row, column, label, color) in [
+        (9, 5, b" INFO".as_slice(), Color::Blue),
+        (9, 26, b" ERROR".as_slice(), Color::Red),
+        (11, 5, b" VERIFIED".as_slice(), Color::Green),
+        (11, 26, b" ACTION".as_slice(), Color::Yellow),
+    ] {
+        screen.bar(row, column, 18, label, color)?;
+    }
+    Ok(())
 }
 
 fn present(terminal: &Terminal, screen: &Screen) -> Result<(), StatusCode> {

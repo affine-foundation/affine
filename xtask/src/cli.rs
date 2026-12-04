@@ -78,11 +78,22 @@ pub struct DemoArgs {
     /// Verify the demo through a real TN3270 session using s3270.
     #[arg(long)]
     pub test: bool,
-    /// Hercules CPU count for the automated test.
-    #[arg(long, default_value_t = 4, requires = "test", value_parser = clap::value_parser!(u16).range(1..=256))]
+    /// Hercules CPU count for the demonstration.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=256))]
     pub cpus: u16,
+    /// Hex device number of the packaged 3270 terminal.
+    #[arg(long, default_value = "001F", value_parser = css_address)]
+    pub console_device: u16,
+    /// Hex device number of the read-only demo DASD.
+    #[arg(long, default_value = "0110", value_parser = css_address)]
+    pub dasd_device: u16,
     #[command(flatten)]
     pub overrides: ConfigOverrides,
+}
+
+fn css_address(text: &str) -> Result<u16, String> {
+    u16::from_str_radix(text, 16)
+        .map_err(|_| format!("invalid hexadecimal CSS device number {text:?}"))
 }
 
 #[derive(Subcommand)]

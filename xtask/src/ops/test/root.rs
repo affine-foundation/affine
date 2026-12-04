@@ -176,7 +176,7 @@ pub(super) fn authenticate(fixture: &Fixture<'_>, directory: &Path, cpus: u16) -
         &image,
         Some(&signature),
     )?;
-    stage_dasd_fixture(fixture.cfg, &accepted, fixture.config)?;
+    stage_dasd_fixture(fixture.cfg, &accepted, true)?;
     run_ipl(fixture.cfg, &accepted, fixture.timeout, |console, _| {
         Ok(userspace_passed(console, cpus)? && console.contains("AFNSYEX023I"))
     })?;

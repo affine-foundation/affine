@@ -14,7 +14,7 @@ use affine_abi::{
 };
 use affine_zx::{css, syscall};
 
-use crate::control::{NULL, now};
+use affine_demo::control::{NULL, now};
 const BADGE: u64 = 1;
 const TRANSFER_TIMEOUT_NS: u64 = 750_000_000;
 const WAIT_TIMEOUT_NS: u64 = 2_000_000_000;

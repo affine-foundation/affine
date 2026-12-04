@@ -1,32 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod image;
+mod inventory;
+mod process;
 mod slots;
+mod storage;
 
-use crate::control::{self, NULL, now};
 use affine_abi::{
     bootstrap::Manifest,
-    device::CssDeviceInfo,
     machine::MachineInfo,
-    object::{CSpaceSize, Handle, ObjectType, Rights},
+    object::{Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        BUDGET_CONFIG, CAP_DUP, CAP_MOVE, DEVICE_CSS_INFO, DEVICE_FENCE, DEVICE_RESET,
-        MACHINE_INFO, OBJ_CLOSE, OBJ_CREATE, POOL_MERGE, POOL_SPLIT, POOL_USAGE, PORT_MESSAGE,
-        PORT_RECV, THREAD_CONFIG, THREAD_EXIT_INFO, THREAD_KILL, THREAD_START,
+        CAP_DUP, CAP_MOVE, DEVICE_FENCE, DEVICE_RESET, MACHINE_INFO, OBJ_CLOSE, OBJ_CREATE,
+        POOL_MERGE, POOL_SPLIT, POOL_USAGE, PORT_MESSAGE, PORT_RECV, PORT_REPLY, REPLY_DETACH,
+        REPLY_SEND,
     },
-    thread::{InitialRegisters, ThreadExit},
+    thread::ThreadExit,
+};
+use affine_demo::{
+    control::{self, NULL, now},
+    evidence,
 };
 use affine_zx::syscall;
 use image::Image;
+use inventory::Inventory;
+use process::Process;
 use slots::Slots;
+use storage::Storage;
 
-const PRIORITY: u8 = 210;
 const EXIT_POLL_NS: u64 = 25_000_000;
 const RECOVERY_POLL_NS: u64 = 5_000_000;
 const RECOVERY_LIMIT_NS: u64 = 4_000_000_000;
 const MAX_SERVICE_FAILURES: u64 = 3;
-const SERVICE_QUOTA: u64 = 1 << 20;
+const SERVICE_QUOTA: u64 = 2 << 20;
+const STORAGE_QUOTA: u64 = 1 << 20;
 
 pub fn run(pool: Handle, manifest: &Manifest<'_>) -> Result<(), StatusCode> {
     let machine = MachineInfo::from_words(syscall::call(MACHINE_INFO, NULL, [0; 4])?);
@@ -35,7 +43,8 @@ pub fn run(pool: Handle, manifest: &Manifest<'_>) -> Result<(), StatusCode> {
     }
 
     let mut slots = Slots::new(manifest.header);
-    let device = terminal_device(manifest)?;
+    let inventory = Inventory::discover(manifest)?;
+    let terminal = inventory.console;
     let funding = handle(
         POOL_SPLIT,
         pool,
@@ -49,6 +58,30 @@ pub fn run(pool: Handle, manifest: &Manifest<'_>) -> Result<(), StatusCode> {
     let pool_usage = || syscall::call(POOL_USAGE, funding, [0; 4]);
     let initial_charge = pool_usage()?;
     let image = Image::prepare(funding, manifest, &mut slots)?;
+    let storage_image = Image::prepare_storage(funding, manifest, &mut slots)?;
+    let space = manifest
+        .grants()
+        .find(|grant| grant.kind() == Some(ObjectType::Space))
+        .ok_or(StatusCode::INVALID_HANDLE)?
+        .handle;
+    let storage_pool = handle(
+        POOL_SPLIT,
+        funding,
+        [
+            STORAGE_QUOTA,
+            slots.take()?,
+            u64::from((Rights::MANAGE | Rights::QUERY).bits()),
+            0,
+        ],
+    )?;
+    let mut storage = Storage::open(
+        storage_pool,
+        space,
+        inventory.disk,
+        &storage_image,
+        &mut slots,
+        manifest.header.cpu,
+    )?;
     let idle_charge = pool_usage()?;
     let mut generation = 1;
     let mut previous = control::FIRST_START;
@@ -56,15 +89,16 @@ pub fn run(pool: Handle, manifest: &Manifest<'_>) -> Result<(), StatusCode> {
     loop {
         let service = Service::start(
             funding,
-            device,
+            terminal,
             &image,
+            storage.request_port(),
             &mut slots,
             manifest.header.cpu,
             generation,
             previous,
         )?;
-        let outcome = service.monitor(device);
-        let recovery = service.recover(device, &mut slots, outcome);
+        let outcome = service.monitor(&inventory, &mut storage, &mut slots);
+        let recovery = service.recover(terminal, &mut slots, outcome);
         let (outcome, timing) = recovery?;
         if pool_usage()? != idle_charge {
             return Err(StatusCode::INTERNAL_FAILURE);
@@ -88,26 +122,16 @@ pub fn run(pool: Handle, manifest: &Manifest<'_>) -> Result<(), StatusCode> {
         let _ = timing;
         generation += 1;
     }
+    storage.close(&mut slots)?;
+    syscall::call(POOL_MERGE, funding, [storage_pool.raw(), 0, 0, 0])?;
+    close(storage_pool, &mut slots)?;
+    storage_image.release(&mut slots)?;
     image.release(&mut slots)?;
     if pool_usage()? != initial_charge {
         return Err(StatusCode::INTERNAL_FAILURE);
     }
     syscall::call(POOL_MERGE, pool, [funding.raw(), 0, 0, 0])?;
     close(funding, &mut slots)
-}
-
-fn terminal_device(manifest: &Manifest<'_>) -> Result<Handle, StatusCode> {
-    for grant in manifest
-        .grants()
-        .filter(|grant| grant.kind() == Some(ObjectType::Device))
-    {
-        let info = CssDeviceInfo::from_words(syscall::call(DEVICE_CSS_INFO, grant.handle, [0; 4])?)
-            .ok_or(StatusCode::INTERNAL_FAILURE)?;
-        if (info.set, info.device_number) == (0, 0x001F) {
-            return Ok(grant.handle);
-        }
-    }
-    Err(StatusCode::HANDLER_UNAVAILABLE)
 }
 
 #[derive(Clone, Copy)]
@@ -119,10 +143,10 @@ enum Outcome {
 }
 
 struct Service {
-    thread: Handle,
-    space: Handle,
-    budget: Handle,
+    process: Process,
     control: Handle,
+    generation: u64,
+    previous: u64,
 }
 
 impl Service {
@@ -130,37 +154,12 @@ impl Service {
         pool: Handle,
         device: Handle,
         image: &Image,
+        requests: Handle,
         slots: &mut Slots,
         cpu: u16,
         generation: u64,
         previous: u64,
     ) -> Result<Self, StatusCode> {
-        let manage = Rights::MANAGE | Rights::QUERY;
-        let space = create(pool, slots, ObjectType::Space, manage, 0)?;
-        image.map(space)?;
-        let budget = create(pool, slots, ObjectType::Budget, manage, 0)?;
-        syscall::call(
-            BUDGET_CONFIG,
-            budget,
-            [u64::from(cpu), 4_000_000, 10_000_000, u64::from(PRIORITY)],
-        )?;
-        let size = CSpaceSize {
-            initial: 8,
-            maximum: 8,
-        };
-        let cspace = create(pool, slots, ObjectType::CSpace, manage, size.raw())?;
-        let completion = create(pool, slots, ObjectType::Port, Rights::READ, 0)?;
-        let [receive, ..] = syscall::call(CAP_MOVE, completion, [0, cspace.raw(), 0, 0])?;
-        slots.put(completion.index())?;
-        // Grant only the terminal and the two Ports. The supervisor owns
-        // funding, the Space, the Budget and the Thread control capability.
-        let device = grant(
-            device,
-            slots,
-            cspace,
-            1,
-            Rights::READ | Rights::WRITE | Rights::MANAGE,
-        )?;
         let control = create(
             pool,
             slots,
@@ -168,52 +167,62 @@ impl Service {
             Rights::READ | Rights::WRITE | Rights::DUP,
             2,
         )?;
-        let report = grant(control, slots, cspace, 2, Rights::WRITE)?;
-        let thread = create(pool, slots, ObjectType::Thread, manage, 0)?;
-        let initial = InitialRegisters {
-            entry: image::ENTRY,
-            stack: image::STACK,
-            priority: PRIORITY,
-            arguments: [device, receive, report, generation, previous],
-        }
-        .encode();
-        syscall::call(
-            THREAD_CONFIG,
-            thread,
-            [
-                space.raw(),
-                cspace.raw(),
-                budget.raw(),
-                initial.as_ptr().addr() as u64,
-            ],
-        )?;
-        slots.put(cspace.index())?;
-        syscall::call(THREAD_START, thread, [0; 4])?;
+        let process = Process::start(pool, image, slots, cpu, |cspace, slots| {
+            let completion = create(pool, slots, ObjectType::Port, Rights::READ, 0)?;
+            let receive = move_to(completion, slots, cspace, 0)?;
+            let device = grant(
+                device,
+                slots,
+                cspace,
+                1,
+                Rights::READ | Rights::WRITE | Rights::MANAGE,
+            )?;
+            let report = grant(control, slots, cspace, 2, Rights::WRITE)?;
+            let requests = grant(requests, slots, cspace, 3, Rights::WRITE)?;
+            Ok([device, receive, report, requests, 0])
+        })?;
         Ok(Self {
-            thread,
-            space,
-            budget,
+            process,
             control,
+            generation,
+            previous,
         })
     }
 
-    fn monitor(&self, device: Handle) -> Result<Outcome, StatusCode> {
+    fn monitor(
+        &self,
+        inventory: &Inventory<'_>,
+        storage: &mut Storage<'_>,
+        slots: &mut Slots,
+    ) -> Result<Outcome, StatusCode> {
         loop {
-            if let Some(exit) = self.exit()? {
+            if let Some(exit) = self.process.exit()? {
                 return Ok(Outcome::Exit(exit));
             }
             let deadline = now()?.saturating_add(EXIT_POLL_NS);
             match syscall::call_registers(PORT_RECV, self.control.raw(), [0, 0, 0, deadline]) {
                 Ok([control::RESTART, 0, 0, PORT_MESSAGE]) => {
-                    syscall::call(DEVICE_RESET, device, [0; 4])?;
+                    syscall::call(DEVICE_RESET, inventory.console, [0; 4])?;
                     return Ok(Outcome::Restart);
                 }
                 #[cfg(feature = "recovery-test")]
                 Ok([control::PROBE, submitted, 0, PORT_MESSAGE]) => {
-                    if syscall::call(DEVICE_RESET, device, [0; 4]) != Err(StatusCode::BUSY) {
+                    if syscall::call(DEVICE_RESET, inventory.console, [0; 4])
+                        != Err(StatusCode::BUSY)
+                    {
                         return Err(StatusCode::INTERNAL_FAILURE);
                     }
                     return Ok(Outcome::Probe(submitted));
+                }
+                Ok([operation, value, 0, reply]) if reply != 0 && reply & PORT_MESSAGE == 0 => {
+                    self.answer(
+                        inventory,
+                        storage,
+                        slots,
+                        operation,
+                        value,
+                        Handle::from_raw(reply),
+                    )?;
                 }
                 Ok(_) => return Err(StatusCode::INVALID_ARGUMENT),
                 Err(StatusCode::TIMED_OUT) => {}
@@ -222,14 +231,50 @@ impl Service {
         }
     }
 
-    fn exit(&self) -> Result<Option<ThreadExit>, StatusCode> {
-        match syscall::call(THREAD_EXIT_INFO, self.thread, [0; 4]) {
-            Ok(words) => ThreadExit::from_words(words)
-                .map(Some)
-                .ok_or(StatusCode::INTERNAL_FAILURE),
-            Err(StatusCode::WOULD_BLOCK) => Ok(None),
-            Err(status) => Err(status),
+    fn answer(
+        &self,
+        inventory: &Inventory<'_>,
+        storage: &mut Storage<'_>,
+        slots: &mut Slots,
+        operation: u64,
+        value: u64,
+        reply: Handle,
+    ) -> Result<(), StatusCode> {
+        if operation == evidence::ARM_FAULT {
+            reply_to(PORT_REPLY, reply, [0; 3])?;
+            storage.fault(slots);
+            return Ok(());
         }
+        let words = if operation == evidence::ECHO {
+            [value, 0, 0]
+        } else if operation == evidence::CONSOLE {
+            [self.generation, self.previous, 0]
+        } else if operation == evidence::DEVICES {
+            inventory.summary()
+        } else if operation == evidence::DEVICE {
+            inventory
+                .entry(value)
+                .map_or([u64::MAX, 0, 0], |info| info.words())
+        } else if let Some(words) = storage.snapshot(operation) {
+            words
+        } else {
+            let slot = slots.take()?;
+            let detached = handle(REPLY_DETACH, reply, [slot, 0, 0, 0]);
+            let result = match detached {
+                Ok(detached) => {
+                    let status = storage
+                        .action(operation, slots)
+                        .err()
+                        .unwrap_or(StatusCode::OK);
+                    reply_to(REPLY_SEND, detached, [u64::from(status.raw()), 0, 0])
+                }
+                Err(StatusCode::CALL_CANCELLED) => reply_to(PORT_REPLY, reply, [0; 3]),
+                Err(status) => Err(status),
+            };
+            slots.put(slot as u32)?;
+            return result;
+        };
+        reply_to(PORT_REPLY, reply, words)
     }
 
     fn recover(
@@ -238,12 +283,7 @@ impl Service {
         slots: &mut Slots,
         outcome: Result<Outcome, StatusCode>,
     ) -> Result<(Outcome, Option<control::RecoveryTiming>), StatusCode> {
-        if self.exit()?.is_none() {
-            syscall::call(THREAD_KILL, self.thread, [0; 4])?;
-            if self.exit()? != Some(ThreadExit::Killed) {
-                return Err(StatusCode::INTERNAL_FAILURE);
-            }
-        }
+        self.process.stop()?;
         #[cfg(feature = "recovery-test")]
         let probe_start = if let Ok(Outcome::Probe(start)) = outcome {
             if syscall::call(DEVICE_RESET, device, [0; 4]) != Err(StatusCode::BUSY) {
@@ -256,9 +296,8 @@ impl Service {
         #[cfg(not(feature = "recovery-test"))]
         let probe_start = None;
         let timing = self.fence(device, probe_start)?;
-        for cap in [self.thread, self.space, self.budget, self.control] {
-            close(cap, slots)?;
-        }
+        self.process.close(slots)?;
+        close(self.control, slots)?;
         Ok((outcome?, timing))
     }
 
@@ -356,8 +395,12 @@ fn grant(
         source,
         [slots.take()?, u64::from(rights.bits()), 0, 0],
     )?;
-    let [moved, ..] = syscall::call(CAP_MOVE, temporary, [0, cspace.raw(), slot, 0])?;
-    slots.put(temporary.index())?;
+    move_to(temporary, slots, cspace, slot)
+}
+
+fn move_to(cap: Handle, slots: &mut Slots, cspace: Handle, slot: u64) -> Result<u64, StatusCode> {
+    let [moved, ..] = syscall::call(CAP_MOVE, cap, [0, cspace.raw(), slot, 0])?;
+    slots.put(cap.index())?;
     Ok(moved)
 }
 
@@ -368,4 +411,11 @@ fn close(cap: Handle, slots: &mut Slots) -> Result<(), StatusCode> {
 
 fn handle(selector: u64, cap: Handle, args: [u64; 4]) -> Result<Handle, StatusCode> {
     syscall::call(selector, cap, args).map(|[raw, ..]| Handle::from_raw(raw))
+}
+
+fn reply_to(selector: u64, reply: Handle, [a, b, c]: [u64; 3]) -> Result<(), StatusCode> {
+    match syscall::call(selector, reply, [a, b, c, 0]) {
+        Ok(_) | Err(StatusCode::CALL_CANCELLED | StatusCode::REPLY_CLOSED) => Ok(()),
+        Err(status) => Err(status),
+    }
 }

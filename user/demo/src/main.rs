@@ -3,7 +3,6 @@
 #![no_std]
 #![no_main]
 
-mod control;
 mod supervisor;
 
 use affine_abi::{
