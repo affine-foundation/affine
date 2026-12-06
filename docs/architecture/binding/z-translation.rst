@@ -68,6 +68,26 @@ Scoping (INV-5, INV-6)
 The kernel's own IPIs are needed only for the window protocol
 (:doc:`z-windows`), not for page-table invalidation.
 
+For capability-managed Spaces, the first CPU attachment records its history
+bit under the Space edit lock before installing the root. Subsequent
+attachments on the same CPU already have a recorded history bit. Unmap
+and mapping revocation choose their invalidation scope under that lock.
+Holding an additional Space reference alone does not require a broadcast.
+
+A kernel copy on a CPU with no recorded attachment marks that CPU before
+loading CR1. With local clearing available, it restores CR1 and purges the
+executing CPU's TLB with PTLB before removing the mark, including when the
+copy faults. The mark remains if that CPU already had a recorded attachment.
+
+The first dispatch CPU keeps cached translations for the Space across
+dispatches. A dispatch on another CPU records its attachment before entering
+userspace and purges that CPU's TLB after restoring the supervisor registers.
+The purge covers both the primary and any PC-ss callee Space before either
+temporary mark is removed. This limits broadcasts caused by idle peers and
+preserves reuse of translations on the first CPU. A live edit still covers
+CPUs with an active dispatch or copy. With facility 51 disabled, edits
+use the configuration-wide path and dispatches keep their history.
+
 Ranges
 ------
 
@@ -78,11 +98,29 @@ The kernel splits ranges at 1 MiB boundaries. The instruction is
 interruptible and updates ``R2`` and ``R3`` so that re-execution resumes
 (``[PoP]``). The kernel simply re-executes it.
 
-The current range-unmap implementation uses single-leaf invalidation and
-checks the dispatch timer between steps. Multi-entry IPTE remains open.
-Each step completes invalidation before releasing the mapping's backing.
-Empty-table checks look ahead from the last affected entry, then check the
-preceding entries if the rest of the table is empty.
+Range unmap groups up to four adjacent Region mappings in a single page
+table when facilities 13 and 51 permit local range invalidation and the
+dispatch slice has time left. A configuration-wide edit can detach a page
+table in one instruction when every live entry belongs to the range and
+there are at most eight non-executable Region mappings to release. Other
+configuration-wide leaf edits use single-page IPTE. Each step completes
+invalidation before releasing backing, then checks the dispatch timer.
+Range unmap stops the batch after a configuration-wide edit. An unmap
+continuation that finds the Space edit lock held yields before editing
+the table or changing its cursor. Once it acquires the lock, hardware
+invalidation still completes synchronously. If removing
+leaves empties a page table, the single-mapping and range syscall paths
+revisit its address on a later dispatch. They recheck the current table
+under the Space edit lock before detaching it. A whole-branch removal
+already covers its descendant translations in one instruction.
+
+Empty-table reclamation detaches the highest parent entry whose subtree
+can be discarded. IDTE invalidates that entry and drains all descendant
+translations before any table is released. Facilities 4 and 5 affect
+selectivity. Facility 3 supplies the instruction. Region-first detachment
+uses CSPG because Hyperion 4.9 decodes a different region-first index mask
+from the PoP. That fallback purges the configuration even for a Space used
+on one CPU.
 
 Invalid to valid (INV-3)
 ------------------------
@@ -110,9 +148,9 @@ the executing CPU's prefix.
 Reuse (INV-4)
 -------------
 
-**Z-INV-5.** A frame is returned to its owner only after the IPTE or IDTE that
-covered it has returned (Z-INV-1) and, if windows reference it, after the
-window protocol for the thread set has completed (:doc:`z-windows`).
+**Z-INV-5.** A frame is returned to its owner only after the IPTE, IDTE or
+CSPG that covered it has returned (Z-INV-1) and, if windows reference it,
+after the window protocol for the thread set has completed (:doc:`z-windows`).
 
 Execute protection (MEM-7)
 --------------------------

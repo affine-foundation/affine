@@ -12,7 +12,7 @@ mod transfer;
 
 pub(crate) use dma::DmaBuffer;
 pub(crate) use eckd::RecordAddress;
-pub(crate) use program::Command;
+pub(crate) use program::{Command, STAGED_DATA_BYTES};
 pub(crate) use reports::{ChannelReports, ReportScope};
 pub(crate) use transfer::{
     Completion, Error, Input, Listener, Quarantined, QuarantinedConfiguration, ROUTES, ResetError,
@@ -29,7 +29,7 @@ pub(crate) fn initialize(context: &mut KernelContext<'_>) {
 }
 
 use crate::{hal::zarch::cpu::fixup, sync::KernelContext};
-use affine_abi::device::CssDeviceInfo;
+use affine_uf::device::CssDeviceInfo;
 use core::arch::asm;
 use instruction::{Condition, PMCW_DEVICE_NUMBER_VALID, PMCW_SUBCHANNEL_TYPE, Schib, SubchannelId};
 

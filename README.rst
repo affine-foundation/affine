@@ -4,7 +4,7 @@
 |project|
 ====
 
-Affine (formerly `ZXFoundation <https://github.com/assembler-0/ZXFoundation>`_) is a z/Architecture microkernel written in Rust.
+Affine (formerly `ZXFoundation <https://github.com/affine-foundation/affine>`_) is a z/Architecture microkernel written in Rust.
 
 Build overview
 ==============

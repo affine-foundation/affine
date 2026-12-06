@@ -24,12 +24,13 @@ use crate::{
     libk::object_ref::ObjectRef,
     mm::pool::{Pool, PoolError},
     mm::{
+        dat::{LeafCommit, PublishedLeaf},
         frames::FrameAllocator,
         lineage::{Lineage, PublishedUse, RetainedLineage},
     },
     sync::{KernelContext, QSpinLock},
 };
-use affine_abi::{status::StatusCode, syscall::PORT_CAPACITY_MAX};
+use affine_uf::{status::StatusCode, syscall::PORT_CAPACITY_MAX};
 use core::ptr::NonNull;
 use heapless::Deque;
 use intrusive_collections::{LinkedList, RBTree, UnsafeRef};
@@ -227,11 +228,13 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
 
     /// The caller owns the idle wait storage until it is linked. It retains
     /// this Port and the storage until it finishes or cancels the wait.
+    /// A faulting caller retains the Task containing its phase for that
+    /// same interval.
     pub(super) unsafe fn submit(
         &self,
         context: &mut KernelContext<'_>,
         wait: *mut Wait<'a, 'ipl>,
-        request: Request,
+        request: Request<'_>,
         deadline: Deadline,
         timing: &TimingFacilities,
     ) -> Result<bool, StatusCode> {
@@ -250,7 +253,7 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
                         Request::Call { .. } | Request::CallRecord { .. } | Request::Send(_) => {
                             StatusCode::PEER_CLOSED
                         }
-                        Request::Fault(_) => StatusCode::HANDLER_UNAVAILABLE,
+                        Request::Fault { .. } => StatusCode::HANDLER_UNAVAILABLE,
                     });
                 }
                 if prune_expired(&mut state.receivers, held, timing)? {
@@ -285,7 +288,10 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
                     Request::Call { badge, .. } | Request::CallRecord { badge } => {
                         wait.badge.set(badge)
                     }
-                    Request::Fault(notice) => wait.fault.set(Some(notice)),
+                    Request::Fault { notice, task_phase } => {
+                        wait.fault.set(Some(notice));
+                        wait.fault_task.set(task_phase.map(NonNull::from));
+                    }
                     Request::Send(_) => unreachable!(),
                 }
                 if let Some(receiver) = state.receivers.pop_front() {
@@ -301,7 +307,7 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
                             state.callers.push_back(wait);
                             return Ok(Some(true));
                         }
-                        Request::Fault(_) => [0; 3],
+                        Request::Fault { .. } => [0; 3],
                         Request::Send(_) => unreachable!(),
                     };
                     wait.begin(held, deadline, Phase::Calling { token, words });
@@ -433,26 +439,13 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
         context: &mut KernelContext<'_>,
         token: u64,
         lineage: Lineage<'a, 'ipl>,
-        record: Option<(&IpcTransfers<'a, 'ipl>, &TimingFacilities)>,
     ) -> Result<(), StatusCode> {
         let mut authority = Some(lineage);
         let result = port.get().state.with(context, |state, held| {
             let mut caller = state.delivered.find_mut(&token);
             let Some(wait) = caller.get() else {
-                return if record.is_some() {
-                    Err(StatusCode::CALL_CANCELLED)
-                } else {
-                    Ok(())
-                };
+                return Ok(());
             };
-            if let Some((transfers, timing)) = record {
-                if wait.lend_result.get().is_some() || wait.deadline.get().check(timing)? {
-                    return Err(StatusCode::CALL_CANCELLED);
-                }
-                for transfer in transfers.iter().flatten() {
-                    transfer.lineage().check_live()?;
-                }
-            }
             let lineage = authority.as_ref().unwrap();
             if lineage.descendant_identity().is_none() {
                 return Ok(());
@@ -466,9 +459,7 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
                 )
             };
             if let Err(status) = result {
-                if record.is_none() {
-                    wake(held, caller.remove().unwrap(), Err(status));
-                }
+                wake(held, caller.remove().unwrap(), Err(status));
                 return Err(status);
             }
             wait.reply_lineage
@@ -479,6 +470,41 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
             authority.release(context);
         }
         result
+    }
+
+    pub(super) fn commit_record(
+        port: &PortRef<'a, 'ipl>,
+        context: &mut KernelContext<'_>,
+        frames: &FrameAllocator<'ipl>,
+        token: u64,
+        timing: &TimingFacilities,
+        authority: &mut Option<Lineage<'a, 'ipl>>,
+        transfers: &mut IpcTransfers<'a, 'ipl>,
+        publish: impl FnOnce(&mut IpcTransfers<'a, 'ipl>),
+    ) -> Result<(), StatusCode> {
+        port.get().state.with(context, |state, held| {
+            let caller = state.delivered.find(&token);
+            let wait = caller.get().ok_or(StatusCode::CALL_CANCELLED)?;
+            if wait.lend_result.get().is_some() || wait.deadline.get().check(timing)? {
+                return Err(StatusCode::CALL_CANCELLED);
+            }
+
+            let lineage = authority.as_ref().expect("RECORD DELIVERY OWNS REPLY AUTHORITY");
+            let derived = lineage.descendant_identity().is_some();
+            let target = PublishedUse::Reply(port.published_address(), NonNull::from(wait).cast());
+            // The Port lock pins the wait and serializes reply use with
+            // cancellation. The index lock orders slot installation and
+            // the reply use against every lineage barrier.
+            unsafe {
+                frames.commit_ipc_transfers(
+                    held, transfers, (lineage, &wait.reply_use, target), publish,
+                )?;
+            }
+            if derived {
+                wait.reply_lineage.set(authority.take().unwrap().into_retained());
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn begin_lend(
@@ -633,14 +659,14 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
         self.state.with(context, |state, _| {
             let caller = state.delivered.find(&token);
             let wait = caller.get().ok_or(StatusCode::FAULT_CLOSED)?;
-            wait.check_reply_authority()?;
-            wait.fault.get().ok_or(StatusCode::FAULT_CLOSED)
+            wait.fault_for_reply()
         })
     }
 
     pub(super) fn resolve_fault(
         &self,
         context: &mut KernelContext<'_>,
+        frames: &FrameAllocator<'_>,
         token: u64,
         action: u64,
         edits: [u64; 3],
@@ -648,15 +674,43 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
         self.state.with(context, |state, held| {
             let mut caller = state.delivered.find_mut(&token);
             let wait = caller.get().ok_or(StatusCode::FAULT_CLOSED)?;
-            wait.check_reply_authority()?;
-            let notice = wait.fault.get().ok_or(StatusCode::FAULT_CLOSED)?;
-            let resolution = notice.resolve(action, edits)?;
+            let resolution = frames.with_publication_barrier(held, || {
+                wait.fault_for_reply()?.resolve(action, edits)
+            })?;
             wake(
                 held,
                 caller.remove().unwrap(),
                 Ok(Delivery::FaultReply(resolution)),
             );
             Ok(())
+        })
+    }
+
+    pub(super) fn resolve_mapped_fault<const HELD: u8>(
+        &self,
+        context: &mut KernelContext<'_, HELD>,
+        token: u64,
+        notice: Notice,
+        leaf: LeafCommit<'_, 'a, 'ipl>,
+        authorize: impl FnOnce() -> Result<(), StatusCode>,
+    ) -> Result<PublishedLeaf, StatusCode> {
+        self.state.with(context, |state, held| {
+            let mut caller = state.delivered.find_mut(&token);
+            let wait = caller.get().ok_or(StatusCode::FAULT_CLOSED)?;
+            if wait.fault.get() != Some(notice) {
+                return Err(StatusCode::FAULT_CLOSED);
+            }
+            let resolution = notice.resolve(affine_uf::fault::RETRY, [0; 3])?;
+            let published = leaf.publish_if(held, || {
+                wait.fault_for_reply()?;
+                authorize()
+            })?;
+            wake(
+                held,
+                caller.remove().unwrap(),
+                Ok(Delivery::FaultReply(resolution)),
+            );
+            Ok(published)
         })
     }
 
@@ -733,6 +787,7 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
                 unreachable!("PORT WAKE WITHOUT A RESULT");
             };
             wait.fault.set(None);
+            wait.fault_task.set(None);
             wait.message.set(None);
             (
                 result,
@@ -780,6 +835,7 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
                 Phase::Idle => unreachable!("CANCELLATION WITHOUT AN ACTIVE PORT WAIT"),
             }
             node.fault.set(None);
+            node.fault_task.set(None);
             node.message.set(None);
             node.phase.set(Phase::Idle);
             Some((Self::take_reply_authority(held, frames, node), unsafe {

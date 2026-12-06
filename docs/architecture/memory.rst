@@ -63,10 +63,26 @@ call returns ``invalid_address`` before changing any mapping.
 The range form removes Region-backed mappings only and skips holes and
 nucleus-owned mappings. It returns the number of removed mappings in R3
 and zeros in R4 and R5. Each removal becomes visible after its
-invalidation completes. The calling Thread retains its cursor across
-preemption, budget replenishment and stop/resume. Killing the Thread
-discards the cursor and leaves completed removals in effect. Normal
-teardown of the Thread's capabilities still applies.
+invalidation completes. The Thread's control page already has room for
+the cursor, so admitting the range requires no new Pool charge. The
+calling Thread retains its cursor across
+preemption, budget replenishment and stop/resume. It resolves the same
+generation-checked Space handle before each batch. Moving or closing that
+handle between batches ends the call with ``invalid_handle``.
+If another CPU owns the Space edit lock, scheduled unmap yields and retries
+with the same cursor on a later dispatch. This also applies to the
+single-mapping removal and its separate reclamation step.
+
+Killing the Thread discards the cursor and leaves completed removals in
+effect. The kernel performs the usual capability teardown for a private
+execution domain. For a surviving Space, a holder with ``MANAGE`` can submit
+the range again. With the range held stable against new mappings, the new
+call removes and counts the remaining mappings. An empty table left by a
+completed leaf removal remains attached and charged to the Space. A later
+range unmap covering the table can reclaim it, or Space teardown can release
+it. Single-mapping unmap also separates leaf removal from empty-table
+reclamation. Once the leaf removal commits, a later handle change may
+skip the reclamation step and the single-mapping call still succeeds.
 
 Invalidation contract
 ---------------------

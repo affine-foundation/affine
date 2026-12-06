@@ -2,6 +2,7 @@
 // Copyright (C) 2026 assembler-0
 
 use super::*;
+use crate::sys::task::Task;
 
 impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
     pub(in crate::sys) fn cspace_incarnation(&self) -> core::num::NonZeroU64 {
@@ -36,7 +37,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
     pub(in crate::sys) fn prepare_ipc_lend(
         &mut self,
         context: &mut KernelContext<'_>,
-        transfer: affine_abi::ipc::CapabilityTransfer,
+        transfer: affine_uf::ipc::CapabilityTransfer,
     ) -> Result<Capability<'a, 'ipl>, StatusCode> {
         let required = Rights::READ | Rights::WINDOW;
         let end = transfer.region_offset.checked_add(transfer.region_length);
@@ -131,7 +132,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
             | Rights::DUP
             | Rights::SET_BADGE
             | Rights::REVOKE;
-        if !valid.contains(rights) || capacity > affine_abi::syscall::PORT_CAPACITY_MAX {
+        if !valid.contains(rights) || capacity > affine_uf::syscall::PORT_CAPACITY_MAX {
             return Err(StatusCode::INVALID_ARGUMENT);
         }
         self.slots.insert_from(funding, index, |cap| {
@@ -374,7 +375,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         &mut self,
         handle: Handle,
     ) -> Result<&mut SpaceOwner<'a, 'ipl>, StatusCode> {
-        self.slots.get_mut(handle)?.managed_space()
+        self.managed_space(handle)
     }
 
     pub(in crate::sys) fn grow_boot_slots(
@@ -415,7 +416,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
     pub(in crate::sys) fn css_device_info(
         &self,
         handle: Handle,
-    ) -> Result<affine_abi::device::CssDeviceInfo, StatusCode> {
+    ) -> Result<affine_uf::device::CssDeviceInfo, StatusCode> {
         self.device_authority(handle, Rights::QUERY)
             .map(|access| access.device.get().css_info())
     }
@@ -656,17 +657,39 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         rights: Rights,
     ) -> Result<(), StatusCode> {
         let permissions = mapping_permissions(rights)?;
-        let (space, owner, lineage) = self.mapping_objects(space, region, rights)?;
-        if offset >= owner.get().physical().byte_len() || !offset.is_multiple_of(PAGE_SIZE) {
-            return Err(StatusCode::INVALID_ADDRESS);
-        }
-        let region_range = owner.get().physical();
-        let physical = affine_abi::address::PhysRange::from_start_len(
-            affine_abi::address::PhysAddr::new(region_range.start().get() + offset),
-            PAGE_SIZE,
-        )
-        .map_err(|_| StatusCode::INVALID_ADDRESS)?;
+        let ((space, _), owner, lineage) = self.mapping_objects(space, region, rights)?;
+        let physical = mapping_page(owner, offset)?;
         Ok(space.map_physical_region(context, address, owner, physical, lineage, permissions)?)
+    }
+
+    pub(in crate::sys) fn fault_map_retry(
+        &mut self,
+        context: &mut KernelContext<'_>,
+        reply: &Reply<'a, 'ipl>,
+        space: Handle,
+        region: Handle,
+        offset: u64,
+        rights: Rights,
+    ) -> Result<(), StatusCode> {
+        let port = reply.port.get();
+        let notice = port.inspect_fault(context, reply.token)?;
+        let (asce, address) = notice.mapping(rights)?;
+        let permissions = mapping_permissions(rights)?;
+        let ((space, space_lineage), owner, lineage) =
+            self.mapping_objects(space, region, rights)?;
+        if space.asce_bits() != asce {
+            return Err(StatusCode::INVALID_ARGUMENT);
+        }
+        let physical = mapping_page(owner, offset)?;
+        space.map_fault_page(
+            context, address, owner, physical, lineage, permissions,
+            |held, leaf| {
+                port.resolve_mapped_fault(held, reply.token, notice, leaf, || {
+                    space_lineage.check_live()?;
+                    lineage.check_live()
+                })
+            },
+        )
     }
 
     pub fn space_protect(
@@ -678,7 +701,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         rights: Rights,
     ) -> Result<(), StatusCode> {
         let permissions = mapping_permissions(rights)?;
-        let (space, owner, lineage) = self.mapping_objects(space, region, rights)?;
+        let ((space, _), owner, lineage) = self.mapping_objects(space, region, rights)?;
         Ok(space.protect_region(context, address, owner, lineage, permissions)?)
     }
 
@@ -692,7 +715,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         rights: Rights,
     ) -> Result<(), StatusCode> {
         let permissions = mapping_permissions(rights)?;
-        let (space, owner, lineage) = self.mapping_objects(space, region, rights)?;
+        let ((space, _), owner, lineage) = self.mapping_objects(space, region, rights)?;
         Ok(space.replace_region(context, address, owner, lineage, expected, permissions)?)
     }
 
@@ -703,7 +726,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         rights: Rights,
     ) -> Result<
         (
-            &mut SpaceOwner<'a, 'ipl>,
+            (&mut SpaceOwner<'a, 'ipl>, &Lineage<'a, 'ipl>),
             &RegionRef<'a, 'ipl>,
             &Lineage<'a, 'ipl>,
         ),
@@ -752,7 +775,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         &mut self,
         handle: Handle,
     ) -> Result<&mut SpaceOwner<'a, 'ipl>, StatusCode> {
-        self.slots.get_mut(handle)?.managed_space()
+        self.slots.get_mut(handle)?.managed_space().map(|(space, _)| space)
     }
 
     pub fn create_thread(
@@ -786,6 +809,8 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
                     active: AtomicPtr::new(ptr::null_mut()),
                     window_inbox: AtomicPtr::new(ptr::null_mut()),
                     window_link: LinkedListAtomicLink::new(),
+                    task_link: LinkedListAtomicLink::new(),
+                    task_close_link: LinkedListAtomicLink::new(),
                     window_request: QSpinLock::new(None),
                     frames: pool.allocator(),
                     snapshot: QSpinLock::new(ThreadSnapshot::Inactive),
@@ -797,7 +822,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
                     }),
                     fault_entry: LiveUse::new(),
                     ipc_transfer_uses: [const { LiveUse::new() };
-                        affine_abi::ipc::MESSAGE_TRANSFERS_MAX],
+                        affine_uf::ipc::MESSAGE_TRANSFERS_MAX],
                     lend_wake: crate::sys::port::LendWake::new(),
                     setup: QSpinLock::new(ThreadSetup {
                         cpu: None,
@@ -811,149 +836,136 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         })
     }
 
-    /// Convert an unconfigured capability-backed ThreadRecord into the
-    /// identity used by the scheduler-created root Thread. Its pre-start
-    /// execution resources are discarded because the scheduler owns the
-    /// actual control page and ART context.
+    #[cfg(feature = "ipl-tests")]
     pub(crate) fn take_scheduler_identity(
         &mut self,
         context: &mut KernelContext<'_>,
         handle: Handle,
     ) -> Result<ThreadRef<'a, 'ipl>, StatusCode> {
-        let cap = self.slots.get_mut(handle)?;
-        cap.require(Rights::MANAGE)?;
-        let Object::Thread(thread) = &cap.object else {
-            return Err(StatusCode::WRONG_TYPE);
-        };
-        let identity = thread.try_clone()?;
-        let (control, art) = thread.get().setup.with(context, |setup, _| {
-            if setup.configuration.is_some() {
-                return Err(StatusCode::BUSY);
-            }
-            Ok((setup.control.take(), setup.art.take()))
-        })?;
-        if let Some(control) = control {
-            unsafe { control.release(context) };
-        }
-        if let Some(art) = art {
-            unsafe { art.release(context) };
-        }
+        let (identity, control, art) = self.take_unconfigured_thread(context, handle)?;
+        unsafe { control.release(context) };
+        unsafe { art.release(context) };
         Ok(identity)
     }
 
-    pub fn configure_thread(
+    fn take_unconfigured_thread(
+        &self,
+        context: &mut KernelContext<'_>,
+        handle: Handle,
+    ) -> Result<(ThreadRef<'a, 'ipl>, FrameRun<'a, 'ipl>, ArtContext<'a, 'ipl>), StatusCode> {
+        let thread = self.thread_authority(handle, Rights::MANAGE)?;
+        thread.get().setup.with(context, |setup, _| {
+            setup.check_configurable()?;
+            Ok((
+                thread.try_clone()?,
+                setup.control.take().unwrap(),
+                setup.art.take().unwrap(),
+            ))
+        })
+    }
+
+    pub(crate) fn configure_thread(
         &mut self,
         context: &mut KernelContext<'_>,
-        thread_handle: Handle,
-        space_handle: Handle,
-        cspace_handle: Handle,
-        budget_handle: Handle,
+        thread: Handle,
+        target: ThreadTarget,
+        budget: Handle,
         initial: InitialRegisters,
         lend_slots: u8,
     ) -> Result<(), StatusCode> {
-        let thread_cap = self.slots.get_mut(thread_handle)?;
-        thread_cap.require(Rights::MANAGE)?;
-        let Object::Thread(thread) = &mut thread_cap.object else {
-            return Err(StatusCode::WRONG_TYPE);
-        };
-        thread.get().setup.with(context, |setup, _| {
-            if setup.configuration.is_some() {
-                Err(StatusCode::BUSY)
-            } else if setup.control.is_none() {
-                Err(StatusCode::PEER_CLOSED)
-            } else {
-                Ok(())
-            }
-        })?;
-        let cspace = self.slots.get(cspace_handle)?;
-        cspace.require(Rights::MANAGE)?;
-        if !matches!(cspace.object, Object::CSpace(_)) {
-            return Err(StatusCode::WRONG_TYPE);
-        }
-        let space = self.slots.get(space_handle)?;
-        space.require(Rights::MANAGE)?;
-        let Object::Space { space, .. } = &space.object else {
-            return Err(StatusCode::WRONG_TYPE);
-        };
-        let budget = self.slots.get(budget_handle)?;
+        let thread = self.thread_authority(thread, Rights::MANAGE)?;
+        thread
+            .get()
+            .setup
+            .with(context, |setup, _| setup.check_configurable())?;
+        let budget = self.slots.get(budget)?;
         budget.require(Rights::MANAGE)?;
         let Object::Budget(budget) = &budget.object else {
             return Err(StatusCode::WRONG_TYPE);
         };
-        let entry = VirtAddr::new(initial.entry);
-        let stack = VirtAddr::new(initial.stack);
-        if initial.entry >= KERNEL_VIRTUAL_OFFSET
-            || !initial.entry.is_multiple_of(2)
-            || !space
-                .translate(context, entry)
-                .is_some_and(|mapping| mapping.executable)
-        {
-            return Err(StatusCode::INVALID_ADDRESS);
-        }
-        if initial.stack != 0 {
-            let last = initial
-                .stack
-                .checked_add(STACK_FRAME_SIZE as u64 - 1)
-                .filter(|address| *address < KERNEL_VIRTUAL_OFFSET)
-                .ok_or(StatusCode::INVALID_ADDRESS)?;
-            if !initial.stack.is_multiple_of(8)
-                || initial.stack / PAGE_SIZE != last / PAGE_SIZE
-                || !space
-                    .translate(context, stack)
-                    .is_some_and(|mapping| mapping.writable && !mapping.executable)
-            {
-                return Err(StatusCode::INVALID_ADDRESS);
+        let space = match target {
+            ThreadTarget::Private { space, cspace } => {
+                let cspace = self.slots.get(cspace)?;
+                cspace.require(Rights::MANAGE)?;
+                if !matches!(cspace.object, Object::CSpace(_)) {
+                    return Err(StatusCode::WRONG_TYPE);
+                }
+                let space = self.slots.get(space)?;
+                space.require(Rights::MANAGE)?;
+                let Object::Space { space, .. } = &space.object else {
+                    return Err(StatusCode::WRONG_TYPE);
+                };
+                space.reference().try_clone()?
             }
-        }
-
-        let space = space.reference().try_clone()?;
-        let budget = match Budget::bind(budget, context, initial.priority) {
-            Ok(budget) => budget,
+            ThreadTarget::Shared(task) => self.task_authority(task, Rights::MANAGE)?
+                .get()
+                .retain_space(context)?,
+        };
+        let reserved = (|| {
+            let registers = initial_context(context, space.get(), initial)?;
+            let identity = thread.try_clone()?;
+            match Budget::bind(budget, context, initial.priority) {
+                Ok(budget) => Ok((registers, identity, budget)),
+                Err(error) => {
+                    identity.release(context, |_, _| unreachable!("THREAD CAPABILITY LOST"));
+                    Err(StatusCode::from(error))
+                }
+            }
+        })();
+        let (registers, identity, budget) = match reserved {
+            Ok(reserved) => reserved,
             Err(error) => {
                 space.close(context);
-                return Err(error.into());
+                return Err(error);
             }
         };
-        // The object types ensure that all four live handles name distinct
-        // slots. The CSpace borrow above excluded concurrent mutation.
-        let Ok(Capability {
-            object: Object::CSpace(cspace),
-            ..
-        }) = self.slots.remove(cspace_handle)
-        else {
-            unreachable!()
-        };
-        let Ok(Capability {
-            object: Object::Thread(thread),
-            ..
-        }) = self.slots.get_mut(thread_handle)
-        else {
-            unreachable!()
-        };
-        let thread = thread.get();
-        thread
-            .setup
-            .with(context, |setup, _| -> Result<(), StatusCode> {
-                let mut art = setup.art.take().ok_or(StatusCode::NOT_QUIESCENT)?;
-                art.set_lend_slots(lend_slots);
-                setup.cpu = Some(budget.cpu());
-                setup.configuration = Some(ThreadConfiguration {
-                    registers: Context::new(entry, stack, initial.arguments),
-                    art,
-                    space,
-                    cspace,
-                    priority: initial.priority,
-                    budget,
-                });
-                Ok(())
-            })?;
-        thread.publish_snapshot(
-            context,
-            ThreadState::Configured,
-            [initial.entry, initial.stack],
-            0,
-        );
-        Ok(())
+
+        let record = identity.get();
+        let mut space = Some(space);
+        let mut budget = Some(budget);
+        let result = record.setup.with(context, |setup, held| {
+            setup.check_configurable()?;
+            let domain = match target {
+                ThreadTarget::Private { cspace, .. } => {
+                    // The CSpace gate protects the checked slot through commit.
+                    let Ok(Capability { object: Object::CSpace(table), .. }) =
+                        self.slots.remove(cspace)
+                    else {
+                        unreachable!("CHECKED CSPACE SLOT CHANGED");
+                    };
+                    ThreadDomain::Private(Task::new(
+                        space.take().unwrap(),
+                        ObjectSpace { table, dat: self.dat },
+                    ))
+                }
+                ThreadTarget::Shared(task) => ThreadDomain::Shared(SharedTask::admit(
+                    self.task_authority(task, Rights::MANAGE)?, &identity, held,
+                )?),
+            };
+            let budget = budget.take().unwrap();
+            let mut art = setup.art.take().unwrap();
+            art.set_lend_slots(lend_slots);
+            setup.cpu = Some(budget.cpu());
+            setup.configuration = Some(ThreadConfiguration {
+                registers,
+                art,
+                domain,
+                priority: initial.priority,
+                budget,
+            });
+            record.publish_snapshot(
+                held, ThreadState::Configured, [initial.entry, initial.stack], 0,
+            );
+            Ok(())
+        });
+        if let Some(space) = space {
+            space.close(context);
+        }
+        if let Some(budget) = budget {
+            budget.release(context);
+        }
+        identity.release(context, |_, _| unreachable!("THREAD CAPABILITY LOST"));
+        result
     }
 
     pub(crate) fn prepare_start<const RANK: u8>(
@@ -968,13 +980,15 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
             return Err(StatusCode::WRONG_TYPE);
         };
         let record = thread.get();
-        let (identity, control, configuration) = record.setup.with(context, |setup, _| {
-            if setup.configuration.is_none() {
-                return Err(setup.inactive_status());
-            }
-            // A failed notification leaves the prepared resources attached.
-            notify()?;
+        let (identity, control, configuration) = record.setup.with(context, |setup, held| {
+            let configuration = setup.configuration.as_ref().ok_or_else(|| setup.inactive_status())?;
+            configuration.domain.admit_start(held)?;
             let identity = thread.try_clone()?;
+            // A failed notification leaves the prepared resources attached.
+            if let Err(status) = notify() {
+                identity.release(held, |_, _| unreachable!("THREAD CAPABILITY LOST"));
+                return Err(status);
+            }
             Ok((
                 identity,
                 setup.control.take().unwrap(),
@@ -987,28 +1001,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
             configuration.registers.instruction_and_stack(),
             0,
         );
-        let ThreadConfiguration {
-            registers,
-            art,
-            space,
-            cspace,
-            priority,
-            budget,
-        } = configuration;
-        let objects = ObjectSpace {
-            table: cspace,
-            dat: self.dat,
-        };
-        Ok(PreparedThread {
-            identity,
-            control,
-            registers,
-            art,
-            space,
-            objects,
-            priority,
-            budget,
-        })
+        Ok(PreparedThread::new(identity, control, configuration))
     }
 
     pub(crate) fn thread_authority(
@@ -1090,45 +1083,17 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
     }
 
     pub(in crate::sys) fn retire_before_start(
-        &mut self,
+        &self,
         context: &mut KernelContext<'_>,
         handle: Handle,
-    ) -> Result<
-        (
-            ThreadRef<'a, 'ipl>,
-            FrameRun<'a, 'ipl>,
-            ObjectRetirement<'a, 'ipl>,
-        ),
-        StatusCode,
-    > {
+    ) -> Result<(ThreadRef<'a, 'ipl>, UnstartedRetirement<'a, 'ipl>), StatusCode> {
         let identity = self.thread_authority(handle, Rights::MANAGE)?.try_clone()?;
-        let record = identity.get();
-        let setup = record.setup.with(context, |setup, _| {
-            let control = setup.control.take().ok_or(StatusCode::PEER_CLOSED)?;
-            Ok((control, setup.art.take(), setup.configuration.take()))
-        });
-        let (control, art, configuration) = match setup {
-            Ok(setup) => setup,
-            Err(status) => {
-                identity.release(context, |_, _| unreachable!("THREAD CAPABILITY LOST"));
-                return Err(status);
-            }
-        };
-        record.close_fault(context);
-        let mut work = ObjectRetirement::new();
-        let mut registers = [0; 2];
-        if let Some(configuration) = configuration {
-            registers = configuration.registers.instruction_and_stack();
-            unsafe { configuration.art.release(context) };
-            configuration.budget.release(context);
-            work.retire_space(context, configuration.space);
-            work.cspaces.push_front(configuration.cspace.into_closing());
+        if let Some(work) = identity.get().retire_before_start(context) {
+            Ok((identity, work))
+        } else {
+            identity.release(context, |_, _| unreachable!("THREAD CAPABILITY LOST"));
+            Err(StatusCode::PEER_CLOSED)
         }
-        if let Some(art) = art {
-            unsafe { art.release(context) };
-        }
-        record.publish_snapshot(context, ThreadState::Closing, registers, 0);
-        Ok((identity, control, work))
     }
 
     pub fn create_budget(
@@ -1266,6 +1231,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
             Object::Device { device, .. } => (ObjectType::Device, device.get().incarnation),
             Object::Reply(_) => return Err(StatusCode::MISSING_RIGHT),
             Object::Thread(thread) => (ObjectType::Thread, thread.get().incarnation),
+            Object::Task(task) => (ObjectType::Task, task.get().incarnation),
         };
         Ok((kind, cap.rights, incarnation))
     }
@@ -1313,6 +1279,17 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         context: &mut KernelContext<'_>,
         handle: Handle,
     ) -> Result<(), StatusCode> {
+        if let Some(work) = self.begin_close(context, handle)? {
+            work.drain(context);
+        }
+        Ok(())
+    }
+
+    pub(in crate::sys) fn begin_close(
+        &mut self,
+        context: &mut KernelContext<'_>,
+        handle: Handle,
+    ) -> Result<Option<ObjectRetirement<'a, 'ipl>>, StatusCode> {
         if self
             .slots
             .get(handle)?
@@ -1322,10 +1299,11 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         {
             return Err(StatusCode::BUSY);
         }
-        let mut pending = ObjectRetirement::new();
-        self.slots.remove(handle)?.retire(context, &mut pending);
-        pending.drain(context);
-        Ok(())
+        // Removing the slot advances its generation. The retirement
+        // cursor owns any unfinished work without holding this CSpace gate.
+        let mut work = ObjectRetirement::new();
+        self.slots.remove(handle)?.retire(context, &mut work);
+        Ok((!work.is_empty()).then_some(work))
     }
 
     pub(crate) fn revoke(
@@ -1372,4 +1350,86 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         pending.drain(context);
         Ok(true)
     }
+}
+
+impl<'a, 'ipl> PreparedThread<'a, 'ipl> {
+    pub(in crate::sys) fn initial(
+        context: &mut KernelContext<'_>,
+        handle: Handle,
+        task: Task<'a, 'ipl>,
+        registers: Context,
+        priority: u8,
+        budget: BoundBudget<'a, 'ipl>,
+    ) -> Result<Self, StatusCode> {
+        let reserved = task
+            .objects
+            .access()
+            .take_unconfigured_thread(context, handle);
+        match reserved {
+            Ok((identity, control, art)) => Ok(Self::new(
+                identity,
+                control,
+                ThreadConfiguration {
+                    registers,
+                    art,
+                    domain: ThreadDomain::Private(task),
+                    priority,
+                    budget,
+                },
+            )),
+            Err(status) => {
+                budget.release(context);
+                task.destroy(context);
+                Err(status)
+            }
+        }
+    }
+}
+
+fn mapping_page(
+    owner: &RegionRef<'_, '_>,
+    offset: u64,
+) -> Result<affine_uf::address::PhysRange, StatusCode> {
+    use affine_uf::address::{PhysAddr, PhysRange};
+
+    let extent = owner.get().physical();
+    if offset >= extent.byte_len() || !offset.is_multiple_of(PAGE_SIZE) {
+        return Err(StatusCode::INVALID_ADDRESS);
+    }
+    PhysRange::from_start_len(PhysAddr::new(extent.start().get() + offset), PAGE_SIZE)
+        .map_err(|_| StatusCode::INVALID_ADDRESS)
+}
+
+fn initial_context(
+    context: &mut KernelContext<'_>,
+    space: &AddressSpace<'_, '_>,
+    initial: InitialRegisters,
+) -> Result<Context, StatusCode> {
+    let entry = VirtAddr::new(initial.entry);
+    let stack = VirtAddr::new(initial.stack);
+    if initial.entry >= KERNEL_VIRTUAL_OFFSET
+        || !initial.entry.is_multiple_of(2)
+        || !space
+            .mapping(context, entry)
+            .is_some_and(|mapping| mapping.executable)
+    {
+        return Err(StatusCode::INVALID_ADDRESS);
+    }
+    if initial.stack != 0 {
+        let last = initial
+            .stack
+            .checked_add(STACK_FRAME_SIZE as u64 - 1)
+            .filter(|address| *address < KERNEL_VIRTUAL_OFFSET)
+            .ok_or(StatusCode::INVALID_ADDRESS)?;
+        if !initial.stack.is_multiple_of(8)
+            || initial.stack / PAGE_SIZE != last / PAGE_SIZE
+            || !space
+                .mapping(context, stack)
+                .is_some_and(|mapping| mapping.writable && !mapping.executable)
+        {
+            return Err(StatusCode::INVALID_ADDRESS);
+        }
+    }
+
+    Ok(Context::new(entry, stack, initial.arguments))
 }

@@ -160,7 +160,7 @@ Accessor routines
 -----------------
 
 The accessors (``read``, ``write``, ``compare``, ``zero``, ``copy_to``) are
-assembly routines in libzx. They run in problem state. Each one:
+assembly routines in ``affine-uf``. They run in problem state. Each one:
 
 1. switches the PSW address-space control to access-register mode with
    SET ADDRESS SPACE CONTROL, or uses MVCOS operand controls that name

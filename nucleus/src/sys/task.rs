@@ -7,7 +7,7 @@ use crate::{
     mm::{dat::SpaceRef, frames::FrameAllocator, pool::Pool},
     sync::{KernelContext, QSpinLock},
 };
-use affine_abi::{status::StatusCode, task::TaskState};
+use affine_uf::{status::StatusCode, task::TaskState};
 use core::{
     cell::UnsafeCell,
     ptr,

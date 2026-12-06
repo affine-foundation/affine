@@ -6,7 +6,7 @@ mod process;
 mod slots;
 mod storage;
 
-use affine_abi::{
+use affine_uf::{
     bootstrap::Manifest,
     machine::MachineInfo,
     object::{Handle, ObjectType, Rights},
@@ -22,7 +22,7 @@ use affine_demo::{
     control::{self, NULL, now},
     evidence,
 };
-use affine_zx::syscall;
+use affine_uf::syscall;
 use image::Image;
 use inventory::Inventory;
 use process::Process;

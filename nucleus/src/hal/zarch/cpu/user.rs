@@ -3,10 +3,7 @@
 
 use super::{
     art::ArtContext,
-    clock::{
-        TodTicks,
-        timer::{TimerError, TimerInterrupt},
-    },
+    clock::timer::{DispatchTimer, TimerInterrupt},
     ctlreg::{Cr0, Cr1, Cr2, Cr3, Cr5, Cr7},
     interrupt::InterruptFrame,
     ipi::purge_local_alb,
@@ -18,10 +15,10 @@ use super::{
     types,
 };
 use crate::sys::device;
-use affine_abi::{
+use affine_uf::{
     address::{VirtAddr, VirtRange},
     fault::Edits,
-    object::Handle,
+    object::{Handle, Rights},
     status::StatusCode,
 };
 use affine_messages::{Diagnostic, Record, ids};
@@ -57,13 +54,19 @@ pub enum Event {
     },
     SpaceUnmap {
         handle: Handle,
-        range: VirtRange,
+        target: UnmapTarget,
     },
     Capability {
         handle: Handle,
         close: bool,
     },
     Fault(ProgramFault),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnmapTarget {
+    Single(VirtAddr),
+    Range(VirtRange),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,6 +116,12 @@ pub enum PortOperation {
         port: Handle,
     },
     FaultInfo,
+    FaultMapRetry {
+        space: Handle,
+        region: Handle,
+        offset: u64,
+        rights: Rights,
+    },
     FaultReply {
         action: u64,
         edits: [u64; 3],
@@ -121,14 +130,12 @@ pub enum PortOperation {
 
 pub struct Slice {
     pub event: Event,
-    pub remaining: i64,
 }
 
 #[derive(Debug)]
 pub enum DispatchError {
     Active,
     VectorUnavailable,
-    Timer(TimerError),
 }
 
 impl Diagnostic for DispatchError {
@@ -136,7 +143,6 @@ impl Diagnostic for DispatchError {
         match self {
             Self::Active => ids::AFNSYEX008E,
             Self::VectorUnavailable => ids::AFNSYEX010E,
-            Self::Timer(error) => error.record(),
         }
     }
 }
@@ -256,18 +262,18 @@ impl Context {
     }
 
     /// Runs with the paired primary ASCE and CSpace installed. The caller
-    /// owns the CPU and holds its external-interrupt mask disabled.
+    /// owns the CPU and holds its dispatch timer with interrupts masked.
     /// Execute the saved user continuation without holding Rust references
     /// across the user transition. An SVC can re-enter the kernel while the
     /// continuation is suspended, so both state objects remain raw pointers
     /// for the duration of `enter_user`.
-    pub unsafe fn run_raw<A: AccessList>(
+    pub(crate) unsafe fn run_raw<A: AccessList>(
         context: *mut Self,
-        cpu: &PerCpu,
+        timer: &DispatchTimer<'_>,
         access: *mut A,
-        ticks: TodTicks,
         program_call: Option<&ProgramCall<'_, '_>>,
     ) -> Result<Slice, DispatchError> {
+        let cpu = timer.cpu();
         let cr0 = unsafe { Cr0::read() };
         if !cr0.afp_register_control() || !cr0.vector_enablement_control() {
             return Err(DispatchError::VectorUnavailable);
@@ -316,15 +322,21 @@ impl Context {
             (*context).vector.write();
         }
 
-        let result = TimerInterrupt::arm_user_slice(cpu, ticks);
-        if result.is_ok() {
-            let enter = || unsafe { enter_user(&(*context).frame, &raw mut (*run_ptr).supervisor) };
-            if let Some(program_call) = program_call {
-                unsafe { program_call.run(enter) };
-            } else {
-                enter();
-            }
-            TimerInterrupt::CpuTimer.cancel_local(cpu);
+        if timer.expired() {
+            // Setup consumed the slice. The saved user context can resume
+            // after the scheduler replenishes its Budget or turn.
+            let slice = Slice { event: Event::SliceExpired };
+            unsafe { (*run_ptr).result = Some(((*context).frame, slice)) };
+        } else {
+            timer.with_user_delivery(|| {
+                let enter =
+                    || unsafe { enter_user(&(*context).frame, &raw mut (*run_ptr).supervisor) };
+                if let Some(program_call) = program_call {
+                    unsafe { program_call.run(enter) };
+                } else {
+                    enter();
+                }
+            });
             unsafe { (*context).vector.read() };
         }
 
@@ -338,7 +350,6 @@ impl Context {
             purge_local_alb();
         }
         cpu.active_user.0.store(ptr::null_mut(), Ordering::Release);
-        result.map_err(DispatchError::Timer)?;
         let Some((frame, slice)) = run.result else {
             crate::sys::panic::terminate(Some(ids::AFNSYEX008E));
         };
@@ -368,7 +379,6 @@ impl ActiveUser {
 
 pub(super) struct UserEntry<'a> {
     run: &'a mut Run,
-    remaining: i64,
 }
 
 impl UserEntry<'_> {
@@ -379,20 +389,11 @@ impl UserEntry<'_> {
             return None;
         }
         let run = unsafe { cpu.active_user.0.load(Ordering::Acquire).as_mut() }?;
-        Some(Self {
-            run,
-            remaining: TimerInterrupt::store_cpu_timer(),
-        })
+        Some(Self { run })
     }
 
     pub(super) fn finish(self, frame: &mut InterruptFrame, event: Event) {
-        self.run.result = Some((
-            *frame,
-            Slice {
-                event,
-                remaining: self.remaining,
-            },
-        ));
+        self.run.result = Some((*frame, Slice { event }));
         frame.psw = ZPsw {
             mask: PswMask::KERNEL_DAT,
             address: return_from_user as *const () as u64,
@@ -402,16 +403,15 @@ impl UserEntry<'_> {
     }
 
     pub(super) fn finish_svc(
-        mut self,
+        self,
         frame: &mut InterruptFrame,
         event: Event,
         cpu: &PerCpu,
         signal_deadline: u64,
     ) {
-        self.remaining = TimerInterrupt::store_cpu_timer();
         if event != Event::Interrupted {
             self.finish(frame, event);
-        } else if self.remaining <= 0 {
+        } else if TimerInterrupt::store_cpu_timer() <= 0 {
             self.finish(frame, Event::SliceExpired);
         } else if cpu.wakes.pending() || cpu.signal_timers.deadline() < signal_deadline {
             // Local work needs a scheduling decision before user return.

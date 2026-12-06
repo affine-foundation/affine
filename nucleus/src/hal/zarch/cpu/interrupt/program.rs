@@ -17,7 +17,12 @@ pub(super) extern "C" fn program(frame: &mut InterruptFrame) {
     if let Some(cpu) = percpu::current()
         && let Some(user) = unsafe { UserEntry::capture(cpu, frame) }
     {
-        let fault = ProgramFault::capture(interruption, frame.psw.address, &cpu.facilities);
+        let fault = ProgramFault::capture(
+            interruption,
+            frame.psw.address,
+            &frame.access_regs,
+            &cpu.facilities,
+        );
         user.finish(frame, Event::Fault(fault));
         return;
     }

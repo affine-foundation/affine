@@ -8,7 +8,7 @@ use crate::{
     sync::KernelContext,
     sys::objects::RetirementProgress,
 };
-use affine_abi::{object::Handle, status::StatusCode};
+use affine_uf::{object::Handle, status::StatusCode};
 
 impl<'a, 'ipl> Thread<'a, 'ipl> {
     pub(super) fn begin_capability(

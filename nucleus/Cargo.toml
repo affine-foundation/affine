@@ -13,12 +13,13 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-affine-abi = { path = "../abi" }
-affine-messages = { path = "../messages" }
+affine-ipl = { git = "https://github.com/affine-foundation/affine-ipl", tag = "v0.3.9", default-features = false, features = ["protocol"] }
+affine-uf = { git = "https://github.com/affine-foundation/affine-uf", tag = "v0.3.1" }
+affine-messages = { path = "messages" }
 bitflags = "2"
 bitvec = { version = "1.1", default-features = false }
 bitfield-struct = "0.13"
-ed25519-dalek = { version = "2.2", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false }
 intrusive-collections = { version = "0.10", default-features = false }
 elf = { version = "0.8", default-features = false }
 heapless = { version = "0.9", default-features = false }

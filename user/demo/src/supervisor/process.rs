@@ -5,13 +5,13 @@ use super::{
     image::{self, Image},
     slots::Slots,
 };
-use affine_abi::{
+use affine_uf::{
     object::{CSpaceSize, Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{BUDGET_CONFIG, THREAD_CONFIG, THREAD_EXIT_INFO, THREAD_KILL, THREAD_START},
     thread::{InitialRegisters, ThreadExit},
 };
-use affine_zx::syscall;
+use affine_uf::syscall;
 
 const PRIORITY: u8 = 210;
 

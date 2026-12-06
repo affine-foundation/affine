@@ -25,8 +25,8 @@ establishes quiescence.
   internal shared memory for SMC-D have their own interfaces.
 
 Affine discovers I/O subchannels at IPL and implements mediated
-command-mode I/O for line consoles, 3270 display terminals and read-only
-3390. Transport mode,
+command-mode I/O for line consoles, 3270 display terminals, read-only
+3390 and FICON channel-to-channel (FCTC) endpoints. Transport mode,
 queued I/O, zPCI, and the other machine interfaces listed above have no
 runtime backend in this tree. The *IBM Z Connectivity Handbook*
 (SG24-5444-24, chapters 1–5 and 7–9) describes how the platform presents
@@ -91,8 +91,8 @@ The IPL manifest supplies Device capabilities for the I/O subchannels
 discovered by STORE SUBCHANNEL. Command-mode CSS accepts requests from
 the IPL CPU. One request per Device may be in flight or awaiting result
 collection. The kernel stages the channel program in a private frame
-below 2 GiB. Console payloads use the staging frame and 3390 reads use
-format-2 IDAWs to reach the DMA binding.
+below 2 GiB. Console, terminal and FCTC payloads use the staging frame.
+3390 reads use format-2 IDAWs to reach the DMA binding.
 
 The command-mode backend owns subchannel routing, the completion and
 DMA bindings, and quarantined transfers. Its command validator identifies
@@ -127,8 +127,8 @@ R2 names a Device capability in all calls. Zero all unused arguments.
    * - ``0x183`` transfer_query
      - READ
      - R3 supplies the ticket. Returns ``would_block`` while the request is
-       active, or consumes the result. For 3270 input, R4 and R5 give the
-       destination in the caller's Space and its capacity. A short
+       active, or consumes the result. For 3270 and FCTC input, R4 and R5
+       give the destination in the caller's Space and its capacity. A short
        destination or a copy fault leaves the result available for retry.
    * - ``0x184`` transfer_cancel
      - WRITE
@@ -167,8 +167,8 @@ R2 names a Device capability in all calls. Zero all unused arguments.
        parent can only derive an extent it contains.
    * - ``0x18A`` device_listen
      - MANAGE
-     - Enables unsolicited status delivery for a supported 3270 Device
-       already identified by SENSE ID. Requires a whole-device capability
+     - Enables unsolicited status delivery for a supported 3270 or FCTC
+       Device already identified by SENSE ID. Requires a whole-device capability
        and a Port binding owned by the caller's CSpace.
    * - ``0x18B`` device_events
      - READ
@@ -185,8 +185,8 @@ A completion sends a Signal with the binding's badge and bit 0 set. The
 ticket returned by submit identifies the result even if the Port binding
 has since been revoked.
 
-A 3270 listener keeps its subchannel route enabled while idle. Unsolicited
-unit status sets bit 1 on the bound Signal independently of completion.
+A 3270 or FCTC listener keeps its subchannel route enabled while idle.
+Unsolicited unit status sets bit 1 on the bound Signal independently of completion.
 Request tickets remain distinct while the interruption parameter stays
 constant. Revoking the binding or listen authority schedules route
 retirement. When the last receive capability closes, the next service
@@ -236,6 +236,32 @@ count within the same range. The kernel stages input in a private frame
 and copies the completed bytes during ``transfer_query``. Both operations
 require an active listener owned by the caller's CSpace and return the
 transferred byte count in R3.
+
+Logical operations 7, 8 and 9 require a successful SENSE ID identifying
+control unit ``3088``, model ``1E``, device type ``0000``, and an active
+listener installed with ``device_listen``. The caller's CSpace must own
+the completion binding. The submitting CSpace owns the ticket through
+result collection, including after quarantine. The driver uses
+``device_events`` to read peer attention and can retry submission on
+``busy`` because no transfer was accepted.
+
+* Operation 7 submits one Read with R4 zero and a channel count of
+  1–3,072 bytes in R5. Collect the staged bytes with ``transfer_query``.
+  R3 returns the transferred count. A record sent by the peer can exceed
+  the channel count and be truncated at that count. The peers must agree
+  on the maximum record size. A short collection buffer is retryable.
+* Operation 8 submits one Write, taking the source in R4 and a length of
+  1–3,072 bytes in R5. The kernel snapshots the source before starting the
+  channel command. R3 returns the transferred count.
+* Operation 9 selects extended mode with R4 and R5 zero. Userspace
+  coordinates mode selection and peer readiness. This control command
+  has no payload. On success, R3 contains the channel-reported count and
+  R4 and R5 are zero.
+
+FCTC uses the ordinary transfer timeout, quarantine and scoped reset.
+After reset, the driver binds a new completion Port, identifies the
+endpoint again and re-enables listening. Peer selection, record framing
+and retry policy belong to userspace.
 
 Logical operation 3 reads one 3390 ECKD data record into a DMA binding.
 R4 points to a 24-byte big-endian descriptor and R5 equals 24. A successful
@@ -299,7 +325,7 @@ reply while it waits for I/O. The client receives only a send capability
 for the request Port and a read-only mapping of the buffer. The supervisor
 retains authority to revoke the driver's grants and recover the subchannel.
 
-The userspace protocol in ``affine_zx::dasd`` uses a register Port call.
+The userspace protocol in ``affine_uf::dasd`` uses a register Port call.
 The request words are operation 1, the packed cylinder/head/record
 address, and the byte count. The reply carries the status code, the
 transferred byte count on success, and a reserved zero word. Each

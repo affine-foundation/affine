@@ -57,7 +57,10 @@ transparently**. The caller sees one call.
 **REV-5.** If the caller dies midway, the barrier continues to deny new uses
 through the affected descendants. The scheduler takes over the cursor when
 the caller dies or stops. A holder with ``REVOKE`` authority for the lineage
-can also call ``cap_revoke`` to resume that cursor.
+can also call ``cap_revoke`` to resume that cursor. The scheduler can retain a
+queued entry after another caller finishes its epoch. If a later epoch
+needs the same queue entry, the entry carries the later epoch and retains
+its original record reference.
 A suspended syscall saves the branch incarnation and epoch. It pins its
 record only during a step, so an ancestor's sweep can finish while the
 descendant's caller is still waiting for CPU time.
@@ -65,8 +68,12 @@ descendant's caller is still waiting for CPU time.
 **REV-6.** ``cap_drop`` or ``obj_close`` on a root with an unfinished cursor
 completes the revocation first. No other path decides that case.
 
-**REV-7.** Cursor storage is reserved with the lineage record. Revocation
-does not require a new charge against the caller's Pool.
+**REV-7.** Cursor storage is reserved with the lineage record.
+``cap_revoke`` requires ``REVOKE`` on the invoking capability and uses no
+new Pool charge.
+Publishing the odd epoch under the allocator and live-use index locks
+commits the barrier. The syscall or scheduler advances the cursor until
+descendant slots and retained uses have drained.
 
 Selector ``0x07`` takes a handle with ``REVOKE`` in R2 and zero in R3 through
 R6. The epoch barrier invalidates a subtree while preserving its siblings
@@ -112,19 +119,33 @@ size has a documented upper bound in ``machine_info``.
 The restart limits query of ``machine_info`` uses R3 equal to 1 and R2 and
 R4 through R6 zero. It returns 16 range-unmap steps in R3, 16 revocation
 steps in R4 and zero in R5.
-An unmap step visits one leaf or skips the coverage of one invalid DAT entry.
-The scheduler charges the batch's CPU time to the caller's Budget. It
-checks the slice after each step and admits pending external
-interruptions and higher-priority work between batches.
+Range unmap counts each removed leaf, skipped DAT entry, or deferred table
+check against the step limit. A configuration-wide leaf or branch edit
+ends the batch. If leaf removal empties a page table, reclamation gets
+its own dispatch. The scheduler charges the batch's CPU time to the
+caller's Budget and admits pending external interruptions and
+higher-priority work between batches.
 
-Thread retirement uses storage reserved at Thread creation. Its scheduler
-detaches the execution context and releases the private CSpace and its Space
-reference in batches. If that reference is the last one, DAT invalidates
-the ASCE before reclaiming its tables and mappings. A step processes one
+Thread retirement uses storage reserved at Thread creation. The scheduler
+detaches the execution context and releases the Thread's resources in
+batches. A closing Task uses the same retirement steps for its shared CSpace
+and Space reference. A last Space reference keeps its backing pinned until
+a dedicated step invalidates the ASCE. That step ends the current retirement
+batch. Later steps reclaim the tables and mappings. Other steps process one
 capability slot, tracked Device, waiting Port sender, or DAT cursor advance.
 A DAT cursor advance can scan up to 32 entries and processes at most one
-live entry. The scheduler services one batch before checking interrupts and
-choosing the next Thread. Retirement is scheduler overhead.
+live entry. The scheduler checks pending interrupts and runnable work
+between batches. Retirement is scheduler overhead.
+
+Scheduled ``obj_close`` and ``cap_drop`` first complete any active revocation
+on the handle. Removing its slot commits the close and advances the slot
+generation. The calling Thread owns the remaining retirement cursor in its
+reserved control page and releases the CSpace gate between batches. Each
+batch is charged to the caller's Budget. A suspended caller retains its
+cursor. If the caller dies, the scheduler completes its committed close
+before publishing the Thread's exit. The syscall returns after its own
+retirement work completes. Independently retained references and device
+quarantine keep their ordinary lifetimes.
 
 The ``machine_info`` retirement limits query uses R3 equal to 3 and R2 and
 R4 through R6 zero. R3 returns the step limit per batch, currently 16.

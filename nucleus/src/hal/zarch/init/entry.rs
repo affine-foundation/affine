@@ -2,9 +2,10 @@
 // Copyright (C) 2026 assembler-0
 
 use crate::hal::zarch::cpu::{interrupt, types};
-use crate::hal::zarch::init::{protocol, start};
+use crate::hal::zarch::init::start;
 use crate::mm::boot::BootMemoryLayout;
 use crate::sys::{execution, logging::log, panic::terminate};
+use affine_ipl::protocol::Protocol;
 use affine_messages::Diagnostic;
 use core::arch::global_asm;
 
@@ -16,7 +17,7 @@ global_asm!(
 );
 
 #[unsafe(export_name = "rs!hal_entry_nucleus64")]
-extern "C" fn hal_entry_nucleus64(protocol: *const protocol::Protocol) -> ! {
+extern "C" fn hal_entry_nucleus64(protocol: *const Protocol) -> ! {
     static mut LAYOUT: BootMemoryLayout = BootMemoryLayout::EMPTY;
     let ipl = match unsafe { start::initialize(protocol, &mut *(&raw mut LAYOUT)) } {
         Ok(initialized) => initialized,

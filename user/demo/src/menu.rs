@@ -4,7 +4,7 @@ use crate::{
     operator::{Action, Page},
     protocol::{Color, Position, Screen},
 };
-use affine_abi::status::StatusCode;
+use affine_uf::status::StatusCode;
 
 pub const COMMAND_WIDTH: usize = 42;
 pub const COMMAND_ATTRIBUTE: Position = Position::new(21, 12);

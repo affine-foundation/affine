@@ -2,15 +2,19 @@
 // Copyright (C) 2026 assembler-0
 
 use super::{
-    ControlPhase, ControlRequest, ControlRequests, Queue, Scheduler, Thread, ThreadStorage,
+    Continuation, ControlPhase, ControlRequest, ControlRequests, Queue, Scheduler, Thread,
+    ThreadStorage,
 };
 use crate::{
     hal::zarch::cpu::percpu::PerCpu,
     mm::frames::FrameRun,
     sync::KernelContext,
-    sys::objects::{ObjectRetirement, ThreadRef},
+    sys::{
+        objects::{ObjectRetirement, RetirementProgress, ThreadRef, UnstartedRetirement},
+        task::TaskMember,
+    },
 };
-use affine_abi::{
+use affine_uf::{
     status::StatusCode,
     thread::{ThreadExit, ThreadState},
 };
@@ -21,10 +25,12 @@ pub(in crate::sys) const RETIREMENT_BATCH: u64 = 16;
 
 pub(super) struct Retirement<'a, 'ipl> {
     link: LinkedListLink,
+    close: Option<ObjectRetirement<'a, 'ipl>>,
     work: ObjectRetirement<'a, 'ipl>,
     control: FrameRun<'a, 'ipl>,
     request: Option<*mut ControlRequest<'a, 'ipl>>,
     identity: Option<ThreadRef<'a, 'ipl>>,
+    member: Option<TaskMember<'a, 'ipl>>,
     incarnation: u64,
     outcome: ThreadExit,
     kill_requests: LinkedList<ControlRequests<'a, 'ipl>>,
@@ -64,12 +70,11 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             (*thread).art.detach_all(context);
         }
         let Thread {
-            revocation,
+            continuation,
             queue,
             futex_region,
             reply,
-            objects,
-            space,
+            domain,
             control,
             art,
             budget,
@@ -78,9 +83,14 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             kill_requests,
             ..
         } = unsafe { thread.read() };
-        if let Some(pending) = revocation {
-            pending.work.orphan(context);
-        }
+        let close = match continuation {
+            Some(Continuation::Close(work)) => Some(work),
+            Some(Continuation::Revoke { work, .. }) => {
+                work.orphan(context);
+                None
+            }
+            Some(Continuation::Unmap(_)) | None => None,
+        };
         if let Some((region, lineage)) = futex_region {
             unsafe {
                 let wait = ThreadStorage::futex_address(thread);
@@ -108,15 +118,17 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         if let Some(identity) = &identity {
             identity.get().close_fault(context);
         }
-        let mut work = objects.into_retirement();
-        work.retire_space(context, space);
+        let mut work = ObjectRetirement::new();
+        let member = domain.retire(&mut work);
 
         self.enqueue_retirement(Retirement {
             link: LinkedListLink::new(),
+            close,
             work,
             control,
             request: Some(request),
             identity,
+            member,
             incarnation,
             outcome,
             kill_requests,
@@ -127,28 +139,30 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
     pub(super) fn retire_unstarted(
         &mut self,
         context: &mut KernelContext<'_>,
-        cpu: &'static PerCpu,
-        caller: *mut Thread<'a, 'ipl>,
         identity: ThreadRef<'a, 'ipl>,
-        control: FrameRun<'a, 'ipl>,
-        work: ObjectRetirement<'a, 'ipl>,
+        retirement: UnstartedRetirement<'a, 'ipl>,
+        caller: Option<(&'static PerCpu, *mut Thread<'a, 'ipl>)>,
     ) {
-        // The caller parks on its existing control record before the next
-        // scheduler step can finish retirement.
-        let request = unsafe { ControlRequest::address(caller) };
-        unsafe { &*request }.state.with(context, |state, _| {
-            assert!(matches!(state.phase, ControlPhase::Idle));
-            state.phase = ControlPhase::Running { sender: cpu };
-        });
         let mut kill_requests = LinkedList::new(ControlRequests::NEW);
-        kill_requests.push_back(unsafe { UnsafeRef::from_raw(request) });
+        if let Some((cpu, caller)) = caller {
+            // The caller parks before the next retirement step can reply.
+            let request = unsafe { ControlRequest::address(caller) };
+            unsafe { &*request }.state.with(context, |state, _| {
+                assert!(matches!(state.phase, ControlPhase::Idle));
+                state.phase = ControlPhase::Running { sender: cpu };
+            });
+            kill_requests.push_back(unsafe { UnsafeRef::from_raw(request) });
+        }
+        let UnstartedRetirement { control, work, member } = retirement;
         self.enqueue_retirement(Retirement {
             link: LinkedListLink::new(),
+            close: None,
             work,
             control,
             request: None,
             incarnation: identity.get().incarnation,
             identity: Some(identity),
+            member,
             outcome: ThreadExit::Killed,
             kill_requests,
             _pinned: PhantomPinned,
@@ -191,9 +205,21 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         // The local scheduler owns the record for the complete batch.
         let retirement = unsafe { &mut *record };
         for _ in 0..RETIREMENT_BATCH {
-            if retirement.work.step(context) {
-                self.finish_retirement(context, unsafe { record.read() });
-                return self.retirement_pending();
+            if let Some(close) = &mut retirement.close {
+                match close.step(context) {
+                    RetirementProgress::Pending => {}
+                    RetirementProgress::Invalidated => break,
+                    RetirementProgress::Complete => retirement.close = None,
+                }
+                continue;
+            }
+            match retirement.work.step(context) {
+                RetirementProgress::Pending => {}
+                RetirementProgress::Invalidated => break,
+                RetirementProgress::Complete => {
+                    self.finish_retirement(context, unsafe { record.read() });
+                    return self.retirement_pending();
+                }
             }
         }
         self.retirements
@@ -222,10 +248,16 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             if let Some(inbox) = self.local_inbox {
                 inbox.incoming.with(context, |_, held| {
                     identity.get().publish_exit(held, retirement.outcome);
+                    if let Some(member) = retirement.member {
+                        member.finish(held, identity.get());
+                    }
                     identity.release(held, |_, _| {});
                 });
             } else {
                 identity.get().publish_exit(context, retirement.outcome);
+                if let Some(member) = retirement.member {
+                    member.finish(context, identity.get());
+                }
                 identity.release(context, |_, _| {});
             }
         }

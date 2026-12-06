@@ -3,16 +3,16 @@
 
 use super::dma;
 use crate::{
-    hal::zarch::css::{Command, RecordAddress},
+    hal::zarch::css::{Command, RecordAddress, STAGED_DATA_BYTES},
     mm::dat::AddressSpace,
     sync::KernelContext,
 };
-use affine_abi::{
+use affine_uf::{
     address::VirtAddr,
     device::{
         CONSOLE_WRITE_MAX, CSS_3270_ERASE_WRITE, CSS_3270_MAX, CSS_3270_READ_MODIFIED,
-        CSS_CONSOLE_WRITE, CSS_ECKD_READ, CSS_ECKD_READ_RECORDS, CSS_SENSE_ID, EckdExtent,
-        EckdRead, EckdReadRecords,
+        CSS_CONSOLE_WRITE, CSS_CTC_MAX, CSS_CTC_READ, CSS_CTC_SET_EXTENDED, CSS_CTC_WRITE,
+        CSS_ECKD_READ, CSS_ECKD_READ_RECORDS, CSS_SENSE_ID, EckdExtent, EckdRead, EckdReadRecords,
     },
     status::StatusCode,
 };
@@ -25,9 +25,14 @@ pub(super) enum DeviceClass {
     Console,
     Terminal3270,
     Eckd3390,
+    Ctc,
 }
 
 impl DeviceClass {
+    pub(super) fn is_ctc(self) -> bool {
+        self == Self::Ctc
+    }
+
     pub(super) fn supports_dma(self) -> bool {
         self == Self::Eckd3390
     }
@@ -46,7 +51,7 @@ impl<'a> Submission<'a> {
         extent: Option<EckdExtent>,
         listening: bool,
         [operation, address, length]: [u64; 3],
-        bytes: &'a mut [u8; CSS_3270_MAX],
+        bytes: &'a mut [u8; STAGED_DATA_BYTES],
     ) -> Result<Self, StatusCode> {
         let request = match operation {
             CSS_SENSE_ID if address == 0 && length == 0 => Self::Command(Command::SenseId),
@@ -104,6 +109,27 @@ impl<'a> Submission<'a> {
                     total: batch.total_bytes().ok_or(StatusCode::INVALID_ARGUMENT)?,
                 }
             }
+            CSS_CTC_READ | CSS_CTC_WRITE | CSS_CTC_SET_EXTENDED if extent.is_some() => {
+                return Err(StatusCode::MISSING_RIGHT);
+            }
+            CSS_CTC_READ | CSS_CTC_WRITE | CSS_CTC_SET_EXTENDED
+                if !class.is_ctc() || !listening =>
+            {
+                return Err(StatusCode::UNSUPPORTED);
+            }
+            CSS_CTC_WRITE if (1..=CSS_CTC_MAX as u64).contains(&length) => {
+                let bytes = &mut bytes[..length as usize];
+                space
+                    .copy_from_user(context, bytes, VirtAddr::new(address))
+                    .map_err(|_| StatusCode::FAULT)?;
+                Self::Command(Command::CtcWrite(bytes))
+            }
+            CSS_CTC_READ if address == 0 && (1..=CSS_CTC_MAX as u64).contains(&length) => {
+                Self::Command(Command::CtcRead(length as u16))
+            }
+            CSS_CTC_SET_EXTENDED if address == 0 && length == 0 => {
+                Self::Command(Command::CtcSetExtended)
+            }
             _ => return Err(StatusCode::INVALID_ARGUMENT),
         };
         Ok(request)
@@ -144,6 +170,7 @@ pub(super) fn device_class(data: &[u8], length: u16) -> DeviceClass {
         (0x1052 | 0x3215, 0x1052 | 0x3215) => DeviceClass::Console,
         (0x3274 | 0x3174, 0x3278 | 0x3279) => DeviceClass::Terminal3270,
         (0x3990 | 0x2105 | 0x2107 | 0x1750, 0x3390) => DeviceClass::Eckd3390,
+        (0x3088, 0x0000) if data[3] == 0x1E => DeviceClass::Ctc,
         _ => DeviceClass::Unknown,
     }
 }

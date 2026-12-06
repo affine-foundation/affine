@@ -7,17 +7,16 @@ use super::{
 };
 use crate::hal::zarch::config::CONFIG_NR_CPUS;
 use crate::mm::boot::{BootAllocError, BootMemory, PAGE_SIZE};
-use crate::mm::hhdm::{Hhdm, HhdmError};
 #[cfg(feature = "ipl-tests")]
 use crate::sync::KernelContext;
 use crate::sys::logging::log;
 use crate::sys::panic::terminate;
-use affine_abi::{
-    address::{PhysAddr, VirtAddr, VirtRange},
-    machine::{CpuSummary, CpuTopology},
-    protocol::ValidatedProtocol,
-};
+use affine_ipl::protocol::ValidatedProtocol;
 use affine_messages::{Diagnostic, Record, ids};
+use affine_uf::{
+    address::{Hhdm, HhdmError, PhysAddr, VirtAddr, VirtRange},
+    machine::{CpuPlacement, CpuSummary, CpuTopology, CpuType},
+};
 use core::{
     arch::global_asm,
     mem::{offset_of, size_of},
@@ -169,7 +168,26 @@ impl CpuInventory {
         ctlreg::init_facilities(&facilities);
         for (index, (slot, cpu)) in slots.iter().zip(discovered).enumerate() {
             slot.address.store(cpu.cpu_addr, Ordering::Relaxed);
-            let [flags, placement, _] = CpuTopology::from_handoff(cpu).words();
+            let evidence = cpu.topology_evidence;
+            let placement = evidence.has_placement().then_some(CpuPlacement {
+                drawer: cpu.drawer_id,
+                book: cpu.book_id,
+                socket: cpu.socket_id,
+                core_group: cpu.core_id,
+                smt: cpu.smt_id,
+            });
+            let [flags, placement, _] = CpuTopology {
+                address: cpu.cpu_addr,
+                online: false,
+                engine: if placement.is_some() {
+                    cpu.kind
+                } else {
+                    CpuType::UNKNOWN
+                },
+                evidence,
+                placement,
+            }
+            .words();
             slot.topology_flags.store(flags, Ordering::Relaxed);
             slot.topology_placement.store(placement, Ordering::Relaxed);
             slot.record

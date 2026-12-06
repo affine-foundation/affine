@@ -51,6 +51,7 @@ enum Suite {
     ProgramCall,
     Art,
     Retirement,
+    Restart,
 }
 
 static ACTIVE_SUITE: AtomicU8 = AtomicU8::new(0);
@@ -85,7 +86,10 @@ pub fn run(
     run_suite(Suite::CSpace, || cspace::run(context, frames));
     run_suite(Suite::QSpinLock, || qspinlock::run(context, frames, dat));
     run_suite(Suite::Interrupt, || interrupt::ipl_tests::run(context));
-    run_suite(Suite::Css, || css::ipl_test(context, &frames.root_pool()));
+    run_suite(Suite::Css, || {
+        crate::sys::device::check_transfer_owner();
+        css::ipl_test(context, &frames.root_pool());
+    });
     run_suite(Suite::Dat, || {
         dat::run(context, frames, dat);
         roots.with_test_page(|region| (dat::check_shared_region(context, frames, dat, region), ()));
@@ -105,6 +109,13 @@ pub fn run(
     run_suite(Suite::Retirement, || {
         scheduler::run_retirement(context, frames, dat, roots)
     });
+    run_suite(Suite::Restart, || {
+        scheduler::run_restart(context, frames, dat, roots);
+        roots.with_test_page(|region| {
+            let region = crate::sys::task::ipl_tests::run(context, frames, dat, region);
+            (region, ())
+        });
+    });
     run_suite(Suite::ProgramCall, || {
         ipc_benchmark::run(context, frames, dat)
     });
@@ -116,7 +127,7 @@ pub fn finish() {
 }
 
 pub fn machine_check_classification() {
-    use affine_abi::crash::MachineCheckDisposition;
+    use affine_uf::crash::MachineCheckDisposition;
     assert_eq!(
         MachineCheckDisposition::from_mcic(1 << 54),
         MachineCheckDisposition::ChannelReport

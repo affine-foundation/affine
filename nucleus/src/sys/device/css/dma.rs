@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
-use super::super::DeviceRef;
+use super::super::{DeviceRef, lifecycle::DmaBinding};
 use super::{Device, engine};
 use crate::{
     hal::zarch::css::DmaBuffer,
@@ -11,17 +11,10 @@ use crate::{
     },
     sync::KernelContext,
 };
-use affine_abi::status::StatusCode;
+use affine_uf::status::StatusCode;
 use core::num::NonZeroU64;
 
-pub(super) struct Binding<'a, 'ipl> {
-    token: u64,
-    owner: NonZeroU64,
-    pub buffer: DmaBuffer<'a, 'ipl>,
-    authority: [Lineage<'a, 'ipl>; 2],
-    pub in_use: bool,
-    pub revoked: bool,
-}
+pub(super) type Binding<'a, 'ipl> = DmaBinding<'a, 'ipl, DmaBuffer<'a, 'ipl>>;
 
 impl<'a, 'ipl> Binding<'a, 'ipl> {
     pub(super) fn map(
@@ -35,21 +28,12 @@ impl<'a, 'ipl> Binding<'a, 'ipl> {
     ) -> Result<u64, StatusCode> {
         let object = device.get();
         let hardware = object.css();
-        hardware.runtime.with(context, |state, _| {
-            if state.quarantine.is_some() {
-                return Err(StatusCode::NOT_QUIESCENT);
-            }
-            if !state.class.supports_dma() {
-                return Err(StatusCode::UNSUPPORTED);
-            }
-            if state.dma.is_some() || state.active.is_some() {
-                return Err(StatusCode::BUSY);
-            }
-            Ok(())
-        })?;
+        hardware
+            .runtime
+            .with(context, |state, _| state.check_dma_admission())?;
         let token = object.pool.new_incarnation(context)?;
         let device_authority = authority[0].admit()?;
-        let mut retained_authority = match authority[1].admit() {
+        let retained_authority = match authority[1].admit() {
             Ok(lineage) => [device_authority, lineage],
             Err(error) => {
                 device_authority.release(context);
@@ -65,69 +49,32 @@ impl<'a, 'ipl> Binding<'a, 'ipl> {
                 return Err(error);
             }
         };
-        let mut buffer = Some(buffer);
+        let mut binding = Some(Self::new(token, owner, buffer, retained_authority));
         let result = hardware.runtime.with(context, |state, held| {
-            let target = PublishedUse::DeviceDma(device.published_address());
-            // The Device remains live under the caller's reference until
-            // both registrations have committed or rolled back.
+            state.check_dma_admission()?;
+            // Device and Region revocation both order against admission.
             unsafe {
-                retained_authority[0].register_use(held, &hardware.dma_uses[0], target)?;
-                if let Err(error) =
-                    retained_authority[1].register_use(held, &hardware.dma_uses[1], target)
-                {
-                    retained_authority[0].unregister_use(held, &hardware.dma_uses[0]);
-                    return Err(error);
-                }
+                object.pool.allocator().register_authorized_uses(
+                    held,
+                    &hardware.dma_uses,
+                    binding.as_ref().unwrap().authority(),
+                    PublishedUse::DeviceDma(device.published_address()),
+                    || Ok(()),
+                )?;
             }
-            state.dma = Some(Self {
-                token,
-                owner,
-                buffer: buffer.take().unwrap(),
-                authority: core::mem::take(&mut retained_authority),
-                in_use: false,
-                revoked: false,
-            });
+            state.dma = binding.take();
             Ok(token)
         });
-        if let Some(buffer) = buffer {
-            unsafe { buffer.release(context) };
-            for authority in retained_authority {
-                authority.release(context);
-            }
+        if let Some(binding) = binding {
+            binding.release(context);
         }
         result
     }
 
-    pub(super) fn matches(&self, token: u64, owner: NonZeroU64) -> bool {
-        self.token == token && self.belongs_to(owner)
-    }
-
-    pub(super) fn belongs_to(&self, owner: NonZeroU64) -> bool {
-        self.owner == owner
-    }
-
-    pub(super) fn check_live(&self) -> Result<(), StatusCode> {
-        if self.revoked {
-            return Err(StatusCode::CAP_REVOKED);
-        }
-        for authority in &self.authority {
-            authority.check_live()?;
-        }
-        Ok(())
-    }
-
     pub(super) fn unregister(&self, device: &Device<'a, 'ipl>, context: &mut KernelContext<'_, 1>) {
-        for (authority, entry) in self.authority.iter().zip(&device.dma_uses) {
+        for (authority, entry) in self.authority().iter().zip(&device.dma_uses) {
             unsafe { authority.unregister_use(context, entry) };
         }
-    }
-
-    pub(super) fn into_buffer(self, context: &mut KernelContext<'_>) -> DmaBuffer<'a, 'ipl> {
-        assert!(!self.in_use, "DETACHING AN ACTIVE DEVICE DMA BINDING");
-        for authority in self.authority {
-            authority.release(context);
-        }
-        self.buffer
     }
 
     pub(super) fn release(self, context: &mut KernelContext<'_>) {
@@ -147,14 +94,13 @@ pub(in crate::sys::device) fn revoke(
             return (None, None);
         };
         if !binding
-            .authority
+            .authority()
             .iter()
             .any(|authority| authority.descendant_identity() == Some(descendant))
         {
             return (None, None);
         }
-        if binding.in_use {
-            binding.revoked = true;
+        if binding.revoke() {
             return (None, state.cancel_request(super::Stop::Revoke));
         }
         (state.take_dma(hardware, held), None)

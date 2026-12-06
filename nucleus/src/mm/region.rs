@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{hal::zarch::cpu::dat::Permissions, sync::QSpinLock, sys::futex::Futexes};
 use crate::{libk::object_ref::ObjectRef, sync::KernelContext};
-use affine_abi::{
+use affine_uf::{
     address::{PhysAddr, PhysRange},
     status::StatusCode,
 };
@@ -40,13 +40,36 @@ impl<'ipl> RootRegions<'ipl> {
         &mut self,
         test: impl FnOnce(Region) -> (Region, T),
     ) -> T {
-        let first = self.ranges().first().expect("NO ROOT PAGE FOR IPL TEST");
-        let page = PhysRange::from_start_len(first.start(), PAGE_SIZE)
-            .expect("INVALID ROOT PAGE FOR IPL TEST");
-        // The exclusive borrow prevents issuing this page elsewhere.
-        let (mut region, result) = test(Region::new(page));
-        assert_eq!(region.physical(), page, "SCRATCH REGION BACKING CHANGED");
-        assert!(region.is_unmapped(), "SCRATCH REGION STILL MAPPED");
+        self.with_test_pages(|[page]| {
+            let (page, result) = test(page);
+            ([page], result)
+        })
+    }
+
+    #[cfg(feature = "ipl-tests")]
+    pub fn with_test_pages<const N: usize, T>(
+        &mut self,
+        test: impl FnOnce([Region; N]) -> ([Region; N], T),
+    ) -> T {
+        let extent = self
+            .ranges()
+            .iter()
+            .find(|range| range.byte_len() >= N as u64 * PAGE_SIZE)
+            .expect("NO ROOT EXTENT FOR IPL TEST");
+        let page = |index| {
+            let start = PhysAddr::new(extent.start().get() + index as u64 * PAGE_SIZE);
+            PhysRange::from_start_len(start, PAGE_SIZE).unwrap()
+        };
+        // The exclusive borrow prevents issuing these pages elsewhere.
+        let (regions, result) = test(core::array::from_fn(|index| Region::new(page(index))));
+        for (index, mut region) in regions.into_iter().enumerate() {
+            assert_eq!(
+                region.physical(),
+                page(index),
+                "SCRATCH REGION BACKING CHANGED"
+            );
+            assert!(region.is_unmapped(), "SCRATCH REGION STILL MAPPED");
+        }
         result
     }
 

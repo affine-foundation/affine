@@ -6,11 +6,12 @@ use super::{
     device::Device,
     logging::log,
     machine,
-    objects::ObjectSpace,
+    objects::{ObjectSpace, PreparedThread},
     panic::terminate,
     root_image,
     scheduler::{DispatchResources, Scheduler},
     state,
+    task::Task,
 };
 use crate::{
     hal::zarch::{
@@ -33,7 +34,7 @@ use crate::{
     },
     sync::KernelContext,
 };
-use affine_abi::{
+use affine_uf::{
     address::{PhysAddr, VirtAddr},
     bootstrap::{GRANT_BYTES, Grant, HEADER_BYTES, Header, MANIFEST_BYTES, MAX_GRANTS},
     object::{ObjectType, Rights},
@@ -213,8 +214,6 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
             .map_err(|error| error.record())?,
     );
     let mut objects = None;
-    let mut space = None;
-    let mut root_thread = None;
     let prepare = (|| {
         let table = owner
             .as_mut()
@@ -236,17 +235,15 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
         )
         .map_err(|status| ids::AFNSYEX013E(status.raw()))?;
         let cspace = objects.insert(cspace);
-        root_thread = Some(
-            cspace
-                .access()
-                .create_thread(
-                    context,
-                    funding,
-                    root_space_slot + 1,
-                    Rights::MANAGE | Rights::QUERY,
-                )
-                .map_err(|status| ids::AFNSYEX013E(status.raw()))?,
-        );
+        let root_thread = cspace
+            .access()
+            .create_thread(
+                context,
+                funding,
+                root_space_slot + 1,
+                Rights::MANAGE | Rights::QUERY,
+            )
+            .map_err(|status| ids::AFNSYEX013E(status.raw()))?;
         let mut grants = heapless::Vec::<Grant, MAX_GRANTS>::new();
         grants
             .push(Grant::new(ObjectType::Pool, funding))
@@ -338,13 +335,11 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
             header,
             &grants,
         )?;
-        space = Some(
-            owner
-                .reference()
-                .try_clone()
-                .map_err(|error| error.record())?,
-        );
-        Ok(Context::new(
+        let space = owner
+            .reference()
+            .try_clone()
+            .map_err(|error| error.record())?;
+        let registers = Context::new(
             entry,
             stack,
             [
@@ -354,10 +349,12 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
                 root_space.raw(),
                 manifest_address.get(),
             ],
-        ))
+        );
+        Ok((root_thread, registers, space))
     })();
-    match (prepare, objects, space) {
-        (Ok(registers), Some(mut objects), Some(space)) => {
+    match (prepare, objects) {
+        (Ok((root_thread, registers, space)), Some(objects)) => {
+            let task = Task::new(space, objects);
             let attach = (|| {
                 let budget = Budget::allocate(context, &pool)?;
                 let attached = budget
@@ -369,48 +366,28 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
             })();
             match attach {
                 Ok(budget) => {
-                    // The boot task has a normal Thread capability. Publish
-                    // its identity before dispatch so WINDOW operations and
-                    // remote revocation use the same ownership path as every
-                    // later Thread.
-                    let identity = objects
-                        .access()
-                        .take_scheduler_identity(context, root_thread.ok_or(ids::AFNSYEX008E)?)
-                        .map_err(|status| ids::AFNSYEX013E(status.raw()))?;
-                    scheduler
-                        .spawn_with_identity(
-                            context,
-                            &pool,
-                            registers,
-                            space,
-                            objects,
-                            Some(identity),
-                            PRIORITY,
-                            budget,
-                            None,
-                        )
-                        .map_err(|error| error.record())
+                    let prepared = PreparedThread::initial(
+                        context, root_thread, task, registers, PRIORITY, budget,
+                    )
+                    .map_err(|status| ids::AFNSYEX013E(status.raw()))?;
+                    Ok(scheduler.accept_prepared(context, prepared))
                 }
                 Err(error) => {
-                    objects.destroy(context);
-                    space.close(context);
+                    task.destroy(context);
                     Err(error.record())
                 }
             }
         }
-        (Err(record), objects, space) => {
+        (Err(record), objects) => {
             if let Some(objects) = objects {
                 objects.destroy(context);
-            }
-            if let Some(space) = space {
-                space.close(context);
             }
             if let Some(owner) = owner {
                 owner.close(context);
             }
             Err(record)
         }
-        (Ok(_), _, _) => terminate(Some(ids::AFNSYEX008E)),
+        (Ok(_), None) => terminate(Some(ids::AFNSYEX008E)),
     }
 }
 

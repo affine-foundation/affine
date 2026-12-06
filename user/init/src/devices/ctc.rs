@@ -3,7 +3,7 @@
 
 use super::{console, receive, submit};
 use crate::{create_port, syscall};
-use affine_abi::{
+use affine_uf::{
     device::{
         CSS_CTC_MAX, CSS_CTC_READ, CSS_CTC_SET_EXTENDED, CSS_CTC_WRITE, CSS_SENSE_ID,
         CSS_STATUS_ATTENTION, DEVICE_COMPLETE,
@@ -15,7 +15,7 @@ use affine_abi::{
         POOL_USAGE, THREAD_YIELD, TRANSFER_QUERY,
     },
 };
-use affine_zx::css;
+use affine_uf::css;
 
 const BADGE: u64 = 0x3088;
 const TIMEOUT_NS: u64 = 8_000_000_000;

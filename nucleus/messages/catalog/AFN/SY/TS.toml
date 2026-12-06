@@ -139,7 +139,7 @@ severity = "I"
 status = "active"
 text = "PHASE {phase} N {count} TOTAL {total} MAX {maximum} TICKS"
 args = [
-    { name = "phase", ty = "u16", fmt = "hex", description = "High byte selects Port revocation (0), range unmap (1) or range unmap with a contended Space lock (2). Low byte selects leaf invalidation (0), mapping release (1), empty table check (2), table reclaim (3), contended lock acquisition (4) or revocation step (5)." },
+    { name = "phase", ty = "u16", fmt = "hex", description = "High byte selects Port revocation (0), range unmap (1), a contended Space lock (2), a peer after temporary copies (3), a peer after dispatch return (4), or an active peer (5). Low byte selects leaf invalidation (0), mapping release (1), empty table check (2), table reclaim (3), contended lock acquisition (4), revocation step (5), or branch invalidation (6)." },
     { name = "count", ty = "u64", fmt = "dec", description = "Number of timed calls to this stage." },
     { name = "total", ty = "u64", fmt = "dec", description = "Total CPU timer ticks charged to timed calls." },
     { name = "maximum", ty = "u64", fmt = "dec", description = "Largest individual CPU timer sample." },
@@ -156,7 +156,7 @@ args = [
     { name = "charge", ty = "u64", fmt = "dec", description = "Largest CPU timer charge for a continuation in the contended range-unmap fixture." },
     { name = "over", ty = "u64", fmt = "dec", description = "Largest quota overshoot in the contended range-unmap fixture." },
 ]
-description = "Another CPU held the target Space lock until the unmap operation queued for it."
+description = "Another CPU held the target Space lock through the first unmap continuation, which yielded before the peer released it."
 solution = ""
 
 [[message]]
@@ -177,4 +177,16 @@ severity = "I"
 status = "active"
 text = "THREAD RETIREMENT INTERLEAVING AND POOL RETURN VERIFIED"
 description = "A higher-priority peer dispatched while the exiting domain's resources were still being reclaimed. The exit record became available after cleanup."
+solution = ""
+
+[[message]]
+number = 18
+severity = "I"
+status = "active"
+text = "ACTIVE PEER UNMAP MAX {charge} OVERSHOOT {over} TICKS"
+args = [
+    { name = "charge", ty = "u64", fmt = "dec", description = "Largest CPU timer charge for a continuation while a peer was using the same Space." },
+    { name = "over", ty = "u64", fmt = "dec", description = "Largest quota overshoot in the active-peer range-unmap fixture." },
+]
+description = "A peer retained its primary ASCE and copied through the Space during unmap."
 solution = ""

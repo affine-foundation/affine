@@ -2,7 +2,7 @@
 // Copyright (C) 2026 assembler-0
 
 use super::{CHILD_ENTRY, CHILD_STACK, map, syscall};
-use affine_abi::{
+use affine_uf::{
     object::{Handle, Rights},
     status::StatusCode,
     syscall::{REGION_LOAD, REGION_ZERO},

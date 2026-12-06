@@ -45,7 +45,9 @@ slot in the low 32 bits and the ALET in the high 32 bits.
 ``COPY = 0`` derives a capability into a CSpace slot and preserves the
 source handle. It requires ``DUP`` and zero Region fields. The sending
 CSpace funds the transfer's lineage record when the call is submitted.
-Delivery assigns that record to the receiver's slot. ``LEND = 1``
+The queued transfer retains the derived authority even if userspace closes
+or reuses the source slot. Delivery assigns that record to the receiver's
+slot. ``LEND = 1``
 requires a call, a nonempty granule-aligned range within the source Region,
 and ``READ | WINDOW`` with optional ``WRITE``. The source must hold all
 requested rights. LEND derives its own lineage when submitted and gives the
@@ -60,8 +62,10 @@ invoked capability on delivery. IPC preserves transferred badges.
 **IPC-5.** The kernel snapshots the send record before validating it. It
 reserves destination slots, checks receive capacity and orders publication
 against revocation (REV-2). It commits the grants and reply continuation
-only after validation and successful output copies. On failure, it releases
-reservations and delivers no live grants. Output buffer contents are valid
+only after successful output copies. With the destination CSpace and Port
+held, it checks all transfer and receive lineages under the live-use index
+lock, publishes the reply registration and installs the reserved COPY slots.
+Failure rolls back the reservations. Output buffer contents are valid
 only on success. If a provisional CSpace handle can have reached user
 storage, its generation is consumed before the slot can be reused. Lend
 slots remain inaccessible until commit. A short receive buffer returns

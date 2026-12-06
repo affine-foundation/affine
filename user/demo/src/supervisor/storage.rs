@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{Image, Process, Slots, close, create, grant, handle, image::PAGE};
-use affine_abi::{
+use affine_uf::{
     device::{CssDeviceInfo, EckdExtent},
     object::{Handle, ObjectType, Rights},
     status::StatusCode,
@@ -14,7 +14,7 @@ use affine_demo::{
     control::{NULL, now},
     evidence::{self, BLOCK_BYTES, LABEL_READ, Samples},
 };
-use affine_zx::{
+use affine_uf::{
     css,
     dasd::{Read, ReadRecords},
     syscall,

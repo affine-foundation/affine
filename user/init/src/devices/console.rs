@@ -2,12 +2,11 @@
 // Copyright (C) 2026 assembler-0
 
 use super::{receive, submit};
-use crate::syscall;
-use affine_abi::{
+use affine_uf::{
     device::{CONSOLE_WRITE_MAX, CSS_CONSOLE_WRITE, CSS_SENSE_ID},
     object::{Handle, ObjectType, Rights},
     status::StatusCode,
-    syscall::{DEVICE_BIND, DEVICE_FENCE, OBJ_CLOSE, OBJ_CREATE, PORT_RECV, TIME_NOW},
+    syscall::{self,DEVICE_BIND, DEVICE_FENCE, OBJ_CLOSE, OBJ_CREATE, PORT_RECV, TIME_NOW},
 };
 use core::fmt::{self, Write};
 

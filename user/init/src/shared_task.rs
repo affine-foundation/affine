@@ -3,15 +3,15 @@
 
 use crate::{
     CHILD_ENTRY, CHILD_PRIORITY, CHILD_STACK, NULL, REGISTER_SAVE_AREA, check_thread_exit,
-    create_object, create_port, faults, launch_child, map, syscall, take_slot, wait_for_child,
+    create_object, create_port, faults, launch_child, map, take_slot, wait_for_child,
     wait_for_state, workload::*,
 };
-use affine_abi::{
+use affine_uf::{
     fault::{Actions, Class},
     object::{CSpaceSize, Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        BUDGET_CONFIG, CAP_DUP, CAP_MOVE, OBJ_CLOSE, OBJ_INFO, POOL_SPLIT, POOL_USAGE,
+        self,         BUDGET_CONFIG, CAP_DUP, CAP_MOVE, OBJ_CLOSE, OBJ_INFO, POOL_SPLIT, POOL_USAGE,
         PORT_MESSAGE, PORT_RECV, REGION_ZERO, SPACE_QUERY, SPACE_UNMAP, THREAD_SET_FAULT,
         THREAD_START, THREAD_YIELD, TIME_NOW,
     },
@@ -22,7 +22,7 @@ use affine_abi::{
 use affine_conformance::{
     FAULT_CLOSE_ORDERS, FaultCloseOrder, Publication, Step, TASK_CLOSE, TASK_PUBLICATION, Thread,
 };
-use affine_zx::{fault::map_and_retry, task};
+use affine_uf::{fault::map_and_retry, task};
 
 const WAIT_NS: u64 = 2_000_000_000;
 const RIGHTS: Rights = Rights::MANAGE.union(Rights::QUERY);

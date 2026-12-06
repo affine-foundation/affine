@@ -3,14 +3,12 @@
 
 //! Physical storage ownership from the ZXFL v4 handoff through early IPL.
 
-use affine_abi::{
-    address::{Hhdm, HhdmError, PhysAddr, PhysRange, RangeError, VirtAddr, VirtRange},
-    protocol::{
-        EcagInfo, MemRegion, MemType, Protocol, ProtocolFlags, ProtocolValidationError, SclpInfo,
-        ValidatedProtocol,
-    },
+use affine_ipl::protocol::{
+    EcagInfo, MemRegion, MemType, Protocol, ProtocolFlags, ProtocolValidationError, SclpInfo,
+    ValidatedProtocol,
 };
 use affine_messages::{Diagnostic, Record, ids};
+use affine_uf::address::{Hhdm, HhdmError, PhysAddr, PhysRange, RangeError, VirtAddr, VirtRange};
 use core::{mem::size_of, num::NonZeroUsize};
 
 pub const PAGE_SIZE: u64 = 4096;

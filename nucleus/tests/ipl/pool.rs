@@ -11,7 +11,7 @@ use crate::{
     },
     sync::KernelContext,
 };
-use affine_abi::address::VirtAddr;
+use affine_uf::address::VirtAddr;
 use core::{
     num::NonZeroU16,
     ptr,

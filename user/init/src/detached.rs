@@ -3,17 +3,17 @@
 
 use super::{
     CHILD_PRIORITY, REGISTER_SAVE_AREA, configure_child_in, create_object, create_port,
-    launch_child, map, syscall, take_slot, wait_for_child, wait_for_state,
+    launch_child, map, take_slot, wait_for_child, wait_for_state,
     workload::{
         CALL, CALL_WITHOUT_RECEIVER, CALL_WITHOUT_SERVER, CHILD_REQUEST, DETACHED_SERVER,
         FAULT_PAGE, TWO_CALLS,
     },
 };
-use affine_abi::{
+use affine_uf::{
     object::{CSpaceSize, Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        BUDGET_CONFIG, CAP_DUP, CAP_MOVE, OBJ_CLOSE, PORT_CALL, PORT_RECV, PORT_REPLY,
+        self,         BUDGET_CONFIG, CAP_DUP, CAP_MOVE, OBJ_CLOSE, PORT_CALL, PORT_RECV, PORT_REPLY,
         PORT_REPLY_RECV, REGION_ZERO, REPLY_DETACH, REPLY_SEND, SPACE_UNMAP, THREAD_KILL,
         THREAD_START,
     },

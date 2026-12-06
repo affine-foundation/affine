@@ -11,7 +11,7 @@ use crate::{
     sync::KernelContext,
     sys::device::css::{DeviceClass, ListenBinding, TransferResult},
 };
-use affine_abi::{
+use affine_uf::{
     address::VirtAddr,
     device::{DEVICE_ATTENTION, DEVICE_COMPLETE},
     status::StatusCode,
@@ -31,14 +31,14 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
             if state.quarantine.is_some() {
                 return Err(StatusCode::NOT_QUIESCENT);
             }
-            if state.listener.is_some() || state.active.is_some() || state.result.is_some() {
+            if state.listener.is_some() || state.active.is_some() || state.transfer.result.is_some() {
                 return Err(StatusCode::BUSY);
             }
-            if state.class != DeviceClass::Terminal3270 {
+            if !matches!(state.class, DeviceClass::Terminal3270 | DeviceClass::Ctc) {
                 return Err(StatusCode::UNSUPPORTED);
             }
             let binding = state
-                .signal
+                .transfer.signal
                 .as_ref()
                 .ok_or(StatusCode::HANDLER_UNAVAILABLE)?;
             if binding.owner != cspace {
@@ -86,7 +86,7 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
         let mut authority = Some(authority);
         let published = hardware.runtime.with(context, |state, held| {
             if state
-                .signal
+                .transfer.signal
                 .as_ref()
                 .is_none_or(|binding| binding.owner != cspace)
             {
@@ -140,7 +140,7 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                 return Err(StatusCode::MISSING_RIGHT);
             }
             let binding = state
-                .signal
+                .transfer.signal
                 .as_ref()
                 .ok_or(StatusCode::HANDLER_UNAVAILABLE)?;
             Ok((
@@ -171,7 +171,7 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
             let listener = state.listener.as_mut().unwrap();
             listener.events |= events;
             state
-                .signal
+                .transfer.signal
                 .as_ref()
                 .filter(|binding| !listener.stopping && binding.owner == listener.owner)
                 .and_then(|binding| binding.signal.try_clone().ok())
@@ -259,9 +259,9 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
         let hardware = device.get().css();
         let (signal, result) = hardware.runtime.with(context, |state, _| {
             state.class = DeviceClass::Unknown;
-            state.request_owner = None;
+            state.transfer.clear_owner();
             state.stop = None;
-            (state.signal.take(), state.result.take())
+            (state.transfer.signal.take(), state.transfer.result.take())
         });
         if let Some((_, TransferResult::Input(input))) = result {
             input.release(context);
@@ -290,12 +290,8 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
         let hardware = device.get().css();
         let cspace = request.objects.cspace_incarnation();
         let result = hardware.runtime.with(context, |state, _| {
-            if state.request_owner.is_none()
-                || ((scoped || state.listener.is_some()) && state.request_owner != Some(cspace))
-            {
-                return Err(StatusCode::INVALID_HANDLE);
-            }
-            if let Some((complete, result)) = &state.result
+            state.transfer.check_owner(cspace, scoped)?;
+            if let Some((complete, result)) = &state.transfer.result
                 && *complete == ticket
             {
                 match result {
@@ -312,7 +308,7 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                     }
                     TransferResult::Words(_) => {}
                 }
-                return Ok(state.result.take().unwrap().1);
+                return Ok(state.transfer.result.take().unwrap().1);
             }
             if state
                 .active
@@ -335,8 +331,8 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                 {
                     let mut result = Some(TransferResult::Input(input));
                     hardware.runtime.with(context, |state, _| {
-                        if state.request_owner == Some(cspace) {
-                            state.result = Some((ticket, result.take().unwrap()));
+                        if state.transfer.owner() == Some(cspace) {
+                            state.transfer.result = Some((ticket, result.take().unwrap()));
                         }
                     });
                     if let Some(result) = result {
@@ -349,9 +345,9 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
             }
         };
         let signal = hardware.runtime.with(context, |state, _| {
-            state.request_owner = None;
+            state.transfer.clear_owner();
             state
-                .signal
+                .transfer.signal
                 .as_ref()
                 .and_then(|signal| signal.signal.try_clone().ok())
         });

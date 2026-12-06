@@ -10,7 +10,7 @@ use super::{
 use crate::sync::KernelContext;
 use crate::sys::{objects::PublishedThread, signal::PublishedSignal};
 use crate::sys::{objects::ThreadRef, signal::SignalRef};
-use affine_abi::{address::VirtAddr, object::Handle, status::StatusCode};
+use affine_uf::{address::VirtAddr, object::Handle, status::StatusCode};
 use core::{
     cell::{Cell, UnsafeCell},
     mem::MaybeUninit,
@@ -453,12 +453,13 @@ impl Record {
     }
 
     pub(super) fn queue_revocation(&self, epoch: u64) -> bool {
-        if self.epoch.load(Ordering::Relaxed) == epoch && self.orphan.get().is_none() {
-            self.orphan.set(Some(epoch));
-            true
-        } else {
-            false
+        if self.epoch.load(Ordering::Relaxed) != epoch {
+            return false;
         }
+        // The allocator lock protects both this marker and the queue link.
+        // Another caller can finish the queued epoch before the worker sees
+        // it. Update that entry in place and keep its existing reference.
+        self.orphan.replace(Some(epoch)).is_none()
     }
 
     pub(super) fn dequeue_revocation(&self) -> u64 {

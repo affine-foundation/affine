@@ -9,7 +9,7 @@ use crate::{
     protocol::{Color, Screen},
     terminal::Terminal,
 };
-use affine_abi::{object::Handle, status::StatusCode};
+use affine_uf::{object::Handle, status::StatusCode};
 use affine_demo::{
     control,
     evidence::{self, Samples},

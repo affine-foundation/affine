@@ -10,7 +10,7 @@ use crate::{
     sync::KernelContext,
     sys::cspace::{CSpace, CSpaceError},
 };
-use affine_abi::{object::Handle, status::StatusCode};
+use affine_uf::{object::Handle, status::StatusCode};
 
 pub fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>) {
     let root = frames.root_pool();

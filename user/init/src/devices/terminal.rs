@@ -2,13 +2,12 @@
 // Copyright (C) 2026 assembler-0
 
 use super::{receive, submit};
-use crate::syscall;
-use affine_abi::{
+use affine_uf::{
     device::CSS_SENSE_ID,
     object::{Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        CAP_DUP, CAP_REVOKE, DEVICE_BIND, DEVICE_EVENTS, DEVICE_FENCE, DEVICE_LISTEN, OBJ_CLOSE,
+        self,         CAP_DUP, CAP_REVOKE, DEVICE_BIND, DEVICE_EVENTS, DEVICE_FENCE, DEVICE_LISTEN, OBJ_CLOSE,
         OBJ_CREATE, THREAD_YIELD, TRANSFER_QUERY,
     },
 };

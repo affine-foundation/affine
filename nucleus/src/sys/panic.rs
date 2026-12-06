@@ -5,7 +5,7 @@ use super::{logging, state};
 use crate::hal::zarch::cpu::{
     crash, crash_record_saved, inventory::CPUS, irq, psw, save_crash_record,
 };
-use affine_abi::crash::{Cause, CrashRecord, DISABLED_WAIT, PEER_STOP_FAILED};
+use affine_uf::crash::{Cause, CrashRecord, DISABLED_WAIT, PEER_STOP_FAILED};
 use affine_messages::{Record, ids};
 use core::panic::PanicInfo;
 

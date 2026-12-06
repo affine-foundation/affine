@@ -86,19 +86,20 @@ require more than the inline register arguments. ``[Design]``
 Boot and loader
 ---------------
 
-**Z-BOOT-1.** IPL starts ZXFL (C). ZXFL loads the kernel image, builds the boot
-envelope (BOOT-1) and passes control with the memory map, the kernel
+**Z-BOOT-1.** IPL starts the Rust Affine IPL stages. Stage 1 loads Stage 2
+from the CKD volume. Stage 2 loads the kernel image, builds the boot envelope
+(BOOT-1) and passes control with the memory map, the kernel
 extent and the discovered I/O. The implemented v4 envelope is the big-endian
-fixed-layout structure in ``abi/src/protocol.rs``. Its module entries
+fixed-layout structure in ``affine_ipl::protocol``. Its module entries
 describe staged byte ranges. The root ELF header and program headers describe
 the entry point and loadable segments within the staged image. The IPL record format
 and IPL PSW are defined by ``[PoP]`` and ``[Linux]`` (``s390-tools``).
 
-ZXFL discovers available storage before loading the nucleus. It validates
+Stage 2 discovers available storage before loading the nucleus. It validates
 all page-rounded destination ranges and probes each destination page for
 writability before zeroing or copying any load segment.
 
-**Z-BOOT-6.** ZXFL stages the static, big-endian s390x ELF root image from the
+**Z-BOOT-6.** Stage 2 stages the static, big-endian s390x ELF root image from the
 ``ZXF.INIT`` dataset listed in the IPL parmfile's ``sysmodule=`` option.
 The nucleus selects that module by exact name regardless of its position in
 the v4 module table. The module record carries the exact byte length. HAL
@@ -132,8 +133,8 @@ nucleus. It configures its children using the load segments of the
 independently linked Rust child ELF. ``cargo xtask test`` also runs the
 nucleus tests in their own IPL.
 
-**Z-BOOT-2.** ZXFL discovers storage through SCLP, with DIAG 260 and TPROT
-fallbacks. ZXFL discovers CPUs with SIGP and obtains topology from STSI.
+**Z-BOOT-2.** Stage 2 discovers storage through SCLP, with DIAG 260 and TPROT
+fallbacks. It discovers CPUs with SIGP and obtains topology from STSI.
 The nucleus validates the resulting boot envelope. Details are OQ-12.
 
 **Z-BOOT-3.** The kernel checks its required facilities with STFLE
@@ -143,7 +144,7 @@ exercises the ART window binding under Z-PROF-2.
 Boot signature
 --------------
 
-**Z-BOOT-4.** ZXFL is responsible for verifying the nucleus before transfer
+**Z-BOOT-4.** The loader is responsible for verifying the nucleus before transfer
 of control in a verified boot chain (BOOT-4). The nucleus verifies the
 Ed25519 signature of the root image over the exact ELF bytes before parsing or
 mapping the image. The nucleus selects its verifier under Z-CRYPTO-2
@@ -159,7 +160,7 @@ raw public key when building or packaging the nucleus. Sign the exact static
 s390x ELF with the corresponding private key and pass the 64-byte signature
 to ``cargo xtask package --release --root-image ELF --root-signature SIG``.
 The staged dataset starts with the eight bytes ``AFNROOT1`` and the 64-byte
-signature, followed by the ELF. ZXFL stages the dataset as an opaque module.
+signature, followed by the ELF. Stage 2 stages the dataset as an opaque module.
 
 The current nucleus uses its freestanding software verifier. A build with
 a public key rejects an unsigned staged image and rejects the development
@@ -169,5 +170,5 @@ the root task in that case requires ``afn.sys.execution.development=on``.
 A verified image and a development image use the same mapping rules.
 Instruction-execution protection is applied when available and
 reported independently of image verification in ``machine_info``.
-Authentication of the nucleus by ZXFL and KDSA acceleration remain open
+Authentication of the nucleus by the loader and KDSA acceleration remain open
 parts of BOOT-4.

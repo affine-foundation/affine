@@ -3,7 +3,7 @@
 
 use super::{
     device, machine,
-    objects::{ObjectAccess, ObjectSpace},
+    objects::{ObjectAccess, ObjectSpace, ThreadTarget},
 };
 use crate::{
     hal::zarch::cpu::art::ArtContext,
@@ -16,7 +16,7 @@ use crate::{
     mm::dat::{AddressSpace, DatError, UNMAP_BATCH_STEPS},
     sync::KernelContext,
 };
-use affine_abi::{
+use affine_uf::{
     address::{VirtAddr, VirtRange},
     fault::Actions,
     object::{CSpaceSize, Handle, ObjectType, Rights},
@@ -24,9 +24,9 @@ use affine_abi::{
     syscall::{
         BUDGET_CONFIG, CAP_DROP, CAP_DUP, CAP_MINT, CAP_MOVE, CAP_REVOKE, CPU_SUMMARY,
         CPU_TOPOLOGY, CSPACE_GROW, DEVICE_BIND, DEVICE_CSS_INFO, DEVICE_DERIVE_EXTENT,
-        DEVICE_EVENTS, DEVICE_FENCE, DEVICE_LISTEN, DEVICE_MAP_DMA, DEVICE_RESET, DEVICE_SUBMIT,
+        DEVICE_EVENTS, DEVICE_FENCE, DEVICE_LISTEN, DEVICE_MAP_DMA, DEVICE_QUERY, DEVICE_RESET, DEVICE_SUBMIT,
         DEVICE_SUBMIT_TIMED,
-        DEVICE_UNMAP_DMA, FAULT_INFO, FAULT_REPLY, FUTEX_WAIT, FUTEX_WAKE, MACHINE_INFO,
+        DEVICE_UNMAP_DMA, FAULT_INFO, FAULT_MAP_RETRY, FAULT_REPLY, FUTEX_WAIT, FUTEX_WAKE, MACHINE_INFO,
         MACHINE_INFO_RESTART_LIMITS, MACHINE_INFO_RETIREMENT_LIMITS, MACHINE_INFO_WINDOW_LIMITS,
         OBJ_CLOSE, OBJ_CREATE, OBJ_INFO,
         POOL_MERGE, POOL_SPLIT, POOL_USAGE, PORT_CALL, PORT_CALL_INFO, PORT_CALL_RECORD, PORT_RECV,
@@ -35,7 +35,7 @@ use affine_abi::{
         SIGNAL_CLEAR, SIGNAL_RAISE, SIGNAL_SOURCE, SIGNAL_WAIT, SPACE_MAP, SPACE_PROTECT,
         SPACE_QUERY, SPACE_REPLACE, SPACE_UNMAP, THREAD_CANCEL_WAIT, THREAD_CONFIG, THREAD_EXIT,
         THREAD_EXIT_INFO, THREAD_FAULT_STATUS, THREAD_KILL, THREAD_REGS, THREAD_RESUME,
-        THREAD_SET_FAULT, THREAD_SET_PRIORITY, THREAD_START, THREAD_STOP, THREAD_WAIT_INFO,
+        TASK_CLOSE, TASK_CREATE, TASK_INFO, THREAD_CONFIG_TASK, THREAD_SET_FAULT, THREAD_SET_PRIORITY, THREAD_START, THREAD_STOP, THREAD_WAIT_INFO,
         THREAD_YIELD, TIME_NOW, TRANSFER_CANCEL, TRANSFER_QUERY, WINDOW_BIND, WINDOW_INFO,
         WINDOW_UNBIND,
     },
@@ -100,6 +100,7 @@ pub unsafe fn dispatch(
                 | PORT_CALL_INFO
                 | REPLY_DETACH
                 | FAULT_INFO
+                | FAULT_MAP_RETRY
                 | FAULT_REPLY
         )
     {
@@ -139,6 +140,18 @@ pub unsafe fn dispatch(
                 PortOperation::DetachReply(slot)
             }
             FAULT_INFO if call.args == [0; 4] => PortOperation::FaultInfo,
+            FAULT_MAP_RETRY => {
+                let rights = match decode_rights(reserved) {
+                    Ok(rights) => rights,
+                    Err(status) => return (Err(status), Event::Interrupted),
+                };
+                PortOperation::FaultMapRetry {
+                    space: Handle::from_raw(a),
+                    region: Handle::from_raw(b),
+                    offset: c,
+                    rights,
+                }
+            }
             FAULT_REPLY => PortOperation::FaultReply {
                 action: a,
                 edits: [b, c, reserved],
@@ -178,8 +191,8 @@ pub unsafe fn dispatch(
             },
         );
     }
-    if scheduled && call.selector == SPACE_UNMAP && call.args[1] != 0 {
-        return match range_unmap(call) {
+    if scheduled && call.selector == SPACE_UNMAP {
+        return match scheduled_unmap(call) {
             Ok(event) => (Ok([0; 3]), event),
             Err(status) => (Err(status), Event::Interrupted),
         };
@@ -253,7 +266,7 @@ unsafe fn dispatch_call(context: &mut KernelContext<'_>, call: Call) -> Reply {
     }
     let copied: Option<UserMemoryCall> = match call.selector {
         REGION_LOAD => Some(region_load),
-        THREAD_CONFIG => Some(thread_config),
+        THREAD_CONFIG | THREAD_CONFIG_TASK => Some(thread_config),
         _ => None,
     };
     if let Some(handler) = copied {
@@ -296,6 +309,10 @@ unsafe fn dispatch_call(context: &mut KernelContext<'_>, call: Call) -> Reply {
         MACHINE_INFO | TIME_NOW => return Err(StatusCode::INVALID_ARGUMENT),
         OBJ_CREATE => object_create,
         OBJ_INFO => object_info,
+        TASK_CREATE => task_create,
+        TASK_CLOSE => task_close,
+        TASK_INFO => task_info,
+        DEVICE_QUERY => device_query,
         DEVICE_CSS_INFO => css_device_info,
         DEVICE_DERIVE_EXTENT => device_derive_extent,
         CAP_MOVE => cap_move,
@@ -383,7 +400,7 @@ unsafe fn active_domain<'a, 'ipl>(
     context: &KernelContext<'_>,
 ) -> Result<
     (
-        &'a mut ObjectSpace<'a, 'ipl>,
+        &'a ObjectSpace<'a, 'ipl>,
         &'a AddressSpace<'a, 'ipl>,
         Option<&'a mut ArtContext<'a, 'ipl>>,
         Option<crate::sys::objects::PublishedThread>,
@@ -405,7 +422,7 @@ unsafe fn active_domain<'a, 'ipl>(
     }
     Ok(unsafe {
         (
-            &mut *domain.objects,
+            &*domain.objects,
             space,
             domain.art.map(|art| &mut *art),
             domain.thread,
@@ -434,7 +451,7 @@ impl Diagnostic for UserDispatchError {
 pub fn with_user_objects<'a, 'ipl, R>(
     context: &mut KernelContext<'_>,
     space: &AddressSpace<'a, 'ipl>,
-    objects: *mut ObjectSpace<'a, 'ipl>,
+    objects: *const ObjectSpace<'a, 'ipl>,
     user: impl FnOnce() -> R,
 ) -> Result<R, UserDispatchError> {
     with_user_domain(context, space, None, objects, None, None, user)
@@ -444,7 +461,7 @@ pub fn with_user_art<'a, 'ipl, R>(
     context: &mut KernelContext<'_>,
     space: &AddressSpace<'a, 'ipl>,
     alternate: Option<&AddressSpace<'a, 'ipl>>,
-    objects: *mut ObjectSpace<'a, 'ipl>,
+    objects: *const ObjectSpace<'a, 'ipl>,
     art: *mut ArtContext<'a, 'ipl>,
     thread: Option<crate::sys::objects::PublishedThread>,
     user: impl FnOnce() -> R,
@@ -456,18 +473,11 @@ fn with_user_domain<'a, 'ipl, R>(
     context: &mut KernelContext<'_>,
     space: &AddressSpace<'a, 'ipl>,
     alternate: Option<&AddressSpace<'a, 'ipl>>,
-    objects: *mut ObjectSpace<'a, 'ipl>,
+    objects: *const ObjectSpace<'a, 'ipl>,
     art: Option<*mut ArtContext<'a, 'ipl>>,
     thread: Option<crate::sys::objects::PublishedThread>,
     user: impl FnOnce() -> R,
 ) -> Result<R, UserDispatchError> {
-    if let Some(alternate) = alternate {
-        // Register the candidate CPU for invalidation before hardware can
-        // switch to this root. This also checks the local DAT facilities.
-        alternate
-            .record_execution(context)
-            .map_err(UserDispatchError::AddressSpace)?;
-    }
     let active = &context.cpu().active_domain;
     let domain = Domain {
         objects,
@@ -477,7 +487,7 @@ fn with_user_domain<'a, 'ipl, R>(
         thread,
     };
     space
-        .with_primary(context, || {
+        .with_dispatch_primary(context, alternate, || {
             let _binding = active.bind(&domain)?;
             Ok(user())
         })
@@ -485,7 +495,7 @@ fn with_user_domain<'a, 'ipl, R>(
 }
 
 struct Domain<'a, 'ipl> {
-    objects: *mut ObjectSpace<'a, 'ipl>,
+    objects: *const ObjectSpace<'a, 'ipl>,
     space: *const AddressSpace<'a, 'ipl>,
     alternate: Option<*const AddressSpace<'a, 'ipl>>,
     art: Option<*mut ArtContext<'a, 'ipl>>,

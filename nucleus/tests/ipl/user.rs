@@ -24,7 +24,7 @@ use crate::{
     sync::KernelContext,
     sys::{objects::ObjectSpace, syscall},
 };
-use affine_abi::{
+use affine_uf::{
     address::VirtAddr,
     fault::Actions,
     machine::{ExecutionFlags, INTERFACE_VERSION, MachineInfo},

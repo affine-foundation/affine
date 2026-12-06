@@ -16,7 +16,7 @@ use crate::{
         port::{Deadline, Delivery, Port, Request, Wait},
     },
 };
-use affine_abi::{
+use affine_uf::{
     address::VirtAddr,
     fault::{self, Actions, Class, Flags},
     status::StatusCode,

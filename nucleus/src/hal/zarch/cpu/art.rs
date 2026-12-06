@@ -15,7 +15,7 @@ use crate::{
     sync::KernelContext,
     sys::objects::PublishedThread,
 };
-use affine_abi::address::{PhysAddr, PhysRange, VirtAddr};
+use affine_uf::address::{PhysAddr, PhysRange, VirtAddr};
 use affine_messages::{Diagnostic, Record, ids};
 use core::{
     mem::{offset_of, size_of},
@@ -183,7 +183,7 @@ impl From<PoolError> for ArtError {
     }
 }
 
-impl From<ArtError> for affine_abi::status::StatusCode {
+impl From<ArtError> for affine_uf::status::StatusCode {
     fn from(error: ArtError) -> Self {
         match error {
             ArtError::Pool(error) => error.into(),

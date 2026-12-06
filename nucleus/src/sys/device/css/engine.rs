@@ -5,9 +5,9 @@ mod listener;
 mod recovery;
 mod submit;
 
-use super::super::{Authority, DeviceRef, Operation, Reply, Request, release};
+use super::super::{Authority, DeviceRef, Operation, Reply, Request, lifecycle::CompletionBinding, release};
 use super::{
-    CompletionBinding, DeviceClass, Quarantine, Stop, TransferResult, command::device_class, dma,
+    DeviceClass, Quarantine, Stop, TransferResult, command::device_class, dma,
 };
 use crate::{
     hal::zarch::{
@@ -21,7 +21,7 @@ use crate::{
     sync::KernelContext,
     sys::{logging::log, signal::SignalRef},
 };
-use affine_abi::{
+use affine_uf::{
     device::{DEVICE_COMPLETE, DMA_FROM_DEVICE},
     object::Rights,
     status::StatusCode,
@@ -131,17 +131,17 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                     if state.quarantine.is_some() {
                         return Err(StatusCode::NOT_QUIESCENT);
                     }
-                    if state.active.is_some() || state.result.is_some() || state.listener.is_some()
+                    if state.active.is_some() || state.transfer.result.is_some() || state.listener.is_some()
                     {
                         return Err(StatusCode::BUSY);
                     }
-                    Ok(state.signal.take())
+                    Ok(state.transfer.signal.take())
                 })?;
                 if let Some(previous) = previous {
                     if previous.signal.check_binding(context).is_ok() {
                         hardware
                             .runtime
-                            .with(context, |state, _| state.signal = Some(previous));
+                            .with(context, |state, _| state.transfer.signal = Some(previous));
                         return Err(StatusCode::BUSY);
                     }
                     previous.signal.close(context);
@@ -154,7 +154,7 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                     return Err(status);
                 }
                 hardware.runtime.with(context, |state, _| {
-                    state.signal = Some(CompletionBinding {
+                    state.transfer.signal = Some(CompletionBinding {
                         signal,
                         owner: cspace,
                     });
@@ -173,7 +173,7 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                 if extent.is_some()
                     && hardware.runtime.with(context, |state, _| {
                         state
-                            .signal
+                            .transfer.signal
                             .as_ref()
                             .is_none_or(|signal| signal.owner != cspace)
                     })
@@ -203,7 +203,7 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                         .as_ref()
                         .filter(|binding| binding.matches(token, cspace))
                         .ok_or(StatusCode::INVALID_HANDLE)?;
-                    if binding.in_use {
+                    if binding.active() {
                         return Err(StatusCode::BUSY);
                     }
                     Ok(state.take_dma(hardware, held).unwrap())
@@ -236,14 +236,9 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                 [ticket, address, capacity],
             ),
             Operation::Cancel(ticket) => hardware.runtime.with(context, |state, held| {
-                if state.request_owner.is_none()
-                    || ((extent.is_some() || state.listener.is_some())
-                        && state.request_owner != Some(cspace))
-                {
-                    return Err(StatusCode::INVALID_HANDLE);
-                }
+                state.transfer.check_owner(cspace, extent.is_some())?;
                 if state
-                    .result
+                    .transfer.result
                     .as_ref()
                     .is_some_and(|(complete, _)| *complete == ticket)
                 {
@@ -281,10 +276,10 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                 let (signal, dma, result) = hardware.runtime.with(context, |state, held| {
                     if extent.is_some()
                         && (state
-                            .signal
+                            .transfer.signal
                             .as_ref()
                             .is_some_and(|signal| signal.owner != cspace)
-                            || state.request_owner.is_some_and(|owner| owner != cspace)
+                            || state.transfer.owner().is_some_and(|owner| owner != cspace)
                             || state
                                 .dma
                                 .as_ref()
@@ -301,12 +296,12 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                         }
                         return Err(StatusCode::NOT_QUIESCENT);
                     }
-                    state.request_owner = None;
+                    state.transfer.clear_owner();
                     state.class = DeviceClass::Unknown;
                     Ok((
-                        state.signal.take(),
+                        state.transfer.signal.take(),
                         state.take_dma(hardware, held),
-                        state.result.take(),
+                        state.transfer.result.take(),
                     ))
                 })?;
                 if let Some((_, result)) = result {
@@ -474,16 +469,10 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                         state.class = class;
                     }
                     state.stop = None;
-                    let signal = state.request_owner.and_then(|_| {
-                        state.result = Some((ticket, result.take().unwrap()));
-                        state
-                            .signal
-                            .as_ref()
-                            .and_then(|binding| binding.signal.try_clone().ok())
-                    });
+                    let signal = state.transfer.complete(ticket, &mut result);
                     unsafe { state.authority.unregister_use(held, &hardware.live_use) };
                     let pin_uncertain = quarantine.is_some()
-                        && state.dma.as_ref().is_some_and(|binding| binding.in_use);
+                        && state.dma.as_ref().is_some_and(|binding| binding.active());
                     let binding = state.finish_dma(hardware, held, pin_uncertain);
                     (
                         signal,
@@ -535,7 +524,7 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
     }
 }
 
-fn report(info: affine_abi::device::CssDeviceInfo, error: css::Error) -> StatusCode {
+fn report(info: affine_uf::device::CssDeviceInfo, error: css::Error) -> StatusCode {
     match error {
         css::Error::Pool(error) => return error.into(),
         css::Error::Busy => return StatusCode::BUSY,

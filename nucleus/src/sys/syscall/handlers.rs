@@ -52,6 +52,18 @@ pub(super) fn object_info(
     Ok([kind as u64, u64::from(rights.bits()), incarnation])
 }
 
+pub(super) fn device_query(
+    objects: &mut ObjectAccess<'_, '_, '_>,
+    _: &mut KernelContext<'_>,
+    call: Call,
+) -> Reply {
+    if call.args != [0; 4] {
+        return Err(StatusCode::INVALID_ARGUMENT);
+    }
+    let access = objects.device_authority(call.handle, Rights::QUERY)?;
+    Ok(access.device.get().info().words())
+}
+
 pub(super) fn css_device_info(
     objects: &mut ObjectAccess<'_, '_, '_>,
     _: &mut KernelContext<'_>,
@@ -209,15 +221,23 @@ pub(super) fn space_unmap(
     Ok([0; 3])
 }
 
-pub(super) fn range_unmap(call: Call) -> Result<Event, StatusCode> {
+pub(super) fn scheduled_unmap(call: Call) -> Result<Event, StatusCode> {
+    use crate::hal::zarch::cpu::user::UnmapTarget;
+
     let [address, bytes, 0, 0] = call.args else {
         return Err(StatusCode::INVALID_ARGUMENT);
     };
-    let range = VirtRange::from_start_len(VirtAddr::new(address), bytes)
-        .map_err(|_| StatusCode::INVALID_ADDRESS)?;
+    let address = VirtAddr::new(address);
+    let target = if bytes == 0 {
+        UnmapTarget::Single(address)
+    } else {
+        let range = VirtRange::from_start_len(address, bytes)
+            .map_err(|_| StatusCode::INVALID_ADDRESS)?;
+        UnmapTarget::Range(range)
+    };
     Ok(Event::SpaceUnmap {
         handle: call.handle,
-        range,
+        target,
     })
 }
 
@@ -392,7 +412,22 @@ pub(super) fn thread_config(
     context: &mut KernelContext<'_>,
     call: Call,
 ) -> Reply {
-    let [new_space, cspace, budget, registers] = call.args;
+    let (target, budget, registers) = match (call.selector, call.args) {
+        (THREAD_CONFIG, [space, cspace, budget, registers]) => (
+            ThreadTarget::Private {
+                space: Handle::from_raw(space),
+                cspace: Handle::from_raw(cspace),
+            },
+            budget,
+            registers,
+        ),
+        (THREAD_CONFIG_TASK, [task, budget, registers, 0]) => (
+            ThreadTarget::Shared(Handle::from_raw(task)),
+            budget,
+            registers,
+        ),
+        _ => return Err(StatusCode::INVALID_ARGUMENT),
+    };
     let mut bytes = [0; InitialRegisters::BYTES];
     space
         .copy_from_user(context, &mut bytes, VirtAddr::new(registers))
@@ -406,8 +441,7 @@ pub(super) fn thread_config(
     objects.configure_thread(
         context,
         call.handle,
-        Handle::from_raw(new_space),
-        Handle::from_raw(cspace),
+        target,
         Handle::from_raw(budget),
         initial,
         lend_slots,
@@ -469,7 +503,7 @@ pub(super) fn device_derive_extent(
     let first = u32::try_from(first).map_err(|_| StatusCode::INVALID_ARGUMENT)?;
     let tracks = u32::try_from(tracks).map_err(|_| StatusCode::INVALID_ARGUMENT)?;
     let extent =
-        affine_abi::device::EckdExtent::new(first, tracks).ok_or(StatusCode::INVALID_ARGUMENT)?;
+        affine_uf::device::EckdExtent::new(first, tracks).ok_or(StatusCode::INVALID_ARGUMENT)?;
     let handle = objects.derive_device_extent(context, call.handle, index, rights, extent)?;
     Ok([handle.raw(), 0, 0])
 }
@@ -543,4 +577,40 @@ pub(super) fn time_now(context: &KernelContext<'_>) -> Result<u64, StatusCode> {
             | ClockError::StoppedOrUnavailable
             | ClockError::PhysicalClockOutsideEpoch { .. } => StatusCode::INTERNAL_FAILURE,
         })
+}
+
+pub(super) fn task_create(
+    objects: &mut ObjectAccess<'_, '_, '_>,
+    context: &mut KernelContext<'_>,
+    call: Call,
+) -> Reply {
+    let [space, cspace, index, rights] = call.args;
+    let (index, rights) = creation_arguments(index, rights)?;
+    let task = objects.create_task(
+        context, call.handle, Handle::from_raw(space), Handle::from_raw(cspace), index, rights,
+    )?;
+    Ok([task.raw(), 0, 0])
+}
+
+pub(super) fn task_close(
+    objects: &mut ObjectAccess<'_, '_, '_>,
+    context: &mut KernelContext<'_>,
+    call: Call,
+) -> Reply {
+    if call.args != [0; 4] {
+        return Err(StatusCode::INVALID_ARGUMENT);
+    }
+    objects.close_task(context, call.handle)?;
+    Ok([0; 3])
+}
+
+pub(super) fn task_info(
+    objects: &mut ObjectAccess<'_, '_, '_>,
+    context: &mut KernelContext<'_>,
+    call: Call,
+) -> Reply {
+    if call.args != [0; 4] {
+        return Err(StatusCode::INVALID_ARGUMENT);
+    }
+    objects.task_info(context, call.handle)
 }

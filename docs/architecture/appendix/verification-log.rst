@@ -246,6 +246,22 @@ that the Pool charge returns to its initial value. The IPL and Rust root
 workloads pass on 4 and 256 online CPUs. The 256-CPU CSS stress workload
 also checks driver termination and restart with a DMA transfer outstanding.
 
+Task close with pending faults on Hercules
+------------------------------------------
+
+The nucleus IPL suite closes a Task between fault inspection and mapping
+publication while the wait remains linked. The ordinary reply and the
+mapping commit both return ``fault_closed``. The mapping attempt returns
+its reserved DAT tables to the Pool.
+
+The Rust root workload runs both close/reply orderings against a faulting
+Thread on a second CPU and checks mapping visibility and Pool charges.
+The CSS stress workload closes one Task with a detached IPC reply, a
+delayed DASD read, and a remote member waiting for the pager. The pager's
+reply returns ``fault_closed``, the client receives ``server_gone``, and
+the DMA Region remains pinned until reset. A replacement driver then
+completes a read.
+
 Channel-report recovery on Hercules
 -----------------------------------
 
@@ -259,3 +275,188 @@ client observes ``unknown_outcome``, and a console write completes before
 the read's late ending interruption. The test checks that the Region
 cannot split both before and after late status. Reset matches clear
 completion, releases the pin, and a fresh binding can read again.
+
+FICON CTC on Hercules
+---------------------
+
+The 4-CPU root workload and 256-CPU CSS stress workload connect two local
+CTCE FICON endpoints. Userspace enables listening and selects extended mode
+on both peers. The workload leaves a CTC read outstanding while the 3270
+listener and 3390 DMA checks complete. It exchanges records in both
+directions, including a write started before the peer sees attention and
+submits its read. It also checks write snapshots, retryable input collection
+and rejection of consumed tickets.
+
+An unmatched read returns ``unknown_outcome``. Fence and reset stay
+``not_quiescent`` until the peer supplies late ending status. A subsequent
+reset and rebind permit a 3,072-byte transfer and restore the original Pool
+charge after teardown. The nucleus IPL suite also checks that quarantined
+results preserve CSpace ownership.
+
+Scoped range invalidation on Hercules
+-------------------------------------
+
+The range-unmap continuation now chooses its scope under the same lock
+that records first attachment of the Space on each CPU. The uncontended
+18-page workload still retains an extra Space reference but uses local
+IPTE where facility 51 is enabled. The contended workload now also reads
+the first mapped page on the second CPU before acquiring the edit lock.
+After removal it verifies that the second CPU can no longer read that page.
+
+With local range IPTE, the 4- and 256-CPU runs each issued five leaf
+invalidations. The corresponding total CPU timer charges were 25.5 and
+394 microseconds. The cross-CPU workload issued 18 single-page broadcasts,
+with totals of 157.5 and 5,649 microseconds respectively. The 256-CPU
+maximum single leaf operation was 250 microseconds for the local workload
+and 353.5 microseconds for the cross-CPU workload. Range broadcasts were
+also evaluated, but had a larger observed maximum indivisible cost and
+are excluded from this continuation. These are individual emulator samples.
+The cross-CPU synchronization cost still needs a BUD-2 bound.
+
+The IPL mapping test exercises a range crossing a page-table boundary
+and verifies that an adjacent mapping outside the requested range remains
+accessible. Separate four-CPU IPLs with facility 13 and facility 51
+disabled each passed with 18 single-page invalidations. The 256-CPU CSS
+stress workload also passed, including range unmap during delayed DMA.
+
+Cross-CPU branch reclamation on Hercules
+----------------------------------------
+
+The contended 18-page workload now primes the first and last translations
+on the peer CPU and keeps a mapping in a separate branch. After unmap the
+peer faults on both removed pages and can still read the retained mapping.
+The suite then checks that cleanup restores the original Pool usage.
+
+On 256 CPUs the workload issued ten single-page IPTE broadcasts and one
+branch invalidation. ``AFNSYTS014I`` records leaf invalidation in phase
+``0200`` and branch invalidation in phase ``0206``. The two phases totalled
+3,122 microseconds, compared with 5,430.5 microseconds for the 18 single-page
+IPTE broadcasts alone in the preceding run. The largest single IPTE took
+348.5 microseconds. ``AFNSYTS015I`` recorded a maximum Budget overshoot of
+375.5 microseconds against a configured quota of 100 microseconds. These
+are emulator observations. One synchronous broadcast can still consume
+more than the configured quota.
+
+The IPL and root workloads passed on four and 256 CPUs, including the
+256-CPU CSS stress run. Separate four-CPU IPLs with facility 13 and facility
+51 disabled also passed.
+
+Temporary kernel copies and invalidation scope
+----------------------------------------------
+
+The scheduler IPL suite now runs the same 18-page contended range unmap
+after either registering the peer through the dispatch attachment path
+or performing temporary peer MVCOS copies.
+Both cases check that the peer can read the first and last pages before
+unmap, faults on both afterward, and can still read a separate mapping.
+The temporary-copy case also checks that success and fault clear the peer's
+history bit when local clearing is available. The persistent attachment
+keeps its bit across copies.
+
+In one 256-CPU run, leaf and branch invalidation totalled about 3,770
+microseconds with a persistent peer attachment and 222.5 microseconds after
+temporary copies. These totals measure the unmap, excluding the peer's
+copies and local purges. The 4-CPU facility-51-disabled run exercised the
+broadcast fallback.
+
+Unmap and reclamation dispatches
+--------------------------------
+
+The scheduler IPL suite makes the last leaf of the contended range
+executable so the page-by-page path reaches an empty table. A retained
+executable alias keeps the direct map sealed during the measurement.
+The test observes 18 leaf invalidations and one subtree invalidation.
+Each dispatch records at most one of those operations. The peer checks
+translation failure for the removed mappings and continued access to
+the retained alias.
+
+The DAT IPL suite also checks that an interrupted unmap leaves the
+empty table charged, a new range unmap can reclaim that charge, and
+reclamation preserves a mapping installed in the interim. A single
+configuration-wide IPTE can still exceed the 100 microsecond quota.
+
+TLB purge after peer dispatch
+-----------------------------
+
+The scheduler IPL suite prepares the Space on the boot CPU and warms
+translations on a peer using the production dispatch attachment path.
+The peer's CPU-history bit clears on return when facility 51 is enabled.
+The boot CPU can then use local IPTE during unmap. The peer faults on the
+first and last removed mappings and can still read the retained mapping.
+
+In the 256-CPU CSS stress IPL, leaf and branch invalidations took 363.5
+microseconds following peer return, compared with 6,416 microseconds in
+the case that kept the peer's history bit. Both workloads used the same
+18-page layout. The samples time unmap invalidation only. The local PTLB
+on the peer is charged to the dispatch that used the Space. A separate
+IPL with facility 51 disabled verified the configuration-wide fallback.
+
+Dispatch accounting and Space retirement
+----------------------------------------
+
+The ART IPL fixture gives the window probe a one-tick dispatch slice. The
+slice expires during setup. The probe then runs with a normal slice and
+checks the original Region contents before its write. The DAT fixture
+checks that admitting the last Space reference to retirement preserves its
+Pool charge. The ASCE invalidation step also preserves the charge and keeps
+the direct alias of the executable page sealed. Reclamation releases the
+backing and restores the initial Pool usage.
+
+The nucleus IPL and Rust root tests passed on 4 and 256 Hercules CPUs. The
+256-CPU CSS stress run passed delayed DMA completion, Task close and
+recovery. The TN3270 demo also passed at 256 CPUs. ``AFNSYTS015I``
+recorded a 452 microsecond Budget overshoot in the 100 microsecond
+contended unmap workload in that run.
+
+Capability close and active-peer invalidation
+---------------------------------------------
+
+The scheduler restart suite invokes ``obj_close`` and ``cap_drop`` on a
+128-slot CSpace containing Ports. The handle is removed on admission and
+the Pool charge is still held. A higher-priority member of the same Task
+runs between batches and gets ``invalid_handle``. The ``obj_close`` case
+checks that the charge has returned when the syscall returns. The
+``cap_drop`` case kills the caller after the first batch and verifies
+that Thread retirement drains the committed close and returns the charge.
+
+The active-peer unmap case keeps the Space installed in CR1 on the peer
+while it reads through MVCOS. The boot CPU removes 18 pages and reclaims
+their page table. The peer verifies translation exceptions for the first
+and last removed pages and can still read the retained mapping before it
+leaves the Space. Each measured dispatch performs at most one leaf or
+branch invalidation. The largest observed single leaf invalidation was
+12 microseconds on 4 CPUs and 599.5 microseconds on 256 CPUs in the
+standard IPL runs. ``AFNSYTS018I`` recorded overshoots of 138.5 and
+652 microseconds respectively against a configured 100 microsecond Budget.
+Repeating the IPL for the 256-CPU CSS stress suite gave a maximum single
+leaf invalidation of 643 microseconds and an overshoot of 627.5
+microseconds. The 256-CPU CSS stress and TN3270 demo workloads passed.
+These samples describe emulator runs. BUD-2 remains open across
+synchronous cross-CPU invalidation and other indivisible kernel work.
+
+Space edit contention and global IPTE ranges
+--------------------------------------------
+
+The 18-page active-peer fixture now uses a distinct physical page for each
+leaf. The peer reads every page before unmap and checks every removed
+translation while the same ASCE remains attached. The retained mapping
+stays readable. In the lock contention fixture, the editing peer holds
+the lock until the measured continuation yields. The fixture checks that
+no leaf or branch invalidation occurred on that dispatch, then releases
+the lock and checks that the original cursor completes the removal.
+
+A 256-CPU Hercules comparison tried configuration-wide IPTE in runs of up
+to four adjacent leaves, with the final executable leaf handled separately.
+Six leaf instructions took 4,602.5 microseconds in total. With facility
+13 disabled the same fixture issued 18 single-page IPTEs totalling
+5,506.5 microseconds. The largest observed Budget overshoot was 1,016
+microseconds with the range path and 396.5 microseconds with single-page
+IPTE. The binding uses range IPTE for local clearing and single-page IPTE
+for configuration-wide leaf edits. These emulator observations leave
+the BUD-2 bound open.
+
+The final IPL and root-task suites passed on 4 and 256 CPUs. Separate
+4-CPU IPLs with facility 13 or facility 51 disabled also passed, along
+with the 256-CPU CSS stress and TN3270 demo. The final 256-CPU active-peer
+fixture observed Budget overshoots of 346.5 microseconds in the standard
+IPL and 423.5 microseconds in the IPL preceding CSS stress.

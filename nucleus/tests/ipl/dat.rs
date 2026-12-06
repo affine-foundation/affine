@@ -12,7 +12,7 @@ use crate::{
         boot::PAGE_SIZE,
         dat::{
             AccessFault, Dat, DatError, Granule, PRIVATE_PAGE_TABLE_CHARGE, Permissions, Root,
-            UNMAP_BATCH_STEPS, UserCopyError,
+            SpaceOwner, SpaceRetirementStep, UNMAP_BATCH_STEPS, UserCopyError,
         },
         frames::FrameAllocator,
         hhdm::KERNEL_VIRTUAL_OFFSET,
@@ -21,7 +21,10 @@ use crate::{
     },
     sync::KernelContext,
 };
-use affine_abi::address::{PhysAddr, VirtAddr, VirtRange};
+use affine_uf::{
+    address::{PhysAddr, VirtAddr, VirtRange},
+    status::StatusCode,
+};
 use core::{arch::asm, num::NonZeroUsize, ptr};
 
 pub const REMAP_ITERATIONS: u32 = 128;
@@ -131,7 +134,7 @@ pub fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>, dat: &D
     let mut space = dat
         .new_space(&frames.root_pool(), context, Root::RegionFirst)
         .unwrap();
-    let va = VirtAddr::new((1 << 53) | (2 << 42) | (3 << 31) | (4 << 20) | (5 << 12));
+    let va = VirtAddr::new((4 << 53) | (2 << 42) | (3 << 31) | (4 << 20) | (5 << 12));
     let map_permissions = Permissions::ReadWrite;
     let mut backing = dat.allocate(frames, context, Granule::Page).unwrap();
     let physical = backing.physical();
@@ -464,34 +467,126 @@ pub fn check_shared_region(
     ));
 
     let pages = UNMAP_BATCH_STEPS + 2;
-    let address = |index| VirtAddr::new(first_va.get() + index * PAGE_SIZE);
-    for index in 0..pages {
+    let start = VirtAddr::new(Granule::Segment.bytes() - 3 * PAGE_SIZE);
+    let address = |index| VirtAddr::new(start.get() + index * PAGE_SIZE);
+    // Leave one mapped page immediately beyond the requested range.
+    for index in 0..=pages {
         space
             .map_region(context, address(index), &owner, Permissions::ReadExecute)
             .unwrap();
     }
-    let range = VirtRange::from_start_len(first_va, pages * PAGE_SIZE).unwrap();
-    let mut cursor = space.begin_unmap(range).unwrap();
-    assert_eq!(space.unmap_batch(context, &mut cursor, || true), Ok(None));
-    assert!(space.translate(context, first_va).is_none());
-    assert!(space.translate(context, address(1)).is_some());
-    assert_eq!(space.unmap_batch(context, &mut cursor, || false), Ok(None));
-    assert!(
+    let probe = |context: &mut KernelContext<'_>, space: &SpaceOwner<'_, '_>, index| {
+        let mut byte = [0];
         space
-            .translate(context, address(UNMAP_BATCH_STEPS))
-            .is_none()
-    );
-    assert!(space.translate(context, address(pages - 1)).is_some());
+            .reference()
+            .get()
+            .copy_from_user(context, &mut byte, address(index))
+    };
+    if mvcos {
+        for index in [2, 3, pages] {
+            probe(context, &space, index).unwrap();
+        }
+    }
+    let range = VirtRange::from_start_len(start, pages * PAGE_SIZE).unwrap();
+    let mut cursor = space.begin_unmap(range).unwrap();
+    assert_eq!(space.unmap_batch(context, &mut cursor, || true), Some(Ok(None)));
+    assert!(space.translate(context, start).is_none());
+    assert!(space.translate(context, address(1)).is_some());
+    while space.translate(context, address(2)).is_some() {
+        assert_eq!(
+            space.unmap_batch(context, &mut cursor, || false),
+            Some(Ok(None))
+        );
+    }
+    assert!(space.translate(context, address(2)).is_none());
+    assert!(space.translate(context, address(3)).is_some());
+    let before_prune = frames.root_usage(context).charged_bytes;
+    assert_eq!(space.unmap_batch(context, &mut cursor, || false), Some(Ok(None)));
     assert_eq!(
-        space.unmap_batch(context, &mut cursor, || false),
-        Ok(Some(pages))
+        frames.root_usage(context).charged_bytes,
+        before_prune - PRIVATE_PAGE_TABLE_CHARGE,
+    );
+    assert!(space.translate(context, address(3)).is_some());
+    let mut completed = None;
+    for _ in 3..pages {
+        completed = space
+            .unmap_batch(context, &mut cursor, || false)
+            .unwrap()
+            .unwrap();
+        if completed.is_some() {
+            break;
+        }
+    }
+    assert_eq!(completed, Some(pages));
+    assert!(space.translate(context, address(pages - 1)).is_none());
+    assert!(space.translate(context, address(pages)).is_some());
+    if mvcos {
+        assert!(probe(context, &space, 2).is_err());
+        assert!(probe(context, &space, 3).is_err());
+        probe(context, &space, pages).unwrap();
+    }
+    space.unmap(context, address(pages)).unwrap();
+
+    let baseline = frames.root_usage(context);
+    let range = VirtRange::from_start_len(first_va, PAGE_SIZE).unwrap();
+    space.map_region(context, first_va, &owner, Permissions::ReadOnly).unwrap();
+    let mut initial = space.begin_unmap(range).unwrap();
+    assert_eq!(space.unmap_batch(context, &mut initial, || true), Some(Ok(None)));
+    assert_eq!(
+        frames.root_usage(context).charged_bytes,
+        baseline.charged_bytes + PRIVATE_PAGE_TABLE_CHARGE,
     );
 
+    // A new request can reclaim the table after the first one is abandoned.
+    let mut retry = space.begin_unmap(range).unwrap();
+    assert_eq!(space.unmap_batch(context, &mut retry, || false), Some(Ok(None)));
+    assert_eq!(
+        space.unmap_batch(context, &mut retry, || false),
+        Some(Ok(Some(0)))
+    );
+    assert_eq!(frames.root_usage(context), baseline);
+
+    space.map_region(context, first_va, &owner, Permissions::ReadOnly).unwrap();
+    let mut remapped = space.begin_unmap(range).unwrap();
+    assert_eq!(space.unmap_batch(context, &mut remapped, || true), Some(Ok(None)));
+    space.map_region(context, first_va, &owner, Permissions::ReadOnly).unwrap();
+    assert_eq!(
+        space.unmap_batch(context, &mut remapped, || false),
+        Some(Ok(Some(1)))
+    );
+    assert!(space.translate(context, first_va).is_some());
+    space.unmap(context, first_va).unwrap();
+    assert_eq!(frames.root_usage(context), baseline);
+
+    let address = |index| VirtAddr::new(first_va.get() + index * PAGE_SIZE);
     let storage = frames.root_pool().allocate_page(context).unwrap();
     let mut root_lineage = Lineage::new();
     let mut revoked = root_lineage.derive(context, &storage, None).unwrap();
     let sibling = root_lineage.derive(context, &storage, None).unwrap();
     let binding = revoked.derive(context, &storage, None).unwrap();
+    let usage = frames.root_usage(context);
+    let direct = dat.boot_mapping(context, alias);
+    let mut reached_commit = false;
+    assert_eq!(
+        space.map_fault_page(
+            context,
+            first_va,
+            &owner,
+            owner.get().physical(),
+            &sibling,
+            Permissions::ReadExecute,
+            |held, leaf| {
+                reached_commit = true;
+                leaf.publish_if(held, || Err(StatusCode::FAULT_CLOSED))
+            },
+        ),
+        Err(StatusCode::FAULT_CLOSED),
+    );
+    assert!(reached_commit);
+    assert!(space.translate(context, first_va).is_none());
+    assert_eq!(dat.boot_mapping(context, alias), direct);
+    assert_eq!(frames.root_usage(context), usage);
+
     for (index, lineage) in [(0, &binding), (1, &sibling)] {
         space
             .map_authorized_region(
@@ -525,7 +620,7 @@ pub fn check_shared_region(
     binding.release(context);
     assert_eq!(
         revoked.complete_revocation(context, epoch),
-        Err(affine_abi::status::StatusCode::BUSY)
+        Err(affine_uf::status::StatusCode::BUSY)
     );
     assert_eq!(revoked.sweep(context, epoch), Ok(SweepStep::Continue));
     assert_eq!(revoked.sweep(context, epoch), Ok(SweepStep::Retained));
@@ -551,7 +646,15 @@ pub fn check_shared_region(
     revoked.release(context);
     root_lineage.release(context);
     unsafe { storage.release(context) };
-    space.close(context);
+
+    let before_retirement = frames.root_usage(context);
+    let mut retirement = space.retire().unwrap();
+    assert_eq!(frames.root_usage(context), before_retirement);
+    assert_eq!(retirement.step(context), SpaceRetirementStep::Invalidated);
+    assert_eq!(frames.root_usage(context), before_retirement);
+    assert!(!dat.boot_mapping(context, alias).unwrap().writable);
+    while retirement.step(context) != SpaceRetirementStep::Complete {}
+    retirement.finish(context);
 
     assert_eq!(dat.boot_mapping(context, alias), Some(initial_alias));
     let mut region = owner.try_unwrap(context).ok().unwrap();

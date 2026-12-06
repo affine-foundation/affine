@@ -7,7 +7,7 @@ use crate::{
     mm::pool::{Pool, PoolError},
     sync::{KernelContext, QSpinLock},
 };
-use affine_abi::status::StatusCode;
+use affine_uf::status::StatusCode;
 use affine_messages::{Diagnostic, Record, ids};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

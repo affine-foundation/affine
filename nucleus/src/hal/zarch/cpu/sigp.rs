@@ -2,7 +2,7 @@
 // Copyright (C) 2026 assembler-0
 
 use super::{inventory::CpuAddress, lowcore::LOWCORE_SIZE};
-use affine_abi::address::PhysAddr;
+use affine_uf::address::PhysAddr;
 use affine_messages::{Diagnostic, Record, ids};
 use core::{arch::asm, num::NonZeroU16};
 

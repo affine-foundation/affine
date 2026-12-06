@@ -34,7 +34,8 @@ milestone ends with tests that cite rule identifiers.
    Use the results to settle the window ABI and its hardware-profile checks.
 6. **Drive I/O from userspace.** Deliver discovered Device capabilities as
    each hardware binding comes up. Exercise completion and fencing with
-   mediated CSS console and DASD. Qualify one zPCI function by testing DMA
+   mediated CSS console, DASD and FCTC. Verify that a stalled peer cannot
+   block work on other endpoints. Qualify one zPCI function by testing DMA
    confinement, interrupt routing, and driver restart with outstanding I/O.
    For QDIO, establish queue and buffer ownership and verify both survive
    driver exit until the adapter is fenced. Expose native queues only on
@@ -157,12 +158,11 @@ Migration sequence for the kernel core
    userspace. Retry after ambiguous completion requires idempotence or
    deduplication across the cutover (FLT-6, FLT-7).
 
-Build the host model alongside this sequence, starting with Task admission
-and close, capability publication and retirement. Feed the same operation
-sequences to the model and the Hercules suites. Extend it to IPC,
-scheduling and devices as the contracts are qualified (CON-1 through
-CON-4). The first integration slice is the internal Task conversion and
-its root and ordinary Thread creation regressions.
+The host Task model and Hercules userspace suite share capability
+publication and group-close sequences. The host model also explores
+notification failure and scheduler acceptance on either side of close.
+Extend the model to restartable operations, IPC, scheduling and devices
+as the contracts are qualified (CON-1 through CON-4).
 
 Device profiles and hardware acceleration
 ------------------------------------------

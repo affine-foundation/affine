@@ -3,25 +3,27 @@
 
 use super::{console::Console, eckd::merge_regions};
 use crate::{
-    CHILD_PRIORITY, CHILD_STACK, REGISTER_SAVE_AREA, check_thread_exit, configure_child_in,
-    create_object, find_region,
+    CHILD_ENTRY, CHILD_PRIORITY, CHILD_STACK, REGISTER_SAVE_AREA, check_thread_exit, configure_child_in,
+    create_object, faults, find_region,
     image::Child,
-    map, split_region, syscall, take_slot, wait_for_state, wait_generation,
-    workload::{CHILD_SUCCESS, DASD_READ, DASD_SERVER_GONE},
+    map, split_region, take_slot, wait_for_state, wait_generation,
+    workload::{CHILD_SUCCESS, DASD_READ, DASD_SERVER_GONE, FAULT_PAGE},
 };
-use affine_abi::{
+use affine_uf::{
     bootstrap::Manifest,
     device::EckdExtent,
+    fault::{Actions, Class},
     object::{CSpaceSize, Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        BUDGET_CONFIG, CAP_DUP, CAP_MOVE, CAP_REVOKE, DEVICE_FENCE, DEVICE_RESET, OBJ_CLOSE, OBJ_CREATE,
-        POOL_USAGE, REGION_LOAD, SPACE_MAP, SPACE_UNMAP, THREAD_KILL, THREAD_START,
-        THREAD_WAIT_INFO,
+        self,         BUDGET_CONFIG, CAP_DUP, CAP_MOVE, CAP_REVOKE, DEVICE_FENCE, DEVICE_RESET, OBJ_CLOSE, OBJ_CREATE,
+        POOL_USAGE, REGION_LOAD, REGION_ZERO, SPACE_MAP, SPACE_QUERY, SPACE_UNMAP, THREAD_KILL,
+        THREAD_SET_FAULT, THREAD_START, THREAD_WAIT_INFO,
     },
-    thread::{ThreadExit, ThreadState},
+    task::TaskState,
+    thread::{InitialRegisters, ThreadExit, ThreadState},
 };
-use affine_zx::css;
+use affine_uf::{css, task};
 
 const OUTPUT: u64 = 0x00A0_0000;
 const DRIVER_RIGHTS: Rights = Rights::READ.union(Rights::WRITE).union(Rights::MANAGE);
@@ -37,7 +39,8 @@ pub(super) fn check(
 ) -> Result<(), StatusCode> {
     let baseline = syscall::call(POOL_USAGE, funding, [0; 4])?;
     let mut vacant = manifest.header.first_vacant;
-    let total = 10 * page;
+    let stress = cfg!(feature = "css-stress");
+    let total = if stress { 11 * page } else { 10 * page };
     let (first, bytes) = find_region(manifest, total)?;
     let tail = if bytes > total {
         Some(split_region(first, total, funding, &mut vacant)?)
@@ -48,7 +51,12 @@ pub(super) fn check(
     for index in 1..pages.len() {
         pages[index] = split_region(pages[index - 1], page, funding, &mut vacant)?;
     }
-    let [d0, d1, d2, d3, c0, c1, c2, c3, buffer] = pages;
+    let [d0, d1, d2, d3, c0, c1, c2, c3, last] = pages;
+    let (peer_stack, buffer) = if stress {
+        (Some(last), split_region(last, page, funding, &mut vacant)?)
+    } else {
+        (None, last)
+    };
     let driver_image = [d0, d1, d2, d3];
     let client_image = [c0, c1, c2, c3];
     Child::dasd(page)?.load(driver_image, page)?;
@@ -57,6 +65,10 @@ pub(super) fn check(
     let client_space = create_object(funding, ObjectType::Space, &mut vacant, 0)?;
     Child::map(driver_space, driver_image, page)?;
     Child::map(client_space, client_image, page)?;
+    if let Some(stack) = peer_stack {
+        syscall::call(REGION_ZERO, stack, [0; 4])?;
+        map(driver_space, stack, CHILD_STACK + page, Rights::READ | Rights::WRITE)?;
+    }
     let driver_budget = create_budget(funding, &mut vacant, u64::from(manifest.header.cpu))?;
     let client_budget = create_budget(funding, &mut vacant, client_cpu)?;
     let port = create_port(
@@ -119,10 +131,17 @@ pub(super) fn check(
         console.write(format_args!("ROOT TASK DASD IDLE DMA RELEASE VERIFIED"))?;
     }
 
-    if cfg!(feature = "css-stress") {
+    if let Some(peer_stack) = peer_stack {
         let console = console.as_ref().ok_or(StatusCode::DEVICE_ERROR)?;
-        let (driver, device) = session.start_driver()?;
-        session.crash(driver, device, disk, console, root_space)?;
+        let peer_budget = create_budget(funding, &mut session.vacant, client_cpu)?;
+        let fault_port = create_port(funding, &mut session.vacant, Rights::READ | Rights::WRITE)?;
+        let (group, driver, peer, device) = session.start_driver_task(peer_budget)?;
+        session.crash(
+            group, driver, peer, device, disk, console, root_space, fault_port,
+            peer_stack,
+        )?;
+        syscall::call(OBJ_CLOSE, fault_port, [0; 4])?;
+        syscall::call(OBJ_CLOSE, peer_budget, [0; 4])?;
         let (replacement, device) = session.start_driver()?;
         session.read(device)?;
         stop(replacement)?;
@@ -142,6 +161,9 @@ pub(super) fn check(
         client_space,
     ] {
         syscall::call(OBJ_CLOSE, handle, [0; 4])?;
+    }
+    if let Some(stack) = peer_stack {
+        merge_regions(stack, buffer)?;
     }
     for region in &pages[1..] {
         merge_regions(first, *region)?;
@@ -195,19 +217,49 @@ impl Session {
         Ok(handle)
     }
 
-    fn start_driver(&mut self) -> Result<(Handle, u64), StatusCode> {
+    fn driver_cspace(&mut self) -> Result<(Handle, [u64; 5]), StatusCode> {
         let cspace = self.cspace()?;
         let port = self.grant(cspace, 0, self.port, Rights::READ)?;
         let completion = self.grant(cspace, 1, self.completion, Rights::READ)?;
         let device = self.grant(cspace, 2, self.branch, DRIVER_RIGHTS)?;
         let buffer = self.grant(cspace, 3, self.buffer, Rights::WRITE)?;
-        let thread = self.start(
+        Ok((cspace, [port, completion, device, buffer, 2 * self.page]))
+    }
+
+    fn start_driver(&mut self) -> Result<(Handle, u64), StatusCode> {
+        let (cspace, args) = self.driver_cspace()?;
+        let thread = self.start(self.driver_space, self.driver_budget, cspace, args)?;
+        Ok((thread, args[2]))
+    }
+
+    fn start_driver_task(
+        &mut self,
+        peer_budget: Handle,
+    ) -> Result<(Handle, Handle, Handle, u64), StatusCode> {
+        let (cspace, args) = self.driver_cspace()?;
+        let group = task::create(
+            self.funding,
             self.driver_space,
-            self.driver_budget,
             cspace,
-            [port, completion, device, buffer, 2 * self.page],
+            take_slot(&mut self.vacant)? as u32,
+            Rights::MANAGE | Rights::QUERY,
         )?;
-        Ok((thread, device))
+        let mut member = |budget, arguments, stack| {
+            let thread = create_object(self.funding, ObjectType::Thread, &mut self.vacant, 0)?;
+            task::configure(
+                thread,
+                group,
+                budget,
+                InitialRegisters { entry: CHILD_ENTRY, stack, priority: CHILD_PRIORITY, arguments },
+                0,
+            )?;
+            Ok::<_, StatusCode>(thread)
+        };
+        let stack = CHILD_STACK + self.page - REGISTER_SAVE_AREA;
+        let driver = member(self.driver_budget, args, stack)?;
+        let peer = member(peer_budget, [0, 0, 0, FAULT_PAGE, 0], stack + self.page)?;
+        syscall::call(THREAD_START, driver, [0; 4])?;
+        Ok((group, driver, peer, args[2]))
     }
 
     fn start_client(&mut self, device: u64, mode: u64) -> Result<Handle, StatusCode> {
@@ -285,11 +337,15 @@ impl Session {
 
     fn crash(
         &mut self,
+        group: Handle,
         driver: Handle,
+        peer: Handle,
         device: u64,
         disk: Handle,
         console: &Console,
         root_space: Handle,
+        fault_port: Handle,
+        peer_stack: Handle,
     ) -> Result<(), StatusCode> {
         wait_for_state(driver, ThreadState::WaitingForPort)?;
         let [idle, ..] = syscall::call(THREAD_WAIT_INFO, driver, [0; 4])?;
@@ -299,13 +355,32 @@ impl Session {
         wait_generation(driver, idle)?;
         // Let the emulator worker begin the read before cancelling its caller.
         console.pause(50_000_000)?;
-        stop(driver)?;
+        syscall::call(
+            THREAD_SET_FAULT, peer,
+            [fault_port.raw(), u64::from(Actions::RETRY.bits()), 0, 0],
+        )?;
+        syscall::call(THREAD_START, peer, [0; 4])?;
+        let (token, _) = faults::receive(fault_port, peer, Class::Page, Actions::RETRY, 1)?;
+        task::close(group)?;
+        if affine_uf::fault::map_and_retry(token, self.driver_space, peer_stack, 0, Rights::READ)
+            != Err(StatusCode::FAULT_CLOSED)
+            || syscall::call(SPACE_QUERY, self.driver_space, [FAULT_PAGE, 0, 0, 0])
+                != Err(StatusCode::INVALID_ADDRESS)
+        {
+            return Err(StatusCode::INTERNAL_FAILURE);
+        }
+        crate::shared_task::wait_task(group, TaskState::Closed, 0)?;
+        for handle in [driver, peer] {
+            check_thread_exit(handle, ThreadExit::Killed)?;
+            syscall::call(OBJ_CLOSE, handle, [0; 4])?;
+        }
+        syscall::call(OBJ_CLOSE, group, [0; 4])?;
         if syscall::call(DEVICE_RESET, disk, [0; 4]) != Err(StatusCode::BUSY) {
             return Err(StatusCode::INTERNAL_FAILURE);
         }
         check_thread_exit(client, ThreadExit::Exited(CHILD_SUCCESS))?;
         syscall::call(OBJ_CLOSE, client, [0; 4])?;
-        console.write(format_args!("ROOT TASK DASD DRIVER KILLED"))?;
+        console.write(format_args!("ROOT TASK DASD DRIVER TASK CLOSED"))?;
         syscall::call(
             SPACE_UNMAP,
             self.client_space,

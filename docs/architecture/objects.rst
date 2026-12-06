@@ -1,7 +1,7 @@
 Object model
 ============
 
-Ten types. The previous design had twenty-three.
+The kernel exposes eleven object and transfer types.
 
 .. list-table::
    :header-rows: 1
@@ -24,6 +24,10 @@ Ten types. The previous design had twenty-three.
    * - CSpace
      - CNode tree
      - A flat handle table.
+   * - Task
+     - Execution domain
+     - Owns a CSpace and a Space reference for an admitted set of Threads.
+       The administration handle controls admission and group close.
    * - Thread
      - Thread
      - Registers, fault record, one embedded reply record, a window slot table.
@@ -128,6 +132,17 @@ cross-CPU reference has drained.
 
 **OBJ-9.** ``dead`` is observable. Operations on a dead object fail with
 ``peer_closed`` or ``invalid_handle``, as each operation specifies.
+
+Task ownership
+--------------
+
+Members use the capabilities already in the Task's CSpace. The Task handle
+and membership confer no authority to edit its Space or control another
+Thread. A member exit retires that Thread and leaves the Task's resources
+available. Closing a Task stops admissions and starts, then the
+owning schedulers drain the admitted members and the kernel retires the
+CSpace. The Space is reclaimed when its final reference releases. Device
+quarantine retains any hardware-visible resources that still need fencing.
 
 Pool
 ----

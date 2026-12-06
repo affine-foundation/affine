@@ -3,7 +3,7 @@
 
 use super::handlers::decode_rights;
 use super::*;
-use affine_abi::{object::Rights, syscall::WINDOW_INFO_ACCESS};
+use affine_uf::{object::Rights, syscall::WINDOW_INFO_ACCESS};
 
 pub(super) fn bind<'a, 'ipl>(
     objects: &mut ObjectAccess<'_, 'a, 'ipl>,

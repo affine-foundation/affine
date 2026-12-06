@@ -6,12 +6,12 @@ use super::{Authority, Engine, Quarantine, Reply, Request, release, report, requ
 use crate::{
     hal::zarch::{
         cpu::clock::{MONOTONIC_CLOCK, TimingFacilities, TodTicks},
-        css::{StartError, Transfer},
+        css::{STAGED_DATA_BYTES, StartError, Transfer},
     },
     mm::lineage::PublishedUse,
     sync::KernelContext,
 };
-use affine_abi::{device::CSS_3270_MAX, status::StatusCode};
+use affine_uf::status::StatusCode;
 
 impl<'a, 'ipl> Engine<'a, 'ipl> {
     pub(super) fn submit(
@@ -39,14 +39,14 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                 if state.quarantine.is_some() {
                     return Err(StatusCode::NOT_QUIESCENT);
                 }
-                if state.active.is_some() || state.result.is_some() {
+                if state.active.is_some() || state.transfer.result.is_some() {
                     return Err(StatusCode::BUSY);
                 }
                 let signal = state
-                    .signal
+                    .transfer.signal
                     .as_ref()
                     .ok_or(StatusCode::HANDLER_UNAVAILABLE)?;
-                if extent.is_some() && signal.owner != cspace {
+                if (extent.is_some() || state.class.is_ctc()) && signal.owner != cspace {
                     return Err(StatusCode::MISSING_RIGHT);
                 }
                 let listen_slot = if let Some(listener) = &state.listener {
@@ -67,7 +67,7 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
         let bound = signal.check_binding(context);
         signal.close(context);
         bound?;
-        let mut bytes = [0; CSS_3270_MAX];
+        let mut bytes = [0; STAGED_DATA_BYTES];
         let submission = Submission::decode(
             context,
             request.space,
@@ -97,14 +97,21 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
             let lineage = authority.as_ref().unwrap();
             // The engine reference pins the Device through detach or rollback.
             unsafe {
-                lineage.register_use(
+                device.get().pool.allocator().register_authorized_uses(
                     held,
-                    &hardware.live_use,
+                    core::array::from_ref(&hardware.live_use),
+                    core::array::from_ref(lineage),
                     PublishedUse::DeviceTransfer(device.published_address()),
+                    || {
+                        if uses_dma {
+                            state.dma.as_ref().unwrap().check_live()?;
+                        }
+                        Ok(())
+                    },
                 )?;
             }
             if uses_dma {
-                state.dma.as_mut().unwrap().in_use = true;
+                state.dma.as_mut().unwrap().activate();
             }
             state.authority = authority.take().unwrap();
             Ok::<_, StatusCode>(command)
@@ -175,7 +182,9 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
         );
         let revoked = hardware.runtime.with(context, |state, _| {
             state.active = Some(transfer);
-            state.request_owner = Some(cspace);
+            // Quarantine can clear the class and remove the listener before
+            // the submitter collects the terminal result.
+            state.transfer.set_owner(cspace, class.is_ctc() || listen_slot.is_some());
             state.stop.is_some()
                 || state
                     .listener

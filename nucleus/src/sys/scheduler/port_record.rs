@@ -11,7 +11,7 @@ use crate::{
         port::{CallPayload, LendTarget, RecordReceive},
     },
 };
-use affine_abi::{
+use affine_uf::{
     address::VirtAddr,
     ipc::{
         LentWindow, MESSAGE_HEADER_BYTES, MESSAGE_RECORD_MAX_BYTES, MESSAGE_TRANSFERS_MAX,
@@ -40,14 +40,14 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
             return Err(StatusCode::INVALID_ARGUMENT);
         }
         let mut bytes = [0; MESSAGE_RECORD_MAX_BYTES];
-        Self::primary_space(&self.space, &self.art)
+        Self::primary_space(&self.domain.resources().space, &self.art)
             .copy_from_user(context, &mut bytes[..length], VirtAddr::new(address))
             .map_err(user_copy_status)?;
         let message =
             MessageRecord::from_send_bytes(&bytes[..length]).ok_or(StatusCode::INVALID_ARGUMENT)?;
         let view = message.view().ok_or(StatusCode::INVALID_ARGUMENT)?;
         let mut transfers: IpcTransfers<'a, 'ipl> = [const { None }; MESSAGE_TRANSFERS_MAX];
-        let mut objects = self.objects.access();
+        let mut objects = self.domain.resources().objects.access();
         let (port, badge, lineage) = objects.port_authority(handle, Rights::WRITE)?;
         let (port, lineage) = lineage.retain_with(context, || port.try_clone())?;
         let target = WaitTarget::Port(port, lineage);
@@ -126,7 +126,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
             [None; MESSAGE_TRANSFERS_MAX]
         } else {
             let mut bytes = [[0_u8; size_of::<u32>()]; MESSAGE_TRANSFERS_MAX];
-            Self::primary_space(&self.space, &self.art)
+            Self::primary_space(&self.domain.resources().space, &self.art)
                 .copy_from_user(
                     context,
                     bytes.as_flattened_mut(),
@@ -135,7 +135,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                 .map_err(user_copy_status)?;
             bytes.map(|slot| Some(u32::from_be_bytes(slot)))
         };
-        let objects = self.objects.access();
+        let objects = self.domain.resources().objects.access();
         let (port, _, lineage) = objects.port_authority(handle, Rights::READ)?;
         let (port, lineage) = lineage.retain_with(context, || port.try_clone())?;
         drop(objects);
@@ -265,7 +265,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
             return Err(StatusCode::BUSY);
         }
         let owner = self.identity.as_ref().map(PublishedThread::from_ref);
-        let mut objects = self.objects.access();
+        let mut objects = self.domain.resources().objects.access();
         let mut reservation = objects.reserve_ipc_slots(indices)?;
         if lend_count != 0 {
             let cpu = crate::hal::zarch::cpu::inventory::CPUS
@@ -338,29 +338,23 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
         // The CSpace gate excludes other handle users and revocation's slot
         // removal until the whole delivery commits or rolls back.
         reservation.expose();
-        Self::primary_space(&self.space, &self.art)
+        Self::primary_space(&self.domain.resources().space, &self.art)
             .copy_to_user(
                 context,
                 VirtAddr::new(receive.address),
                 payload.message.as_bytes(),
             )
             .map_err(user_copy_status)?;
-        let lineage = authority
-            .take()
-            .expect("RECORD DELIVERY OWNS REPLY AUTHORITY");
-        Port::attach_reply_authority(
+        Port::commit_record(
             port,
             context,
+            self.control.allocator(),
             token,
-            lineage,
-            Some((&payload.transfers, timing)),
-        )?;
-        // Lent Regions remain pinned by their windows and never occupy CSpace slots.
-        let mut copies = core::array::from_fn(|position| {
-            indices[position].and_then(|_| payload.transfers[position].take())
-        });
-        reservation.install(&mut copies);
-        Ok(())
+            timing,
+            authority,
+            &mut payload.transfers,
+            |transfers| reservation.install(transfers),
+        )
     }
 
     pub(super) fn reject_record_call(

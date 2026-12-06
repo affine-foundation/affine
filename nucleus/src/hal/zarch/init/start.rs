@@ -10,17 +10,17 @@ use crate::hal::zarch::cpu::{
     percpu::PerCpu,
     sclp,
 };
-use crate::hal::zarch::init::protocol;
 use crate::libk::cmdline::{CMDLINE_HAL_CLOCK, CommandLine, LookupError};
 use crate::mm::boot::{
     BootMemory, BootMemoryError, BootMemoryLayout, PAGE_SIZE, ZXFL_LOW_STORAGE_END,
 };
 use crate::mm::dat::Dat;
-use crate::mm::hhdm::{Hhdm, HhdmError, KERNEL_VIRTUAL_OFFSET};
+use crate::mm::hhdm::KERNEL_VIRTUAL_OFFSET;
 use crate::sync::KernelContext;
 use crate::sys::logging::{self, WallClockSource, log, trace};
-use affine_abi::address::{VirtAddr, VirtRange};
+use affine_ipl::protocol;
 use affine_messages::{Diagnostic, Record, ids};
+use affine_uf::address::{Hhdm, HhdmError, VirtAddr, VirtRange};
 use core::{mem::size_of, ptr, slice};
 
 unsafe extern "C" {

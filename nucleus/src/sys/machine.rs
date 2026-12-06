@@ -2,7 +2,7 @@
 // Copyright (C) 2026 assembler-0
 
 use crate::mm::boot::PAGE_SIZE;
-use affine_abi::machine::{ExecutionFlags, INTERFACE_VERSION, MachineInfo};
+use affine_uf::machine::{ExecutionFlags, INTERFACE_VERSION, MachineInfo};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static EXECUTION_FLAGS: AtomicU64 = AtomicU64::new(0);

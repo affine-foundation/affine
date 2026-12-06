@@ -4,14 +4,14 @@
 #![no_std]
 #![no_main]
 
-use affine_abi::{
+use affine_uf::{
     device::{CSS_DMA_MAX, EckdRead, EckdReadRecords},
     fault::REPLY_TOKEN_BIT,
     object::Handle,
     status::StatusCode,
     syscall::{DEVICE_FENCE, PORT_RECV, PORT_REPLY, REPLY_DETACH, REPLY_SEND, TIME_NOW},
 };
-use affine_zx::{css, dasd::ReadRecords, syscall};
+use affine_uf::{css, dasd::ReadRecords, syscall};
 use core::panic::PanicInfo;
 
 const COMPLETION_BADGE: u64 = 1;
@@ -31,6 +31,19 @@ fn wait_deadline() -> Result<u64, StatusCode> {
 #[unsafe(link_section = ".text.entry")]
 #[unsafe(no_mangle)]
 extern "C" fn child_entry(port: u64, completion: u64, device: u64, buffer: u64, len: u64) -> ! {
+    if cfg!(feature = "css-stress") && port == 0 {
+        // The supervisor holds the fault reply while it closes the Task
+        // with the other member's transfer still outstanding.
+        unsafe {
+            core::arch::asm!(
+                "lg %r0,0({address})",
+                address = in(reg_addr) buffer,
+                out("r0") _,
+                options(nostack, readonly),
+            );
+        }
+        syscall::exit(0);
+    }
     let device = Handle::from_raw(device);
     let status = serve(
         port,

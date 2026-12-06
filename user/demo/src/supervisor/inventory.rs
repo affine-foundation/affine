@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use affine_abi::{
+use affine_uf::{
     bootstrap::Manifest,
     device::CssDeviceInfo,
     object::{Handle, ObjectType},
     status::StatusCode,
     syscall::DEVICE_CSS_INFO,
 };
-use affine_zx::syscall;
+use affine_uf::syscall;
 
 const PROFILE: &[u8; 4] =
     include_bytes!(env!("AFFINE_DEMO_DEVICES", "Build with cargo xtask demo"));

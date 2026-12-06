@@ -7,10 +7,13 @@ use crate::{
     mm::{hhdm::KERNEL_VIRTUAL_OFFSET, lineage::Lineage},
     sync::KernelContext,
 };
-use affine_abi::{
-    fault::{self, Actions, Edits, Flags},
+use affine_uf::{
+    address::VirtAddr,
+    fault::{self, Actions, Class, Edits, Flags},
+    object::Rights,
     status::StatusCode,
 };
+use core::num::NonZeroU64;
 
 pub(super) struct Binding<'a, 'ipl> {
     pub port: PortRef<'a, 'ipl>,
@@ -27,17 +30,41 @@ impl Binding<'_, '_> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Notice {
-    pub fault: ProgramFault,
-    pub incarnation: u64,
-    pub generation: u64,
-    pub actions: Actions,
+    instruction: u64,
+    page: u64,
+    syndrome: u64,
+    primary_translation: Option<NonZeroU64>,
+    incarnation: u64,
+    generation: u64,
+    class: Class,
+    flags: Flags,
+    actions: Actions,
 }
 
 impl Notice {
+    pub(super) fn new(
+        fault: ProgramFault,
+        incarnation: u64,
+        generation: u64,
+        actions: Actions,
+    ) -> Self {
+        Self {
+            instruction: fault.instruction,
+            page: fault.page,
+            syndrome: fault.syndrome,
+            primary_translation: fault.primary_translation,
+            incarnation,
+            generation,
+            class: fault.class,
+            flags: fault.flags,
+            actions,
+        }
+    }
+
     pub fn header(self) -> [u64; 3] {
         [
-            self.fault.class as u64
-                | (u64::from(self.fault.flags.bits()) << 8)
+            self.class as u64
+                | (u64::from(self.flags.bits()) << 8)
                 | (u64::from(self.actions.bits()) << 16),
             self.incarnation,
             self.generation,
@@ -45,7 +72,20 @@ impl Notice {
     }
 
     pub const fn details(self) -> [u64; 3] {
-        [self.fault.instruction, self.fault.page, self.fault.syndrome]
+        [self.instruction, self.page, self.syndrome]
+    }
+
+    pub(super) fn mapping(self, rights: Rights) -> Result<(u64, VirtAddr), StatusCode> {
+        self.resolve(fault::RETRY, [0; 3])?;
+        let asce = self.primary_translation.ok_or(StatusCode::UNSUPPORTED)?;
+        let address = self.page;
+        if address >= KERNEL_VIRTUAL_OFFSET {
+            return Err(StatusCode::INVALID_ADDRESS);
+        }
+        if self.flags.contains(Flags::STORE) && !rights.contains(Rights::WRITE) {
+            return Err(StatusCode::MISSING_RIGHT);
+        }
+        Ok((asce.get(), VirtAddr::new(address)))
     }
 
     pub fn resolve(self, action: u64, frame: [u64; 3]) -> Result<Resolution, StatusCode> {
@@ -63,9 +103,9 @@ impl Notice {
             return Err(StatusCode::INVALID_ARGUMENT);
         }
         match action {
-            fault::RETRY if self.fault.flags.contains(Flags::RETRYABLE) => {
+            fault::RETRY if self.flags.contains(Flags::RETRYABLE) => {
                 Ok(Resolution::Resume(Edits {
-                    instruction: Some(self.fault.instruction),
+                    instruction: Some(self.instruction),
                     stack: None,
                 }))
             }

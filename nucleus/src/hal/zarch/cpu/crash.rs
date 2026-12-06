@@ -7,7 +7,7 @@ use super::{
     psw::PswMask,
     types::{IPL_STACK_SIZE, MCCK_STACK_SIZE, SF_RETADDR, STACK_FRAME_SIZE, STACK_SIZE},
 };
-use affine_abi::crash::{Cause, CrashRecord, Flags, MachineCheckDisposition};
+use affine_uf::crash::{Cause, CrashRecord, Flags, MachineCheckDisposition};
 use core::{arch::asm, ops::Range, ptr};
 
 unsafe extern "C" {

@@ -4,7 +4,7 @@
 use crate::{
     hal::zarch::cpu::{
         art::ArtContext,
-        clock::TodTicks,
+        clock::{TodTicks, timer::DispatchTimer},
         dat::Granule,
         user::{Context, Event},
     },
@@ -21,7 +21,7 @@ use crate::{
         syscall,
     },
 };
-use affine_abi::{
+use affine_uf::{
     address::VirtAddr, fault::Class, object::Rights, status::StatusCode, syscall::THREAD_EXIT,
 };
 use affine_messages::{Diagnostic, Record, ids};
@@ -73,26 +73,24 @@ fn probe<'a, 'ipl>(
     art: &mut ArtContext<'a, 'ipl>,
     thread: PublishedThread,
     operands: [u64; 3],
+    ticks: TodTicks,
 ) -> Result<Event, Record> {
     let [alet, expected, replacement] = operands;
-    let cpu = context.cpu();
     let mut registers = Context::new(
         ENTRY,
         VirtAddr::new(0),
         [alet, PRIMARY_ALIAS.get(), expected, 0, replacement],
     );
     let art = core::ptr::from_mut(art);
-    let slice = syscall::with_user_art(
-        context,
-        space,
-        None,
-        objects,
-        art,
-        Some(thread),
-        || unsafe { Context::run_raw(&raw mut registers, cpu, art, PROBE_SLICE, None) },
-    )
-    .map_err(|error| error.record())?
+    let (slice, _) = DispatchTimer::measure(context.cpu(), ticks, |timer| {
+        syscall::with_user_art(context, space, None, objects, art, Some(thread), || unsafe {
+            Context::run_raw(&raw mut registers, timer, art, None)
+        })
+        .map_err(|error| error.record())?
+        .map_err(|error| error.record())
+    })
     .map_err(|error| error.record())?;
+    let slice = slice?;
     Ok(slice.event)
 }
 
@@ -182,6 +180,17 @@ fn exercise_window<'a, 'ipl>(
                         &mut art,
                         target,
                         [writable, INITIAL, UPDATED],
+                        TodTicks(1),
+                    )?;
+                    assert_eq!(event, Event::SliceExpired);
+                    let event = probe(
+                        context,
+                        space,
+                        &mut objects,
+                        &mut art,
+                        target,
+                        [writable, INITIAL, UPDATED],
+                        PROBE_SLICE,
                     )?;
                     check(Check::ReadWrite, event, None)?;
 
@@ -193,6 +202,7 @@ fn exercise_window<'a, 'ipl>(
                         &mut art,
                         target,
                         [writable, UPDATED, 0],
+                        PROBE_SLICE,
                     )?;
                     check(Check::Unbound, event, Some(0x29))?;
 
@@ -210,7 +220,7 @@ fn exercise_window<'a, 'ipl>(
                         )
                         .map_err(setup_error)?;
                     let mut run =
-                        |operands| probe(context, space, &mut objects, &mut art, target, operands);
+                        |operands| probe(context, space, &mut objects, &mut art, target, operands, PROBE_SLICE);
                     check(Check::Replaced, run([writable, UPDATED, 0])?, Some(0x2a))?;
                     check(Check::ReadOnly, run([readonly, UPDATED, 0])?, None)?;
                     check(

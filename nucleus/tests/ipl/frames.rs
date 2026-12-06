@@ -11,7 +11,7 @@ use crate::{
     },
     sync::KernelContext,
 };
-use affine_abi::address::{PhysAddr, PhysRange};
+use affine_uf::address::{PhysAddr, PhysRange};
 use core::{num::NonZeroUsize, ptr};
 
 pub fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>, roots: &RootRegions<'_>) {

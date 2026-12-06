@@ -3,7 +3,7 @@
 
 //! Problem-state PC-ss measurements on the IPL CPU.
 
-#[path = "../../../tools/ipc-benchmark/workload.rs"]
+#[path = "../../../tests/ipc-benchmark/workload.rs"]
 mod workload;
 
 use super::interrupt::ipl_user;
@@ -22,7 +22,7 @@ use crate::{
     sync::KernelContext,
     sys::{budget::Budget, logging::log, objects::ObjectSpace, scheduler::Scheduler},
 };
-use affine_abi::{address::VirtAddr, syscall::THREAD_EXIT};
+use affine_uf::{address::VirtAddr, syscall::THREAD_EXIT};
 use core::{arch::global_asm, slice};
 use workload::*;
 

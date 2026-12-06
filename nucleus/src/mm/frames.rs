@@ -3,7 +3,6 @@
 
 use super::{
     boot::{BootAllocError, BootMemory, PAGE_SIZE},
-    hhdm::Hhdm,
     lineage::{
         self, CapabilitySlot, FirstDerivation, IndexedUse, Lineage, LineageIndex, LineageKey,
         LineageRecords, LiveUse, MappingUse, MappingUsePage, Page as LineagePage, PublishedUse,
@@ -17,12 +16,12 @@ use crate::{
     libk::bitmap::Bitmap,
     sync::{KernelContext, QSpinLock},
     sys::{
-        objects::PublishedThread,
+        objects::{IpcTransfers, PublishedThread},
         signal::{PendingSignal, PoolSource, PublishedSignal},
     },
 };
-use affine_abi::{
-    address::{PhysAddr, PhysRange, VirtRange},
+use affine_uf::{
+    address::{Hhdm, PhysAddr, PhysRange, VirtRange},
     status::StatusCode,
 };
 use core::{
@@ -48,6 +47,7 @@ pub struct FrameAllocator<'ipl> {
     lineage_pending: AtomicBool,
     revocation_pending: AtomicBool,
     revocation_started: AtomicBool,
+    pub(crate) task_closes: crate::sys::task::CloseQueue,
 }
 
 struct FrameState<'ipl> {
@@ -115,6 +115,7 @@ impl<'ipl> FrameAllocator<'ipl> {
             live_uses: QSpinLock::new(Uses::new(IndexedUse::NEW)),
             lineage_pending: AtomicBool::new(false),
             revocation_pending: AtomicBool::new(false),
+            task_closes: crate::sys::task::CloseQueue::new(),
             revocation_started: AtomicBool::new(false),
         };
         // finish_with_pool consumed the ledger and removed every extent
@@ -524,25 +525,38 @@ impl<'ipl> FrameAllocator<'ipl> {
         authority: &[Lineage<'_, 'ipl>; 2],
         signal: PublishedSignal,
     ) -> Result<(), StatusCode> {
+        unsafe {
+            self.register_authorized_uses(
+                context, entries, authority,
+                PublishedUse::Signal(signal, SignalUseKind::PortBinding),
+                || Ok(()),
+            )
+        }
+    }
+
+    /// The owner lock pins these entries and the target until unregister.
+    /// Additional checks run under the same lock that raises revocation barriers.
+    pub(crate) unsafe fn register_authorized_uses<const HELD: u8, const COUNT: usize>(
+        &self,
+        context: &mut KernelContext<'_, HELD>,
+        entries: &[LiveUse; COUNT],
+        authority: &[Lineage<'_, 'ipl>; COUNT],
+        target: PublishedUse,
+        authorize: impl FnOnce() -> Result<(), StatusCode>,
+    ) -> Result<(), StatusCode> {
         if authority.iter().any(|lineage| !lineage.belongs_to(self)) {
             return Err(StatusCode::INVALID_ARGUMENT);
         }
         let identities = authority.each_ref().map(Lineage::descendant_identity);
-        if identities.iter().all(Option::is_none) {
-            return Ok(());
-        }
         self.live_uses.with(context, |index, _| {
             for lineage in authority {
                 lineage.check_live()?;
             }
+            authorize()?;
             for (entry, identity) in entries.iter().zip(identities) {
                 if let Some(identity) = identity {
                     unsafe {
-                        entry.register(
-                            index,
-                            identity,
-                            PublishedUse::Signal(signal, SignalUseKind::PortBinding),
-                        )
+                        entry.register(index, identity, target);
                     };
                 }
             }
@@ -745,6 +759,47 @@ impl<'ipl> FrameAllocator<'ipl> {
         self.live_uses.with(context, |index, _| {
             authority.check_live()?;
             unsafe { entry.register(index, identity, target) };
+            Ok(())
+        })
+    }
+
+    /// Order final authority checks and publication against revocation and
+    /// Task close. The operation must not acquire locks or release references.
+    pub(crate) fn with_publication_barrier<const HELD: u8, T>(
+        &self,
+        context: &mut KernelContext<'_, HELD>,
+        operation: impl FnOnce() -> T,
+    ) -> T {
+        self.live_uses.with(context, |_, _| operation())
+    }
+
+    /// Commit the checked COPY slots and the reply use under the same
+    /// barrier lock used to start revocation.
+    ///
+    /// The caller pins the reply entry and its target through unregister.
+    /// The publisher holds the destination CSpace gate and only installs
+    /// reserved slots. It must not acquire locks or release references.
+    pub(crate) unsafe fn commit_ipc_transfers<'a, const HELD: u8>(
+        &self,
+        context: &mut KernelContext<'_, HELD>,
+        transfers: &mut IpcTransfers<'a, 'ipl>,
+        reply: (&Lineage<'a, 'ipl>, &LiveUse, PublishedUse),
+        publish: impl FnOnce(&mut IpcTransfers<'a, 'ipl>),
+    ) -> Result<(), StatusCode> {
+        self.live_uses.with(context, |index, _| {
+            let (authority, entry, target) = reply;
+            for authority in core::iter::once(authority)
+                .chain(transfers.iter().flatten().map(|cap| cap.lineage()))
+            {
+                if !authority.belongs_to(self) {
+                    return Err(StatusCode::INVALID_ARGUMENT);
+                }
+                authority.check_live()?;
+            }
+            if let Some(identity) = authority.descendant_identity() {
+                unsafe { entry.register(index, identity, target) };
+            }
+            publish(transfers);
             Ok(())
         })
     }
@@ -1244,7 +1299,7 @@ pub struct FrameRun<'allocator, 'ipl> {
 }
 
 impl<'allocator, 'ipl> FrameRun<'allocator, 'ipl> {
-    pub(super) fn allocator(&self) -> &'allocator FrameAllocator<'ipl> {
+    pub(crate) fn allocator(&self) -> &'allocator FrameAllocator<'ipl> {
         self.allocator
     }
 

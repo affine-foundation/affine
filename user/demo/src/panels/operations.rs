@@ -2,7 +2,7 @@
 
 use super::title;
 use crate::protocol::{Color, Screen, decode_character};
-use affine_abi::{object::Handle, status::StatusCode};
+use affine_uf::{object::Handle, status::StatusCode};
 use affine_demo::evidence::{self, Samples};
 
 pub(super) fn capabilities(screen: &mut Screen, supervisor: Handle) -> Result<(), StatusCode> {

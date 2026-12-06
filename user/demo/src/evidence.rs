@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::control::now;
-use affine_abi::{object::Handle, status::StatusCode, syscall::PORT_CALL};
-use affine_zx::syscall;
+use affine_uf::{object::Handle, status::StatusCode, syscall::PORT_CALL};
+use affine_uf::syscall;
 
 pub const STORAGE: u64 = 10;
 pub const CAPABILITIES: u64 = 11;
@@ -31,7 +31,7 @@ pub const POOL_RECLAIMED: u64 = 1 << 6;
 pub const DMA_RETAINED: u64 = 1 << 7;
 pub const QUERY_DENIED: u64 = 1 << 8;
 
-pub const LABEL_READ: affine_zx::dasd::Read = affine_zx::dasd::Read {
+pub const LABEL_READ: affine_uf::dasd::Read = affine_uf::dasd::Read {
     cylinder: 0,
     head: 0,
     record: 3,

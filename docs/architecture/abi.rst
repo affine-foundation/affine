@@ -14,7 +14,8 @@ arguments. It returns a status and up to three values.
 fault-safe copy. A fault in that copy returns ``fault``.
 
 **ABI-3.** Every ABI structure has a compile-time asserted size and offsets in
-the ``abi`` crate. A kernel and a library that disagree fail to build.
+the ``affine-uf`` crate. The kernel and SDK builds for a release select the
+same tagged revision.
 
 **ABI-4.** Handles are ``u64`` (OBJ-1). Time is ``u64`` nanoseconds (TIME-1).
 Rights are ``u32`` (OBJ-6).
@@ -188,7 +189,7 @@ lists the selectors exposed by the nucleus.
    * - 0x100--0x13F
      - Port
      - ``port_send``, ``port_recv``, ``port_call``, ``port_reply``,
-       ``fault_info``, ``fault_reply``, ``port_call_info``, ``reply_detach``,
+       ``fault_info``, ``fault_reply``, ``fault_map_retry``, ``port_call_info``, ``reply_detach``,
        ``reply_send``, ``port_reply_recv``, ``port_call_record``, ``port_recv_record``
    * - 0x140--0x17F
      - Signal, Futex
@@ -196,7 +197,7 @@ lists the selectors exposed by the nucleus.
        ``signal_arm``, ``signal_source``, ``futex_wait``, ``futex_wake``
    * - 0x180--0x1BF
      - Device
-     - ``device_css_info``, ``device_bind``, ``device_map_dma``, ``device_submit``,
+     - ``device_query``, ``device_css_info``, ``device_bind``, ``device_map_dma``, ``device_submit``,
        ``transfer_query``, ``transfer_cancel``, ``device_fence``,
        ``device_unmap_dma``, ``device_reset``, ``device_derive_extent``,
        ``device_listen``, ``device_events``, ``device_submit_timed``
@@ -220,13 +221,50 @@ With R3 equal to 2 and R2 and R4 through R6 zero, ``machine_info``
 returns the number of per-Thread ART window slots in R3. R4 and R5 return zero.
 
 With R3 equal to 3 and R2 and R4 through R6 zero, ``machine_info``
-returns the maximum steps per Thread retirement batch in R3.
+returns the maximum steps per object retirement batch in R3, including
+batches run for ``obj_close``, ``cap_drop`` and Thread or Task teardown.
 R4 and R5 return zero.
 
 ``time_now`` uses selector ``0x1C2``. It takes no handle or arguments and
 returns monotonic nanoseconds in R3 on success.
 If the platform cannot supply the monotonic clock, it returns ``unsupported``.
 The SVC dispatcher sets R3 through R5 to zero on error.
+
+Task membership
+---------------
+
+``task_create`` (0xD0) takes a funding Pool in R2, a Space in R3, a CSpace
+in R4, a destination slot in R5, and Task rights in R6. The Pool, Space and
+CSpace require ``MANAGE``. A successful call returns the Task handle in R3,
+retains a reference to the Space and consumes the CSpace handle. On failure
+both source handles and the destination slot are preserved. Task handles
+have object type 10 and accept subsets of ``MANAGE`` and ``QUERY``.
+The single administration handle can be moved with ``cap_move``.
+
+``thread_config_task`` (0xD1) takes the Thread in R2, the Task in R3, the
+Budget in R4, the initial register record pointer in R5, and zero in R6.
+The same register format and address checks as ``thread_config`` apply.
+All three handles require ``MANAGE`` and stay live on success. Success admits
+the configured Thread to the Task, including before ``thread_start``. Each
+member uses the Task's Space and CSpace and has its own saved registers,
+stack, Budget and ART windows. A member can be killed or exit independently.
+The Task holds its shared resources between member exits and new admissions.
+
+``task_close`` (0xD2) takes the Task with ``MANAGE`` in R2 and zeros in R3
+through R6. It returns when the Task enters closing and can be called again.
+The closing transition excludes subsequent admissions and starts with
+``peer_closed``. A remote start admitted before that transition belongs to
+the scheduler and must be retired by it. Task close also retires configured
+unstarted and blocked members. Dropping the administration handle initiates
+the same close and advances the handle generation.
+
+``task_info`` (0xD3) takes the Task with ``QUERY`` in R2 and zeros in R3
+through R6. R3 reports open (0), closing (1) or closed (2), R4 counts
+admitted members whose retirement is incomplete, and R5 is zero. Closed
+means member retirement and CSpace teardown are complete and hardware
+resources that still require fencing have been handed off. Space references
+held elsewhere, live Thread capabilities and quarantined transfers retain
+their own charges.
 
 Thread configuration
 --------------------
@@ -268,8 +306,8 @@ Killing a Thread waits for its retirement before completing the syscall.
 If the Thread has an outgoing lend, retirement waits for the receiver's CPU
 to invalidate the lent windows before publishing exit.
 A stop or resume of a caller waiting for control changes whether
-it can run after the reply. Killing a caller retires its execution domain.
-An already queued request can still complete, with its reserved control
+it can run after the reply. Killing a caller retires its Thread and any
+private execution domain. An already queued request can still complete, with its reserved control
 storage reclaimed when the reply returns.
 
 ``thread_regs`` (0xC5) requires ``QUERY`` and zero arguments. It returns
@@ -277,14 +315,13 @@ the Thread state, saved PSW instruction address and saved R15. State
 codes are 0 (unconfigured), 1 (configured), 2 (runnable), 3 (waiting for
 Budget replenishment), 4 (stopped), 5 (faulted), 6 (waiting for Thread
 control), 7 (waiting for a Port request or reply), 8 (waiting for a futex)
-and 9 (closing). A Thread stays closing while the scheduler reclaims its
-execution domain. After retirement the call returns ``peer_closed``. A remote query
+and 9 (closing). A Thread stays closing while the scheduler retires its
+execution resources. After retirement the call returns ``peer_closed``. A remote query
 returns the latest published state and saved registers from the target CPU.
 A running Thread's snapshot describes its last saved continuation.
 
 ``thread_exit_info`` (0xCF) takes a Thread with ``QUERY`` in R2 and zero in
-R3 through R6. It returns ``would_block`` until its execution domain is
-retired. R3 then reports 0 for exit, 1 for kill or 2 for termination by a
+R3 through R6. It returns ``would_block`` until the Thread is retired. R3 then reports 0 for exit, 1 for kill or 2 for termination by a
 fault reply. R4 contains the full exit value for exit and zero otherwise.
 R5 returns zero. The outcome can be read repeatedly while the Thread
 capability remains live. An outstanding remote request can retain its
@@ -344,6 +381,17 @@ A Signal returns ``SIGNAL_LABEL`` (``u64::MAX``) in R3, the binding badge
 in R4, the delivered bits in R5, and zero in R6. The zero token distinguishes
 a Signal from a call whose first payload word equals ``SIGNAL_LABEL``.
 Fault delivery uses its own token and register layout in :doc:`faults-boot`.
+
+``fault_map_retry`` (selector ``0x10c``) takes the current fault reply token
+in R2, the faulting Space with ``MANAGE`` in R3, an initialized Region in R4,
+the page-aligned byte offset within the Region in R5, and the requested
+mapping rights in R6. The Region capability must have every requested right.
+If the faulting Thread's shared Task has begun closing, the reply returns
+``fault_closed``.
+The mapping address comes from the fault record. Success returns zero in
+R3–R6 and consumes the token. ``address_conflict`` means the address now has a
+mapping. The handler may inspect that mapping and use ordinary
+``fault_reply(retry)`` if it satisfies the fault.
 A second receive with an outstanding reply token returns ``busy``.
 
 ``port_reply`` (0x103) takes the token in R2, three reply words in R3

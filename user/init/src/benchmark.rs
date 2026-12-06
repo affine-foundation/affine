@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
-use crate::{create_port, launch_child, syscall, wait_for_child, workload::*};
-use affine_abi::{
+use crate::{create_port, launch_child, wait_for_child, workload::*};
+use affine_uf::{
     machine::INTERFACE_VERSION,
     object::{Handle, Rights},
     status::StatusCode,
-    syscall::{MACHINE_INFO, OBJ_CLOSE, PORT_CALL, SPACE_MAP, SPACE_UNMAP, THREAD_YIELD},
+    syscall::{self,MACHINE_INFO, OBJ_CLOSE, PORT_CALL, SPACE_MAP, SPACE_UNMAP, THREAD_YIELD},
 };
-use affine_zx::Window;
+use affine_uf::window::Window;
 use core::{arch::asm, hint::black_box, slice};
 
 const ALIAS: u64 = 0x1_0000_0000;

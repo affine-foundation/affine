@@ -20,10 +20,31 @@ Thread or Space capability.
 **FLT-4.** Reply actions: ``retry``, ``resume_with_edits``, ``leave_stopped``
 and ``terminate``. Context edits use a versioned frame with a permitted edit
 mask. Privileged fields are rejected. A stale generation returns
-``fault_closed``.
+``fault_closed``. Publishing a shared Task's closing state closes its
+members' pending fault replies. The kernel orders that transition against
+reply acceptance and page publication. If close wins, a reply returns
+``fault_closed`` even before the owning scheduler removes the parked wait.
 
 **FLT-5.** If the handler is dead or none is bound, the thread stays stopped
 with ``handler_unavailable``. No fault kills a Space implicitly.
+
+**FLT-8.** A pager chooses which faults to service, which initialized Region
+page backs each mapping, and the mapping permissions. With a live reply
+authorized for ``retry``, ``fault_map_retry`` installs one missing page and
+resumes the faulting instruction. The kernel checks the Space and Region
+capabilities, the fault's address and translation context, and the usual
+mapping restrictions. A reported store requires a writable mapping.
+
+On z/Architecture this operation serves retryable primary-space translation
+faults in a managed user Space. Protection faults and faults in a Window's
+translation context use the ordinary fault reply path. The kernel checks
+the pending fault and all three authorities again at publication, publishes
+the leaf before waking the Thread, and releases any reserved resources if it
+rejects the request. A rejected request leaves mappings and Pool charges
+unchanged. If another fault has already populated the page, the operation
+returns ``address_conflict`` and preserves the pending reply. The pager can
+inspect the resulting mapping and decide whether to retry. Replacement and
+copy-on-write remain explicit pager operations.
 
 Kernel failure and machine checks
 ---------------------------------

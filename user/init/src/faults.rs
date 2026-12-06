@@ -6,20 +6,22 @@ use super::workload::{
 };
 use super::{
     CHILD_ENTRY, CHILD_PRIORITY, NULL, REGISTER_SAVE_AREA, check_thread_exit, configure_child,
-    create_object, create_port, launch_child, map, syscall, take_slot, wait_for_child,
+    create_object, create_port, launch_child, map, take_slot, wait_for_child,
 };
-use affine_abi::{
+use affine_uf::{
     fault::{self, Actions, Class, Edits, Flags, REPLY_TOKEN_BIT},
     object::{Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        BUDGET_CONFIG, CAP_DUP, FAULT_INFO, FAULT_REPLY, OBJ_CLOSE, OBJ_INFO, PORT_RECV,
-        PORT_REPLY, REGION_LOAD, REGION_ZERO, SPACE_PROTECT, SPACE_REPLACE, SPACE_UNMAP,
+        self,         BUDGET_CONFIG, CAP_DUP, FAULT_INFO, FAULT_REPLY, OBJ_CLOSE, OBJ_CREATE, OBJ_INFO, POOL_USAGE,
+        PORT_RECV, PORT_REPLY, REGION_LOAD, REGION_ZERO, SPACE_PROTECT, SPACE_QUERY, SPACE_REPLACE,
+        SPACE_UNMAP,
         THREAD_FAULT_STATUS, THREAD_KILL, THREAD_REGS, THREAD_RESUME, THREAD_SET_FAULT,
         THREAD_START, THREAD_YIELD, TIME_NOW,
     },
     thread::{ThreadExit, ThreadState},
 };
+use affine_uf::fault::map_and_retry;
 
 pub fn run(
     funding: Handle,
@@ -33,12 +35,7 @@ pub fn run(
     cpu: u64,
 ) -> Result<(), StatusCode> {
     let port = create_port(funding, vacant)?;
-    let [read_only, ..] = syscall::call(
-        CAP_DUP,
-        port,
-        [take_slot(vacant)?, u64::from(Rights::READ.bits()), 0, 0],
-    )?;
-    let read_only = Handle::from_raw(read_only);
+    let read_only = duplicate(port, vacant, Rights::READ)?;
     let bind = |thread, port: Handle, actions: Actions| {
         syscall::call(
             THREAD_SET_FAULT,
@@ -52,12 +49,7 @@ pub fn run(
     let target = configure_child(funding, vacant, space, budget, stack, PAGE_FAULT, None, 0)?;
     check(bind(target, read_only, Actions::RETRY) == Err(StatusCode::MISSING_RIGHT))?;
     close(read_only)?;
-    let [send, ..] = syscall::call(
-        CAP_DUP,
-        port,
-        [take_slot(vacant)?, u64::from(Rights::WRITE.bits()), 0, 0],
-    )?;
-    let send = Handle::from_raw(send);
+    let send = duplicate(port, vacant, Rights::WRITE)?;
     bind(target, send, Actions::RETRY)?;
     close(send)?;
     syscall::call(THREAD_START, target, [0; 4])?;
@@ -76,10 +68,39 @@ pub fn run(
     let (token, _) = receive(port, target, Class::Page, Actions::RETRY, 2)?;
     check(token != stale && inspect(stale) == Err(StatusCode::FAULT_CLOSED))?;
     check(inspect(token)? == [instruction, page, syndrome, 0])?;
-    syscall::call(REGION_ZERO, page_region, [0; 4])?;
-    map(space, page_region, FAULT_PAGE, Rights::READ | Rights::WRITE)?;
-    reply(token, fault::RETRY, [0; 3])?;
-    check(reply(token, fault::RETRY, [0; 3]) == Err(StatusCode::FAULT_CLOSED))?;
+    let rw = Rights::READ | Rights::WRITE;
+    let [query_space, ..] = syscall::call(
+        OBJ_CREATE,
+        funding,
+        [ObjectType::Space as u64, take_slot(vacant)?, u64::from(Rights::QUERY.bits()), 0],
+    )?;
+    let query_space = Handle::from_raw(query_space);
+    let read_region = duplicate(page_region, vacant, Rights::READ)?;
+    let usage = syscall::call(POOL_USAGE, funding, [0; 4])?;
+    for (reply, destination, backing, offset, status) in [
+        (stale, space, page_region, 0, StatusCode::FAULT_CLOSED),
+        (token, root_space, page_region, 0, StatusCode::INVALID_ARGUMENT),
+        (token, query_space, page_region, 0, StatusCode::MISSING_RIGHT),
+        (token, space, read_region, 0, StatusCode::MISSING_RIGHT),
+        (token, space, page_region, 1, StatusCode::INVALID_ADDRESS),
+        (token, space, page_region, page_size, StatusCode::INVALID_ADDRESS),
+        (token, space, private_region, 0, StatusCode::NOT_QUIESCENT),
+    ] {
+        let result = map_and_retry(reply, destination, backing, offset, rw);
+        check(result == Err(status))?;
+        check_unmapped(space)?;
+        check_unmapped(root_space)?;
+        check(syscall::call(POOL_USAGE, funding, [0; 4])? == usage)?;
+        check(inspect(token)? == [instruction, page, syndrome, 0])?;
+    }
+    close(query_space)?;
+    close(read_region)?;
+    map_and_retry(token, space, page_region, 0, rw)?;
+    check(map_and_retry(token, space, page_region, 0, rw) == Err(StatusCode::FAULT_CLOSED))?;
+    check(
+        syscall::call(SPACE_QUERY, space, [FAULT_PAGE, 0, 0, 0])?
+            == [FAULT_PAGE, page_size, u64::from(rw.bits())],
+    )?;
     wait_for_child(target)?;
     close(target)?;
 
@@ -159,6 +180,7 @@ pub fn run(
             && syndrome as u16 == 4
             && instruction + 6 == saved,
     )?;
+    check(map_and_retry(token, space, page_region, 0, rw) == Err(StatusCode::UNSUPPORTED))?;
     syscall::call(SPACE_UNMAP, space, [FAULT_PAGE, 0, 0, 0])?;
     syscall::call(REGION_ZERO, page_region, [0; 4])?;
     reply(token, fault::RETRY, [0; 3])?;
@@ -228,6 +250,10 @@ pub fn run(
     close(target)?;
     syscall::call(SPACE_UNMAP, space, [alias, 0, 0, 0])?;
 
+    check_competing_replies(
+        funding, vacant, space, budget, stack, port, page_region, private_region, page_size, cpu,
+    )?;
+
     let target = configure_child(
         funding,
         vacant,
@@ -283,12 +309,14 @@ pub fn run(
         handler_budget,
         [cpu, 8_000_000, 10_000_000, u64::from(CHILD_PRIORITY)],
     )?;
+    syscall::call(SPACE_UNMAP, space, [FAULT_PAGE, 0, 0, 0])?;
+    map(space, private_region, alias, rw)?;
     let handler = launch_child(
         funding,
         vacant,
         space,
         handler_budget,
-        FAULT_PAGE + page_size - REGISTER_SAVE_AREA,
+        alias + page_size - REGISTER_SAVE_AREA,
         DROP_FAULT,
         Some((port, Rights::READ)),
         0,
@@ -299,18 +327,20 @@ pub fn run(
         space,
         budget,
         stack,
-        INSTRUCTION_FAULT,
+        PAGE_FAULT,
         None,
         0,
     )?;
-    bind(target, port, Actions::empty())?;
+    bind(target, port, Actions::RETRY)?;
     syscall::call(THREAD_START, target, [0; 4])?;
     wait_for_child(handler)?;
     wait_for_fault(target, StatusCode::HANDLER_UNAVAILABLE)?;
+    check_unmapped(space)?;
     kill(target)?;
     close(handler)?;
     close(handler_budget)?;
     close(target)?;
+    syscall::call(SPACE_UNMAP, space, [alias, 0, 0, 0])?;
 
     let target = configure_child(
         funding,
@@ -343,11 +373,87 @@ pub fn run(
     wait_for_fault(target, StatusCode::HANDLER_UNAVAILABLE)?;
     kill(target)?;
     close(target)?;
-    syscall::call(SPACE_UNMAP, space, [FAULT_PAGE, 0, 0, 0])?;
     Ok(())
 }
 
-fn receive(
+fn check_competing_replies(
+    funding: Handle,
+    vacant: &mut u32,
+    space: Handle,
+    budget: Handle,
+    stack: u64,
+    port: Handle,
+    page_region: Handle,
+    private_region: Handle,
+    page_size: u64,
+    cpu: u64,
+) -> Result<(), StatusCode> {
+    let alias = FAULT_PAGE + page_size;
+    let rw = Rights::READ | Rights::WRITE;
+    syscall::call(SPACE_UNMAP, space, [FAULT_PAGE, 0, 0, 0])?;
+    map(space, private_region, alias, rw)?;
+    let peer_budget = create_object(funding, ObjectType::Budget, vacant, 0)?;
+    syscall::call(
+        BUDGET_CONFIG,
+        peer_budget,
+        [cpu, 8_000_000, 10_000_000, u64::from(CHILD_PRIORITY)],
+    )?;
+    let start = |vacant: &mut u32, budget, stack| {
+        let target = configure_child(funding, vacant, space, budget, stack, PAGE_FAULT, None, 0)?;
+        syscall::call(
+            THREAD_SET_FAULT, target, [port.raw(), u64::from(Actions::RETRY.bits()), 0, 0],
+        )?;
+        syscall::call(THREAD_START, target, [0; 4])?;
+        Ok::<_, StatusCode>(target)
+    };
+
+    let killed = start(vacant, budget, stack)?;
+    let (token, _) = receive(port, killed, Class::Page, Actions::RETRY, 1)?;
+    syscall::call(THREAD_KILL, killed, [0; 4])?;
+    check_thread_exit(killed, ThreadExit::Killed)?;
+    let usage = syscall::call(POOL_USAGE, funding, [0; 4])?;
+    check(map_and_retry(token, space, page_region, 0, rw) == Err(StatusCode::FAULT_CLOSED))?;
+    check_unmapped(space)?;
+    check(syscall::call(POOL_USAGE, funding, [0; 4])? == usage)?;
+    syscall::call(OBJ_CLOSE, killed, [0; 4])?;
+
+    let first = start(vacant, budget, stack)?;
+    let (token, _) = receive(port, first, Class::Page, Actions::RETRY, 1)?;
+    let peer = start(vacant, peer_budget, alias + page_size - REGISTER_SAVE_AREA)?;
+    wait_for_fault(peer, StatusCode::WOULD_BLOCK)?;
+    map_and_retry(token, space, page_region, 0, rw)?;
+    let (token, _) = receive(port, peer, Class::Page, Actions::RETRY, 1)?;
+    wait_for_child(first)?;
+    let before = syscall::call(SPACE_QUERY, space, [FAULT_PAGE, 0, 0, 0])?;
+    let usage = syscall::call(POOL_USAGE, funding, [0; 4])?;
+    check(
+        map_and_retry(token, space, private_region, 0, Rights::READ)
+            == Err(StatusCode::ADDRESS_CONFLICT),
+    )?;
+    check(syscall::call(SPACE_QUERY, space, [FAULT_PAGE, 0, 0, 0])? == before)?;
+    check(syscall::call(POOL_USAGE, funding, [0; 4])? == usage)?;
+    check(inspect(token)?[1] == FAULT_PAGE)?;
+    reply(token, fault::RETRY, [0; 3])?;
+    wait_for_child(peer)?;
+    for handle in [first, peer, peer_budget] {
+        syscall::call(OBJ_CLOSE, handle, [0; 4])?;
+    }
+    syscall::call(SPACE_UNMAP, space, [alias, 0, 0, 0])?;
+    Ok(())
+}
+
+fn duplicate(handle: Handle, vacant: &mut u32, rights: Rights) -> Result<Handle, StatusCode> {
+    let [raw, ..] = syscall::call(
+        CAP_DUP, handle, [take_slot(vacant)?, u64::from(rights.bits()), 0, 0],
+    )?;
+    Ok(Handle::from_raw(raw))
+}
+
+fn check_unmapped(space: Handle) -> Result<(), StatusCode> {
+    check(syscall::call(SPACE_QUERY, space, [FAULT_PAGE, 0, 0, 0]) == Err(StatusCode::INVALID_ADDRESS))
+}
+
+pub(super) fn receive(
     port: Handle,
     target: Handle,
     class: Class,

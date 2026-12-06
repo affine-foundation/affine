@@ -3,7 +3,7 @@
 
 use super::{DeviceRef, Engine, Quarantine, Reply, report};
 use crate::{hal::zarch::css::ResetError, sync::KernelContext};
-use affine_abi::status::StatusCode;
+use affine_uf::status::StatusCode;
 
 impl<'a, 'ipl> Engine<'a, 'ipl> {
     pub(super) fn reset(
@@ -52,12 +52,12 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
         };
 
         let (signal, idle_dma, result) = hardware.runtime.with(context, |state, held| {
-            state.request_owner = None;
+            state.transfer.clear_owner();
             state.class = super::DeviceClass::Unknown;
             (
-                state.signal.take(),
+                state.transfer.signal.take(),
                 state.take_dma(hardware, held),
-                state.result.take(),
+                state.transfer.result.take(),
             )
         });
         if let Some((_, result)) = result {

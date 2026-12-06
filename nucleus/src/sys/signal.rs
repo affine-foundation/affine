@@ -17,7 +17,7 @@ use crate::{
     },
     sync::{KernelContext, QSpinLock},
 };
-use affine_abi::{
+use affine_uf::{
     status::StatusCode,
     syscall::{SIGNAL_POOL_BIT, SIGNAL_TIMER_BIT},
 };

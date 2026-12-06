@@ -2,15 +2,14 @@
 // Copyright (C) 2026 assembler-0
 
 use crate::{
-    syscall,
     workload::{DASD_LABEL, DASD_OWNER, DASD_READ, DASD_RECORD_BYTES},
 };
-use affine_abi::{
+use affine_uf::{
     object::Handle,
     status::StatusCode,
-    syscall::{DEVICE_CSS_INFO, PORT_CALL, PORT_RECV, TIME_NOW},
+    syscall::{self,DEVICE_CSS_INFO, PORT_CALL, PORT_RECV, TIME_NOW},
 };
-use affine_zx::dasd::{Read, ReadRecords};
+use affine_uf::dasd::{Read, ReadRecords};
 
 pub(super) fn read(mode: u64, port: Handle, buffer: u64, device: u64) -> Result<(), StatusCode> {
     let [now, ..] = syscall::call(TIME_NOW, Handle::from_raw(0), [0; 4])?;

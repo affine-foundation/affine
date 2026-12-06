@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
-use crate::syscall;
-use affine_zx::css;
+use affine_uf::{css, device};
 
 mod console;
+mod ctc;
 #[cfg(feature = "css-stress")]
 mod css_stress;
 mod eckd;
 mod service;
 mod terminal;
-use affine_abi::{
+use affine_uf::{
     bootstrap::Manifest,
-    device::{CONSOLE_WRITE_MAX, CSS_CONSOLE_WRITE, CSS_SENSE_ID, CssDeviceInfo},
+    device::{
+        CONSOLE_WRITE_MAX, CSS_CONSOLE_WRITE, CSS_SENSE_ID, CssDeviceInfo, DeviceInfo,
+        DeviceInterface, DeviceModes,
+    },
     object::{Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        CAP_DUP, CAP_REVOKE, DEVICE_BIND, DEVICE_CSS_INFO, DEVICE_FENCE, DEVICE_SUBMIT,
+        self,         CAP_DUP, CAP_REVOKE, DEVICE_BIND, DEVICE_CSS_INFO, DEVICE_FENCE, DEVICE_QUERY, DEVICE_SUBMIT,
         DEVICE_SUBMIT_TIMED, OBJ_CLOSE,
         OBJ_CREATE, OBJ_INFO, POOL_USAGE, TRANSFER_CANCEL, TRANSFER_QUERY,
     },
@@ -52,7 +55,9 @@ pub(super) fn check(
     client_cpu: u64,
 ) -> Result<(), StatusCode> {
     let query = |handle| syscall::call(DEVICE_CSS_INFO, handle, [0; 4]);
-    if query(funding) != Err(StatusCode::WRONG_TYPE) {
+    if query(funding) != Err(StatusCode::WRONG_TYPE)
+        || device::query(funding) != Err(StatusCode::WRONG_TYPE)
+    {
         return Err(StatusCode::INTERNAL_FAILURE);
     }
 
@@ -60,11 +65,20 @@ pub(super) fn check(
     let mut console = None;
     let mut disk = None;
     let mut display = None;
+    let mut ctc_pair = [None; 2];
     for grant in manifest
         .grants()
         .filter(|grant| grant.kind() == Some(ObjectType::Device))
     {
         let handle = grant.handle;
+        let info = device::query(handle)?;
+        if info != (DeviceInfo {
+            interface: DeviceInterface::ChannelSubsystem,
+            modes: DeviceModes::CSS_COMMAND,
+        }) || syscall::call(DEVICE_QUERY, handle, [1, 0, 0, 0]) != Err(StatusCode::INVALID_ARGUMENT)
+        {
+            return Err(StatusCode::INTERNAL_FAILURE);
+        }
         let rights = Rights::QUERY
             | Rights::DUP
             | Rights::REVOKE
@@ -88,6 +102,7 @@ pub(super) fn check(
                 0x0009 => console = Some(handle),
                 0x001F => display = Some(handle),
                 0x0110 => disk = Some(handle),
+                0x0120 | 0x0121 => ctc_pair[usize::from(info.device_number - 0x0120)] = Some(handle),
                 _ => {}
             }
         }
@@ -96,19 +111,43 @@ pub(super) fn check(
         let [limited, ..] = syscall::call(CAP_DUP, handle, [index, 0, 0, 0])?;
         let limited = Handle::from_raw(limited);
         let result = query(limited);
+        let generic_result = device::query(limited);
         syscall::call(OBJ_CLOSE, limited, [0; 4])?;
-        if result != Err(StatusCode::MISSING_RIGHT) || query(handle)? != words {
+        if result != Err(StatusCode::MISSING_RIGHT)
+            || generic_result != Err(StatusCode::MISSING_RIGHT)
+            || query(handle)? != words
+        {
             return Err(StatusCode::INTERNAL_FAILURE);
         }
     }
     if let Some(console) = console {
         check_console(console, funding, manifest.header.first_vacant)?;
     }
-    if let Some(display) = display {
-        terminal::check(display, funding, manifest.header.first_vacant)?;
-    }
-    if let Some(disk) = disk {
-        eckd::check(disk, manifest, funding, space, page)?;
+    let other_io = || {
+        if let Some(display) = display {
+            terminal::check(display, funding, manifest.header.first_vacant)?;
+        }
+        if let Some(disk) = disk {
+            eckd::check(disk, manifest, funding, space, page)?;
+        }
+        Ok(())
+    };
+    if let [Some(left), Some(right)] = ctc_pair {
+        if display.is_none() || disk.is_none() {
+            return Err(StatusCode::DEVICE_ERROR);
+        }
+        let header = &manifest.header;
+        let reserved = header.vacant_count.checked_sub(2).ok_or(StatusCode::OUT_OF_POOL)?;
+        let first = header.first_vacant + reserved;
+        ctc::check(
+            [left, right],
+            console.ok_or(StatusCode::DEVICE_ERROR)?,
+            funding,
+            first,
+            other_io,
+        )?;
+    } else {
+        other_io()?;
     }
     #[cfg(feature = "css-stress")]
     css_stress::run(

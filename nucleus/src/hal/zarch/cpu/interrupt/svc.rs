@@ -7,7 +7,7 @@ use crate::{
     sync::KernelContext,
     sys::{panic::terminate, syscall},
 };
-use affine_abi::{object::Handle, status::StatusCode};
+use affine_uf::{object::Handle, status::StatusCode};
 use affine_messages::ids;
 use core::ptr;
 

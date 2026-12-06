@@ -3,7 +3,7 @@
 
 #![no_std]
 
-use affine_abi::{status::StatusCode, task::TaskState};
+use affine_uf::{status::StatusCode, task::TaskState};
 
 #[cfg(test)]
 extern crate std;

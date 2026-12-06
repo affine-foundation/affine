@@ -2,7 +2,7 @@
 // Copyright (C) 2026 assembler-0
 
 use super::*;
-use affine_abi::protocol::{CpuInfo, CpuState, ZXFL_MAGIC, ZXFL_VERSION_4};
+use affine_ipl::protocol::{CpuInfo, CpuState, ZXFL_MAGIC, ZXFL_VERSION_4};
 
 const OFFSET: u64 = 0xFFFF_8000_0000_0000;
 const COVERAGE: u64 = 0x1_0000_0000;

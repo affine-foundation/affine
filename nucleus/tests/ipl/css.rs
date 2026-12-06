@@ -11,7 +11,7 @@ use crate::{
     mm::pool::Pool,
     sync::KernelContext,
 };
-use affine_abi::device::CssDeviceInfo;
+use affine_uf::device::CssDeviceInfo;
 
 const TIMEOUT: TodTicks = TodTicks::from_ns_ceil(500_000_000).unwrap();
 

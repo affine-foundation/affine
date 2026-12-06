@@ -2,7 +2,7 @@
 // Copyright (C) 2026 assembler-0
 
 use crate::{mm::lineage::Lineage, sync::KernelContext, sys::signal::SignalRef};
-use affine_abi::status::StatusCode;
+use affine_uf::status::StatusCode;
 use core::num::NonZeroU64;
 
 #[cfg(feature = "ipl-tests")]

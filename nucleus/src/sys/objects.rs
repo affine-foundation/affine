@@ -9,6 +9,7 @@ use super::{
     port::{Port, PortRef, Reply},
     scheduler::{Inbox, Thread},
     signal::SignalRef,
+    task::{TaskMember, SharedTask, TaskRef, ThreadDomain},
 };
 use crate::{
     hal::zarch::cpu::{
@@ -20,7 +21,7 @@ use crate::{
         boot::PAGE_SIZE,
         dat::{
             AddressSpace, Dat, Mapping, Permissions, Root, SpaceOwner, SpaceRef, SpaceRetirement,
-            UserCopyError,
+            SpaceRetirementStep, UserCopyError,
         },
         frames::{FRAME_RANK, FrameAllocator, FrameRun},
         hhdm::KERNEL_VIRTUAL_OFFSET,
@@ -30,7 +31,7 @@ use crate::{
     },
     sync::{KernelContext, QSpinLock},
 };
-use affine_abi::{
+use affine_uf::{
     address::VirtAddr,
     device::EckdExtent,
     fault::Actions,
@@ -47,6 +48,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicPtr, Ordering},
 };
 mod access;
+mod task;
 
 use intrusive_collections::{
     LinkedList, LinkedListAtomicLink, LinkedListLink, UnsafeRef, intrusive_adapter,
@@ -88,6 +90,7 @@ enum Object<'a, 'ipl> {
     },
     Reply(Reply<'a, 'ipl>),
     Thread(ThreadRef<'a, 'ipl>),
+    Task(TaskRef<'a, 'ipl>),
     CSpace(OwnedCSpace<'a, 'ipl>),
 }
 
@@ -98,7 +101,7 @@ pub(crate) struct Capability<'a, 'ipl> {
 }
 
 pub(crate) type IpcTransfers<'a, 'ipl> =
-    [Option<Capability<'a, 'ipl>>; affine_abi::ipc::MESSAGE_TRANSFERS_MAX];
+    [Option<Capability<'a, 'ipl>>; affine_uf::ipc::MESSAGE_TRANSFERS_MAX];
 
 pub(crate) fn release_ipc_transfers(
     context: &mut KernelContext<'_>,
@@ -213,7 +216,7 @@ impl<'a, 'ipl> Capability<'a, 'ipl> {
         match self.object {
             Object::Pool(pool) => pool.close(context),
             Object::Region(region) => region.release(context, |_, _| {}),
-            Object::Space { space, .. } => pending.space = space.retire(context),
+            Object::Space { space, .. } => pending.space = space.retire(),
             Object::Budget(budget) => budget.release(context, |_, _| {}),
             Object::Port {
                 port,
@@ -233,6 +236,7 @@ impl<'a, 'ipl> Capability<'a, 'ipl> {
             Object::Device { device, .. } => super::device::release(device, context),
             Object::Reply(reply) => reply.abandon(context),
             Object::Thread(thread) => retire_thread(context, thread, pending),
+            Object::Task(task) => SharedTask::close(task, context),
             Object::CSpace(cspace) => pending.cspaces.push_front(cspace.into_closing()),
         }
         self.lineage.set_slot(context, None);
@@ -249,14 +253,17 @@ impl<'a, 'ipl> Capability<'a, 'ipl> {
         Ok(cspace.access())
     }
 
-    fn managed_space(&mut self) -> Result<&mut SpaceOwner<'a, 'ipl>, StatusCode> {
+    fn managed_space(
+        &mut self,
+    ) -> Result<(&mut SpaceOwner<'a, 'ipl>, &Lineage<'a, 'ipl>), StatusCode> {
         let Object::Space { space, .. } = &mut self.object else {
             return Err(StatusCode::WRONG_TYPE);
         };
+        self.lineage.check_live()?;
         if !self.rights.contains(Rights::MANAGE) {
             return Err(StatusCode::MISSING_RIGHT);
         }
-        Ok(space)
+        Ok((space, &self.lineage))
     }
 }
 
@@ -265,14 +272,16 @@ pub(crate) struct ThreadRecord<'a, 'ipl> {
     pub(super) active: AtomicPtr<Thread<'a, 'ipl>>,
     window_inbox: AtomicPtr<Inbox<'a, 'ipl>>,
     pub(super) window_link: LinkedListAtomicLink,
+    pub(super) task_link: LinkedListAtomicLink,
+    pub(super) task_close_link: LinkedListAtomicLink,
     pub(super) window_request: QSpinLock<Option<ThreadRef<'a, 'ipl>>, 2>,
     frames: &'a FrameAllocator<'ipl>,
-    snapshot: QSpinLock<ThreadSnapshot, 2>,
+    snapshot: QSpinLock<ThreadSnapshot, 3>,
     fault: QSpinLock<FaultState<'a, 'ipl>, 2>,
     fault_entry: LiveUse,
     // A control-page Wait may point here. Its active Thread retains this
     // record until the Wait unregisters, and the live-use index protects slots.
-    pub(super) ipc_transfer_uses: [LiveUse; affine_abi::ipc::MESSAGE_TRANSFERS_MAX],
+    pub(super) ipc_transfer_uses: [LiveUse; affine_uf::ipc::MESSAGE_TRANSFERS_MAX],
     pub(super) lend_wake: super::port::LendWake<'a, 'ipl>,
     setup: QSpinLock<ThreadSetup<'a, 'ipl>, 2>,
 }
@@ -450,12 +459,8 @@ impl<'a, 'ipl> ThreadRecord<'a, 'ipl> {
             )
         });
         if let Some(configuration) = configuration {
-            unsafe { configuration.art.release(context) };
-            configuration.budget.release(context);
-            pending.space = configuration.space.retire(context);
-            pending
-                .cspaces
-                .push_front(configuration.cspace.into_closing());
+            let member = configuration.retire(context, pending);
+            assert!(member.is_none(), "ADMITTED THREAD LOST ITS TASK OWNER");
         }
         if let Some(control) = control {
             unsafe { control.release(context) };
@@ -559,6 +564,18 @@ impl<'a, 'ipl> ThreadRecord<'a, 'ipl> {
 }
 
 impl ThreadSetup<'_, '_> {
+    fn check_configurable(&self) -> Result<(), StatusCode> {
+        if self.configuration.is_some() {
+            Err(StatusCode::BUSY)
+        } else if self.control.is_none() {
+            Err(StatusCode::PEER_CLOSED)
+        } else if self.art.is_none() {
+            Err(StatusCode::NOT_QUIESCENT)
+        } else {
+            Ok(())
+        }
+    }
+
     fn inactive_status(&self) -> StatusCode {
         if self.control.is_some() {
             StatusCode::NOT_QUIESCENT
@@ -586,10 +603,21 @@ impl PublishedThread {
 struct ThreadConfiguration<'a, 'ipl> {
     registers: Context,
     art: ArtContext<'a, 'ipl>,
-    space: SpaceRef<'a, 'ipl>,
-    cspace: OwnedCSpace<'a, 'ipl>,
+    domain: ThreadDomain<'a, 'ipl>,
     priority: u8,
     budget: BoundBudget<'a, 'ipl>,
+}
+
+impl<'a, 'ipl> ThreadConfiguration<'a, 'ipl> {
+    fn retire(
+        self,
+        context: &mut KernelContext<'_>,
+        pending: &mut ObjectRetirement<'a, 'ipl>,
+    ) -> Option<TaskMember<'a, 'ipl>> {
+        unsafe { self.art.release(context) };
+        self.budget.release(context);
+        self.domain.retire(pending)
+    }
 }
 
 pub(crate) struct PreparedThread<'a, 'ipl> {
@@ -597,10 +625,34 @@ pub(crate) struct PreparedThread<'a, 'ipl> {
     pub(super) control: FrameRun<'a, 'ipl>,
     pub(super) registers: Context,
     pub(super) art: ArtContext<'a, 'ipl>,
-    pub(super) space: SpaceRef<'a, 'ipl>,
-    pub(super) objects: ObjectSpace<'a, 'ipl>,
+    pub(super) domain: ThreadDomain<'a, 'ipl>,
     pub(super) priority: u8,
     pub(super) budget: BoundBudget<'a, 'ipl>,
+}
+
+impl<'a, 'ipl> PreparedThread<'a, 'ipl> {
+    fn new(
+        identity: ThreadRef<'a, 'ipl>,
+        control: FrameRun<'a, 'ipl>,
+        configuration: ThreadConfiguration<'a, 'ipl>,
+    ) -> Self {
+        let ThreadConfiguration {
+            registers,
+            art,
+            domain,
+            priority,
+            budget,
+        } = configuration;
+        Self {
+            identity,
+            control,
+            registers,
+            art,
+            domain,
+            priority,
+            budget,
+        }
+    }
 }
 
 struct CSpaceRecord<'a, 'ipl> {
@@ -611,7 +663,7 @@ struct CSpaceRecord<'a, 'ipl> {
     // All Devices come from the IPL manifest. Retain each used Device
     // through teardown even if the driver moves or closes its handle.
     // Access to this list is serialized by the CSpace gate.
-    devices: RefCell<heapless::Vec<DeviceRef<'a, 'ipl>, { affine_abi::bootstrap::MAX_GRANTS }>>,
+    devices: RefCell<heapless::Vec<DeviceRef<'a, 'ipl>, { affine_uf::bootstrap::MAX_GRANTS }>>,
     incarnation: u64,
     _pinned: PhantomPinned,
 }
@@ -692,8 +744,7 @@ impl<'a, 'ipl> CSpaceRecord<'a, 'ipl> {
         if let Some(guard) = self.try_access() {
             return guard;
         }
-        // Only a remote revoker can contend for the gate. Its scope
-        // extracts a single slot or drains one associated queue entry.
+        // Synchronous access by members and remote revocation share this gate.
         let cpu = percpu::current().unwrap();
         let mut wait = SpinWait::new(cpu);
         loop {
@@ -788,8 +839,19 @@ pub(super) struct ObjectRetirement<'a, 'ipl> {
     port: Option<(PortRef<'a, 'ipl>, Lineage<'a, 'ipl>)>,
 }
 
+// The list owns the closing descriptors just as OwnedCSpace owned them
+// before admission. A batch releases all slot borrows before transfer.
+// The descriptor gate still serializes revokers' indexed access.
+unsafe impl Send for ObjectRetirement<'_, '_> {}
+
+pub(super) enum RetirementProgress {
+    Pending,
+    Invalidated,
+    Complete,
+}
+
 impl<'a, 'ipl> ObjectRetirement<'a, 'ipl> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             cspaces: LinkedList::new(ClosingCSpace::new()),
             space: None,
@@ -797,15 +859,21 @@ impl<'a, 'ipl> ObjectRetirement<'a, 'ipl> {
         }
     }
 
-    pub(super) fn retire_space(&mut self, context: &KernelContext<'_>, space: SpaceRef<'a, 'ipl>) {
+    pub(super) fn retire_space(&mut self, space: SpaceRef<'a, 'ipl>) {
         assert!(self.space.is_none());
-        self.space = space.retire(context);
+        self.space = space.retire();
     }
 
-    pub(super) fn step(&mut self, context: &mut KernelContext<'_>) -> bool {
+    fn is_empty(&self) -> bool {
+        self.cspaces.is_empty() && self.space.is_none() && self.port.is_none()
+    }
+
+    pub(super) fn step(&mut self, context: &mut KernelContext<'_>) -> RetirementProgress {
         if let Some(space) = &mut self.space {
-            if space.step(context) {
-                self.space.take().unwrap().finish(context);
+            match space.step(context) {
+                SpaceRetirementStep::Invalidated => return RetirementProgress::Invalidated,
+                SpaceRetirementStep::Draining => {}
+                SpaceRetirementStep::Complete => self.space.take().unwrap().finish(context),
             }
         } else if let Some((port, _)) = &self.port {
             if !port.get().drain_closed_sender(context) {
@@ -848,11 +916,15 @@ impl<'a, 'ipl> ObjectRetirement<'a, 'ipl> {
                 }
             }
         }
-        self.cspaces.is_empty() && self.space.is_none() && self.port.is_none()
+        if self.is_empty() {
+            RetirementProgress::Complete
+        } else {
+            RetirementProgress::Pending
+        }
     }
 
-    fn drain(mut self, context: &mut KernelContext<'_>) {
-        while !self.step(context) {}
+    pub(super) fn drain(mut self, context: &mut KernelContext<'_>) {
+        while !matches!(self.step(context), RetirementProgress::Complete) {}
     }
 }
 
@@ -914,7 +986,7 @@ impl<'a, 'ipl> ObjectSpace<'a, 'ipl> {
         Ok((Self { table, dat }, handle))
     }
 
-    pub fn access(&mut self) -> ObjectAccess<'_, 'a, 'ipl> {
+    pub fn access(&self) -> ObjectAccess<'_, 'a, 'ipl> {
         ObjectAccess {
             slots: self.table.access(),
             dat: self.dat,
@@ -922,13 +994,13 @@ impl<'a, 'ipl> ObjectSpace<'a, 'ipl> {
     }
 
     pub fn destroy(self, context: &mut KernelContext<'_>) {
-        self.into_retirement().drain(context);
+        let mut pending = ObjectRetirement::new();
+        self.retire(&mut pending);
+        pending.drain(context);
     }
 
-    pub(super) fn into_retirement(self) -> ObjectRetirement<'a, 'ipl> {
-        let mut pending = ObjectRetirement::new();
+    pub(super) fn retire(self, pending: &mut ObjectRetirement<'a, 'ipl>) {
         pending.cspaces.push_front(self.table.into_closing());
-        pending
     }
 }
 
@@ -938,5 +1010,41 @@ fn mapping_permissions(rights: Rights) -> Result<Permissions, StatusCode> {
         rights if rights == Rights::READ | Rights::WRITE => Ok(Permissions::ReadWrite),
         rights if rights == Rights::READ | Rights::EXEC => Ok(Permissions::ReadExecute),
         _ => Err(StatusCode::INVALID_ARGUMENT),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ThreadTarget {
+    Private { space: Handle, cspace: Handle },
+    Shared(Handle),
+}
+
+pub(super) struct UnstartedRetirement<'a, 'ipl> {
+    pub(super) control: FrameRun<'a, 'ipl>,
+    pub(super) work: ObjectRetirement<'a, 'ipl>,
+    pub(super) member: Option<TaskMember<'a, 'ipl>>,
+}
+
+impl<'a, 'ipl> ThreadRecord<'a, 'ipl> {
+    pub(super) fn retire_before_start(
+        &self,
+        context: &mut KernelContext<'_>,
+    ) -> Option<UnstartedRetirement<'a, 'ipl>> {
+        let (control, art, configuration) = self.setup.with(context, |setup, _| {
+            let control = setup.control.take()?;
+            Some((control, setup.art.take(), setup.configuration.take()))
+        })?;
+        self.close_fault(context);
+        let mut work = ObjectRetirement::new();
+        let mut registers = [0; 2];
+        let member = configuration.and_then(|configuration| {
+            registers = configuration.registers.instruction_and_stack();
+            configuration.retire(context, &mut work)
+        });
+        if let Some(art) = art {
+            unsafe { art.release(context) };
+        }
+        self.publish_snapshot(context, ThreadState::Closing, registers, 0);
+        Some(UnstartedRetirement { control, work, member })
     }
 }

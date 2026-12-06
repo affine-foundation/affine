@@ -2,21 +2,23 @@
 // Copyright (C) 2026 assembler-0
 
 use super::{
-    Deadline, Dispatch, Error, PendingRevocation, PendingUnmap, QUANTUM, Queue, Scheduler, Thread,
-    ThreadOwner, ThreadStorage,
+    Continuation, Deadline, Dispatch, Error, PendingUnmap, QUANTUM, Queue, Scheduler, Thread,
+    ThreadOwner, ThreadStorage, UnmapWork,
 };
 use crate::{
     hal::zarch::cpu::{
-        clock::{MONOTONIC_CLOCK, TimingFacilities, TodTicks, timer::TimerInterrupt},
+        clock::{
+            MONOTONIC_CLOCK, TimingFacilities, TodTicks,
+            timer::{DispatchTimer, TimerInterrupt},
+        },
         interrupt, irq,
         program_call::ProgramCall,
-        user::{self, Event},
+        user::{self, Event, UnmapTarget},
     },
-    mm::lineage::{REVOCATION_BATCH, RevocationStep},
     sync::KernelContext,
     sys::{device, objects::PublishedThread, syscall},
 };
-use affine_abi::{
+use affine_uf::{
     status::StatusCode,
     thread::{ThreadExit, ThreadState},
 };
@@ -46,6 +48,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         }
         loop {
             self.service_inbox(context, timing);
+            let task_close_progressed = self.service_task_close(context, timing);
             let retirement_pending = if !self.retirement_pending() {
                 false
             } else {
@@ -123,11 +126,12 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 }
                 continue;
             }
-            if lineage_pending || retirement_pending {
+            if lineage_pending || retirement_pending || task_close_progressed {
                 continue;
             }
             let mut delay = (next_deadline != u64::MAX).then_some(until_deadline);
             if revocation_pending
+                || self.resources.frames.task_closes.pending()
                 || self.controls_outstanding != 0
                 || !self.port_waiters.is_empty()
                 || !self.futex_waiters.is_empty()
@@ -167,6 +171,10 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         let thread = unsafe { UnsafeRef::into_raw(Pin::into_inner_unchecked(thread)) };
         let task = unsafe { &mut *thread };
         task.queue.set(Queue::Detached);
+        if task.domain.is_closing() {
+            unsafe { self.release(context, thread, ThreadExit::Killed) };
+            return Ok(None);
+        }
         task.budget.replenish(now);
         let quota_remaining = task.budget.available();
         let slice = quota_remaining
@@ -178,83 +186,19 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             self.defer(unsafe { Pin::new_unchecked(UnsafeRef::from_raw(thread)) });
             return Ok(None);
         }
-        let charge = |remaining: i64| (i128::from(slice) - i128::from(remaining)).max(0) as u64;
-        let continuing_operation = task.unmap.is_some() || task.revocation.is_some();
-        let outcome = irq::with_disabled(|| {
+        let continuing_operation = task.continuation.is_some();
+        let outcome = DispatchTimer::measure(context.cpu(), TodTicks(slice), |timer| {
             #[cfg(feature = "ipl-tests")]
             let _measurement = continuing_operation.then(|| {
                 crate::ipl_tests::budget_timing::Continuation::enter(context.cpu().logical_id)
             });
-            if let Some(pending) = &task.revocation {
-                let before = TimerInterrupt::store_cpu_timer();
-                let elapsed = || {
-                    before
-                        .wrapping_sub(TimerInterrupt::store_cpu_timer())
-                        .max(0) as u64
-                };
-                for _ in 0..REVOCATION_BATCH {
-                    #[cfg(feature = "ipl-tests")]
-                    let probe = crate::ipl_tests::budget_timing::Probe::start(
-                        context.cpu().logical_id,
-                        crate::ipl_tests::budget_timing::Phase::RevocationStep,
-                    );
-                    let step = pending.work.step(context);
-                    #[cfg(feature = "ipl-tests")]
-                    drop(probe);
-                    match step {
-                        RevocationStep::Progress => {}
-                        RevocationStep::Pending => break,
-                        RevocationStep::Complete => {
-                            let pending = task.revocation.take().unwrap();
-                            let status = pending
-                                .close
-                                .map(|handle| task.objects.access().close(context, handle))
-                                .unwrap_or(Ok(()))
-                                .err()
-                                .unwrap_or(StatusCode::OK);
-                            task.registers.syscall_return(status, [0; 3]);
-                            break;
-                        }
-                    }
-                    if elapsed() >= slice {
-                        break;
-                    }
-                }
-                return Ok((Event::Yield, elapsed()));
+            if matches!(task.continuation, Some(Continuation::Unmap(_))) {
+                return Ok(task.continue_unmap(context, timer));
             }
-            if let Some(unmap) = &mut task.unmap {
-                // Sample the running hardware counter without installing a
-                // timer owner, since a DAT step must finish its invalidations.
-                let before = TimerInterrupt::store_cpu_timer();
-                let elapsed = || {
-                    before
-                        .wrapping_sub(TimerInterrupt::store_cpu_timer())
-                        .max(0) as u64
-                };
-                let result = task
-                    .objects
-                    .access()
-                    .managed_space(unmap.handle)
-                    .and_then(|space| {
-                        space
-                            .unmap_batch(context, &mut unmap.cursor, || elapsed() >= slice)
-                            .map_err(StatusCode::from)
-                    });
-                match result {
-                    Ok(None) => {}
-                    Ok(Some(removed)) => {
-                        task.unmap = None;
-                        task.registers
-                            .syscall_return(StatusCode::OK, [removed, 0, 0]);
-                    }
-                    Err(status) => {
-                        task.unmap = None;
-                        task.registers.syscall_return(status, [0; 3]);
-                    }
-                }
-                return Ok((Event::Interrupted, elapsed()));
+            if continuing_operation {
+                task.continue_capability(context, timer);
+                return Ok(Event::Yield);
             }
-            let cpu = context.cpu();
             let registers = core::ptr::from_mut(&mut task.registers);
             let art = core::ptr::from_mut(&mut task.art);
             // The optional linkage lives beside the ART tables. Active SVC
@@ -262,54 +206,45 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             let linkage = unsafe { (*art).program_call() };
             let run = syscall::with_user_art(
                 context,
-                task.space.get(),
+                task.domain.resources().space.get(),
                 linkage.map(ProgramCall::callee),
-                core::ptr::from_mut(&mut task.objects),
+                core::ptr::from_ref(&task.domain.resources().objects),
                 art,
                 task.identity.as_ref().map(PublishedThread::from_ref),
-                || unsafe { user::Context::run_raw(registers, cpu, art, TodTicks(slice), linkage) },
+                || unsafe { user::Context::run_raw(registers, timer, art, linkage) },
             )
             .map_err(Error::Activation)?
             .map_err(Error::Dispatch)?;
-            if let Event::SpaceUnmap { handle, range } = run.event {
+            if let Event::SpaceUnmap { handle, target } = run.event {
                 match task
+                    .domain
+                    .resources()
                     .objects
                     .access()
                     .managed_space(handle)
-                    .and_then(|space| space.begin_unmap(range).map_err(StatusCode::from))
+                    .and_then(|space| match target {
+                        UnmapTarget::Single(address) => Ok(UnmapWork::Single(address)),
+                        UnmapTarget::Range(range) => space
+                            .begin_unmap(range)
+                            .map(UnmapWork::Range)
+                            .map_err(StatusCode::from),
+                    })
                 {
-                    Ok(cursor) => task.unmap = Some(PendingUnmap { handle, cursor }),
+                    Ok(work) => {
+                        task.continuation = Some(Continuation::Unmap(PendingUnmap { handle, work }));
+                    }
                     Err(status) => task.registers.syscall_return(status, [0; 3]),
                 }
-                return Ok((
-                    Event::Interrupted,
-                    charge(TimerInterrupt::store_cpu_timer()),
-                ));
+                return Ok(Event::Interrupted);
             }
             if let Event::Capability { handle, close } = run.event {
-                let mut objects = task.objects.access();
-                let status = match objects.revoke(context, handle, close) {
-                    Ok(Some(work)) => {
-                        task.revocation = Some(PendingRevocation {
-                            work,
-                            close: close.then_some(handle),
-                        });
-                        StatusCode::OK
-                    }
-                    Ok(None) if close => objects
-                        .close(context, handle)
-                        .err()
-                        .unwrap_or(StatusCode::OK),
-                    Ok(None) => StatusCode::OK,
-                    Err(status) => status,
-                };
-                task.registers.syscall_return(status, [0; 3]);
-                return Ok((Event::Yield, charge(TimerInterrupt::store_cpu_timer())));
+                task.begin_capability(context, handle, close);
+                return Ok(Event::Yield);
             }
             if let Event::Device { handle, operation } = run.event {
-                let space = Thread::primary_space(&task.space, &task.art);
+                let space = Thread::primary_space(&task.domain.resources().space, &task.art);
                 let request = device::Request {
-                    objects: task.objects.access(),
+                    objects: task.domain.resources().objects.access(),
                     space,
                     handle,
                     operation,
@@ -318,10 +253,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                     Ok(values) => task.registers.syscall_return(StatusCode::OK, values),
                     Err(status) => task.registers.syscall_return(status, [0; 3]),
                 }
-                return Ok((
-                    Event::Interrupted,
-                    charge(TimerInterrupt::store_cpu_timer()),
-                ));
+                return Ok(Event::Interrupted);
             }
             if let Event::Port { handle, operation } = run.event {
                 let wait = unsafe { ThreadStorage::wait_address(thread) };
@@ -336,7 +268,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                         Event::Interrupted
                     }
                 };
-                return Ok((event, charge(TimerInterrupt::store_cpu_timer())));
+                return Ok(event);
             }
             if let Event::FutexWait {
                 handle,
@@ -353,31 +285,28 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                             Event::Interrupted
                         }
                     };
-                return Ok((event, charge(TimerInterrupt::store_cpu_timer())));
+                return Ok(event);
             }
             let Event::ThreadControl { handle, operation } = run.event else {
-                return Ok((run.event, charge(run.remaining)));
+                return Ok(run.event);
             };
             let (status, values) = match self.control(
                 context,
-                &mut task.objects,
+                &task.domain.resources().objects,
                 thread,
                 handle,
                 operation,
                 timing,
             ) {
                 Ok(Some(values)) => (StatusCode::OK, values),
-                Ok(None) => return Ok((run.event, charge(TimerInterrupt::store_cpu_timer()))),
+                Ok(None) => return Ok(run.event),
                 Err(status) => (status, [0; 3]),
             };
             task.registers.syscall_return(status, values);
-            // User return masks timer delivery but leaves the counter
-            // running. No other handler can reprogram it in this scope.
-            Ok((
-                Event::Interrupted,
-                charge(TimerInterrupt::store_cpu_timer()),
-            ))
-        });
+            Ok(Event::Interrupted)
+        })
+        .map_err(Error::DispatchTimer)
+        .and_then(|(event, consumed)| event.map(|event| (event, consumed)));
         let (event, consumed) = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -451,7 +380,10 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 if exhausted || task.turn == 0 {
                     task.turn = QUANTUM.0;
                 }
-                task.fault = Some(fault);
+                #[cfg(feature = "ipl-tests")]
+                {
+                    task.last_fault = Some((fault.interruption, fault.saved_address));
+                }
                 task.publish_snapshot(context, ThreadState::Faulted);
                 let wait = unsafe { ThreadStorage::wait_address(thread) };
                 let status = unsafe { task.call_fault(context, wait, fault, timing) }

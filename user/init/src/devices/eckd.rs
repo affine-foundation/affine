@@ -3,16 +3,15 @@
 
 use super::{receive as receive_result, submit};
 use crate::{
-    syscall,
     workload::{DASD_LABEL, DASD_OWNER, DASD_RECORD_BYTES},
 };
-use affine_abi::{
+use affine_uf::{
     bootstrap::Manifest,
     device::{CSS_ECKD_READ, DMA_FROM_DEVICE, EckdRead},
     object::{Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        CAP_DUP, CAP_REVOKE, DEVICE_FENCE, DEVICE_MAP_DMA, DEVICE_UNMAP_DMA, OBJ_CLOSE, OBJ_CREATE,
+        self,         CAP_DUP, CAP_REVOKE, DEVICE_FENCE, DEVICE_MAP_DMA, DEVICE_UNMAP_DMA, OBJ_CLOSE, OBJ_CREATE,
         REGION_INFO, REGION_MERGE, REGION_SPLIT, REGION_ZERO, SPACE_MAP, SPACE_PROTECT,
         SPACE_UNMAP, TRANSFER_CANCEL,
     },
@@ -229,7 +228,7 @@ pub(super) fn bind_disk(disk: Handle, funding: Handle, slot: u64) -> Result<Hand
 }
 
 pub(super) fn attach_disk(disk: Handle, port: Handle) -> Result<(), StatusCode> {
-    affine_zx::css::bind_3390(
+    affine_uf::css::bind_3390(
         disk,
         port,
         BADGE,

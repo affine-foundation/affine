@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use affine_abi::{object::Handle, status::StatusCode, syscall::TIME_NOW};
-use affine_zx::syscall;
+use affine_uf::{object::Handle, status::StatusCode, syscall::TIME_NOW};
+use affine_uf::syscall;
 
 pub const NULL: Handle = Handle::from_raw(0);
 pub const RESTART: u64 = 1;

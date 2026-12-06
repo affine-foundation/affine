@@ -7,7 +7,7 @@ use crate::{
     mm::{frames::FrameRun, lineage::CapabilitySlot},
     sync::KernelContext,
 };
-use affine_abi::{object::Handle, status::StatusCode};
+use affine_uf::{object::Handle, status::StatusCode};
 use core::{num::NonZeroU64, ptr::NonNull};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -308,6 +308,10 @@ impl<'a, 'ipl, T> CSpace<'a, 'ipl, T> {
         self.slots.pop(context).map(|slot| slot.value)
     }
 
+    pub(super) fn check_vacant(&self, index: u32) -> Result<(), CSpaceError> {
+        Self::require_vacant(self.slot(index)?)
+    }
+
     fn vacant_slot(&mut self, index: u32) -> Result<&mut Slot<T>, CSpaceError> {
         let slot = self.slot_mut(index)?;
         Self::require_vacant(slot)?;
@@ -374,17 +378,15 @@ impl<'s, 'a, 'ipl, T, const N: usize> SlotReservation<'s, 'a, 'ipl, T, N> {
         self.exposed = true;
     }
 
-    /// The caller has checked that each occupied input has a reserved slot.
+    /// Install the value for each reserved slot. Values without a slot
+    /// stay with the caller, including temporary IPC lends.
     pub(crate) fn install(&mut self, values: &mut [Option<T>; N]) {
-        for (position, value) in values.iter_mut().enumerate() {
-            if let Some(value) = value.take() {
-                let index = self.indices[position]
-                    .take()
-                    .expect("CAPABILITY INSTALL REQUIRES A RESERVED SLOT");
-                let slot = self.cspace.slot_mut(index).unwrap();
-                slot.value = Some(value);
-                slot.reserved = false;
-            }
+        for (index, value) in self.indices.iter_mut().zip(values) {
+            let Some(index) = index.take() else { continue };
+            let value = value.take().expect("RESERVED SLOT REQUIRES A CAPABILITY");
+            let slot = self.cspace.slot_mut(index).unwrap();
+            slot.value = Some(value);
+            slot.reserved = false;
         }
     }
 

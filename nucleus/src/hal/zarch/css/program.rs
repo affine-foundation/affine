@@ -15,9 +15,9 @@ use crate::{
     },
     sync::KernelContext,
 };
-use affine_abi::{
+use affine_uf::{
     address::PhysAddr,
-    device::{CONSOLE_WRITE_MAX, CSS_3270_MAX, CSS_ECKD_MAX_RECORDS},
+    device::{CONSOLE_WRITE_MAX, CSS_3270_MAX, CSS_CTC_MAX, CSS_ECKD_MAX_RECORDS},
 };
 use core::{mem::offset_of, ptr};
 
@@ -26,12 +26,16 @@ const SENSE_ID: u8 = 0xE4;
 const WRITE_AUTO_CARRIER_RETURN: u8 = 0x09;
 const ERASE_WRITE: u8 = 0x05;
 const READ_MODIFIED: u8 = 0x06;
+const CTC_WRITE: u8 = 0x01;
+const CTC_READ: u8 = 0x02;
+const CTC_SET_EXTENDED: u8 = 0xC3;
 const SUPPRESS_INCORRECT_LENGTH: u8 = 0x20;
 #[cfg(feature = "ipl-tests")]
 const INDIRECT_DATA_ADDRESS: u8 = 0x04;
 const COMMAND_FORMAT_1: u32 = 1 << 23;
 const IDAW_FORMAT_2: u32 = 1 << 17;
 pub(crate) const SENSE_ID_BYTES: usize = 32;
+pub(crate) const STAGED_DATA_BYTES: usize = 3072;
 const MAX_RECORDS: usize = CSS_ECKD_MAX_RECORDS as usize;
 const MAX_COMMANDS: usize = 2 + MAX_RECORDS;
 // Each record boundary can repeat its containing page in the next IDAW list.
@@ -49,6 +53,9 @@ pub(crate) enum Command<'a> {
     ConsoleWrite(&'a [u8]),
     TerminalWrite(&'a [u8]),
     TerminalRead(u16),
+    CtcWrite(&'a [u8]),
+    CtcRead(u16),
+    CtcSetExtended,
     EckdRead(RecordAddress, u16, DmaDestination),
 }
 
@@ -77,13 +84,16 @@ struct CommandProgram {
     idaws: [u64; PROGRAM_IDAWS],
     extent: [u8; 16],
     locate: [u8; 16],
-    data: [u8; CSS_3270_MAX],
+    data: [u8; STAGED_DATA_BYTES],
 }
 
 const _: () = {
     assert!(size_of::<Ccw>() == 8);
     assert!(size_of::<CommandProgram>() <= PAGE_SIZE as usize);
     assert!(CONSOLE_WRITE_MAX >= SENSE_ID_BYTES);
+    assert!(CONSOLE_WRITE_MAX <= STAGED_DATA_BYTES);
+    assert!(CSS_3270_MAX <= STAGED_DATA_BYTES);
+    assert!(CSS_CTC_MAX <= STAGED_DATA_BYTES);
 };
 
 pub(super) struct Storage<'a, 'ipl> {
@@ -101,6 +111,7 @@ pub(super) enum Kind {
     Write,
     Read,
     TerminalRead,
+    CtcRead,
 }
 
 impl<'a, 'ipl> Storage<'a, 'ipl> {
@@ -113,8 +124,12 @@ impl<'a, 'ipl> Storage<'a, 'ipl> {
         let (count, kind, records) = match &command {
             Command::SenseId => (SENSE_ID_BYTES as u16, Kind::SenseId, 1),
             Command::ConsoleWrite(data) => (data.len() as u16, Kind::Write, 1),
-            Command::TerminalWrite(data) => (data.len() as u16, Kind::Write, 1),
+            Command::TerminalWrite(data) | Command::CtcWrite(data) => {
+                (data.len() as u16, Kind::Write, 1)
+            }
             Command::TerminalRead(count) => (*count, Kind::TerminalRead, 1),
+            Command::CtcRead(count) => (*count, Kind::CtcRead, 1),
+            Command::CtcSetExtended => (1, Kind::Write, 1),
             Command::EckdRead(_, record_bytes, target) => (
                 target.count(),
                 Kind::Read,
@@ -156,6 +171,13 @@ impl<'a, 'ipl> Storage<'a, 'ipl> {
             Command::TerminalWrite(data) => storage.stage(ERASE_WRITE, 0, data, addressing),
             Command::TerminalRead(_) => {
                 storage.stage(READ_MODIFIED, SUPPRESS_INCORRECT_LENGTH, &[], addressing)
+            }
+            Command::CtcWrite(data) => storage.stage(CTC_WRITE, 0, data, addressing),
+            Command::CtcRead(_) => {
+                storage.stage(CTC_READ, SUPPRESS_INCORRECT_LENGTH, &[], addressing)
+            }
+            Command::CtcSetExtended => {
+                storage.stage(CTC_SET_EXTENDED, SUPPRESS_INCORRECT_LENGTH, &[], addressing)
             }
             Command::EckdRead(record, bytes, target) => storage.stage_eckd(record, bytes, target),
         }

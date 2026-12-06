@@ -3,7 +3,7 @@
 
 use super::psw::ZPsw;
 use crate::mm::hhdm::KERNEL_VIRTUAL_OFFSET;
-use affine_abi::crash;
+use affine_uf::crash;
 use core::arch::asm;
 use core::mem::{offset_of, size_of};
 

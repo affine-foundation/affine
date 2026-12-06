@@ -9,7 +9,7 @@ use crate::{
     },
     sync::KernelContext,
 };
-use affine_abi::{
+use affine_uf::{
     address::{PhysAddr, PhysRange},
     device::CSS_DMA_MAX,
     status::StatusCode,

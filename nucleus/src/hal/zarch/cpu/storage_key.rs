@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
-use affine_abi::address::PhysAddr;
+use affine_uf::address::PhysAddr;
 use core::arch::asm;
 
 pub(in crate::hal::zarch) const QUIESCING: u8 = 0;

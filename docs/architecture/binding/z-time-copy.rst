@@ -13,9 +13,14 @@ CR0 bit 53 and the PSW external mask allow it. ``[PoP]``
 
 **Z-TIME-2.** At dispatch the kernel sets the CPU timer to the minimum of
 the remaining Budget, the remaining turn, the time to the Budget window
-boundary and the next scheduler deadline. The scheduler charges elapsed
-CPU timer ticks, including the SVC work that runs before its accounting
-sample. ``[Design]``
+boundary and the next scheduler deadline. The scheduler reserves the timer
+before attaching the Space. If the slice has expired at the user entry
+check, the saved Thread returns directly to the scheduler. The timer
+continues counting through SVC handling, supervisor register restoration,
+temporary TLB attachment cleanup and the dispatch's kernel continuation.
+The scheduler samples elapsed ticks and releases the timer before restoring
+asynchronous interruption delivery.
+``[Design]``
 
 **Z-TIME-3.** The CPU-timer interrupt returns an expired user slice to the
 scheduler. The SVC exit path also checks the timer before returning to

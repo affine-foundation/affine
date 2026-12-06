@@ -17,7 +17,7 @@ use crate::{
     },
     sync::KernelContext,
 };
-use affine_abi::{
+use affine_uf::{
     address::{PhysAddr, VirtAddr},
     status::StatusCode,
 };

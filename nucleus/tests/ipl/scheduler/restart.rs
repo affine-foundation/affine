@@ -20,7 +20,7 @@ use crate::{
         scheduler::{Dispatch, Scheduler},
     },
 };
-use affine_abi::{
+use affine_uf::{
     address::VirtAddr,
     object::{CSpaceSize, Handle, Rights},
     status::StatusCode,

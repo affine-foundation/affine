@@ -23,7 +23,7 @@ use crate::{
         scheduler::{Dispatch, Scheduler},
     },
 };
-use affine_abi::{
+use affine_uf::{
     address::VirtAddr,
     object::Rights,
     status::StatusCode,
@@ -36,6 +36,9 @@ use affine_abi::{
 use core::{arch::global_asm, slice};
 
 use super::budget_timing::{self, Phase, Workload};
+
+mod restart;
+pub(super) use restart::run as run_restart;
 
 unsafe extern "C" {
     static scheduler_first_start: u8;
@@ -100,20 +103,24 @@ fn program_space_at<'a, 'ipl>(
     entry: VirtAddr,
     program: [*const u8; 2],
 ) -> SpaceRef<'a, 'ipl> {
-    let [start, end] = program;
-    let code = unsafe { slice::from_raw_parts(start, end.addr() - start.addr()) };
     let pool = frames.root_pool();
     let mut space = dat.new_space_ref(&pool, context, Root::Segment).unwrap();
+    map_program(context, frames, dat, space.get_mut().unwrap(), entry, program);
+    space
+}
+
+fn map_program<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    dat: &'a Dat,
+    space: &mut crate::mm::dat::AddressSpace<'a, 'ipl>,
+    entry: VirtAddr,
+    [start, end]: [*const u8; 2],
+) {
+    let code = unsafe { slice::from_raw_parts(start, end.addr() - start.addr()) };
     let mut backing = dat.allocate(frames, context, Granule::Page).unwrap();
     backing.write(0, code).unwrap();
-    assert!(
-        space
-            .get_mut()
-            .unwrap()
-            .map(context, entry, backing, Permissions::ReadExecute)
-            .is_ok()
-    );
-    space
+    assert!(space.map(context, entry, backing, Permissions::ReadExecute).is_ok());
 }
 
 fn spawn<'a, 'ipl>(
@@ -148,6 +155,43 @@ pub fn run<'a, 'ipl>(
     dat: &'a Dat,
     roots: &mut RootRegions<'_>,
 ) {
+    let baseline = frames.root_usage(context);
+    let timing = TimingFacilities::detect(&context.cpu().facilities);
+    let budget = |context: &mut KernelContext<'_>, quota, period| {
+        bind_budget(context, frames, quota, period)
+    };
+    let revocation_charge = check_dispatch_and_accounting(context, frames, dat, roots);
+    let bound = budget(context, UNMAP_QUOTA_NS, UNMAP_PERIOD_NS);
+    let (unmap_charge, unmap_overshoot) =
+        check_range_unmap_charge(context, frames, dat, roots, &timing, bound, None);
+    log!(AFNSYTS013I, unmap_charge, unmap_overshoot, revocation_charge);
+    for peer in budget_timing::PeerUse::CASES {
+        let bound = budget(context, UNMAP_QUOTA_NS, UNMAP_PERIOD_NS);
+        let (charge, overshoot) =
+            check_range_unmap_charge(context, frames, dat, roots, &timing, bound, Some(peer));
+        match peer {
+            budget_timing::PeerUse::Dispatch => log!(AFNSYTS015I, charge, overshoot),
+            budget_timing::PeerUse::ActiveDispatch => log!(AFNSYTS018I, charge, overshoot),
+            _ => {}
+        }
+    }
+    assert_eq!(frames.root_usage(context), baseline);
+    check_local_wakeup(context, frames, dat, &timing, budget);
+    check_priority_preemption(context, frames, dat, &timing, budget);
+    if context.cpu().facilities.has(Facility::AsnLxReuse) {
+        check_program_call(context, frames, dat, &timing, budget);
+    }
+}
+
+// The dispatch and range-unmap fixtures each allocate a Scheduler on the
+// IPL stack. Return from the first fixture before entering the next one.
+#[inline(never)]
+fn check_dispatch_and_accounting<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    dat: &'a Dat,
+    roots: &mut RootRegions<'_>,
+) -> u64 {
     let cpu = context.cpu().logical_id;
     let timing = TimingFacilities::detect(&context.cpu().facilities);
     let baseline = frames.root_usage(context).charged_bytes;
@@ -158,7 +202,7 @@ pub fn run<'a, 'ipl>(
     let mut check_wait =
         |context: &mut KernelContext<'_>, selector, region: Option<&RegionRef<'a, 'ipl>>| {
             let before = frames.root_usage(context);
-            let (mut objects, funding) =
+            let (objects, funding) =
                 ObjectSpace::bootstrap(context, frames.root_pool(), dat, 3, 3).unwrap();
             let rights = Rights::READ | Rights::DUP;
             let root = match selector {
@@ -253,7 +297,7 @@ pub fn run<'a, 'ipl>(
     let mut max_revocation_charge = None::<u64>;
     for selector in [CAP_REVOKE, CAP_DROP, OBJ_CLOSE] {
         let pool = frames.root_pool();
-        let (mut objects, funding) =
+        let (objects, funding) =
             ObjectSpace::bootstrap(context, frames.root_pool(), dat, 4, 4).unwrap();
         let rights = Rights::READ | Rights::DUP | Rights::REVOKE;
         let port = objects
@@ -564,26 +608,7 @@ pub fn run<'a, 'ipl>(
     log!(AFNSYTS016I, resumed[0], resumed[1]);
     scheduler.destroy(context);
     assert_eq!(frames.root_usage(context).charged_bytes, baseline);
-    let bound = budget(context, UNMAP_QUOTA_NS, UNMAP_PERIOD_NS);
-    let (unmap_charge, unmap_overshoot) =
-        check_range_unmap_charge(context, frames, dat, roots, &timing, bound, false);
-    let revocation_charge = max_revocation_charge.expect("no revocation continuation measured");
-    log!(
-        AFNSYTS013I,
-        unmap_charge,
-        unmap_overshoot,
-        revocation_charge
-    );
-    let bound = budget(context, UNMAP_QUOTA_NS, UNMAP_PERIOD_NS);
-    let (unmap_charge, unmap_overshoot) =
-        check_range_unmap_charge(context, frames, dat, roots, &timing, bound, true);
-    log!(AFNSYTS015I, unmap_charge, unmap_overshoot);
-    assert_eq!(frames.root_usage(context).charged_bytes, baseline);
-    check_local_wakeup(context, frames, dat, &timing, budget);
-    check_priority_preemption(context, frames, dat, &timing, budget);
-    if context.cpu().facilities.has(Facility::AsnLxReuse) {
-        check_program_call(context, frames, dat, &timing, budget);
-    }
+    max_revocation_charge.expect("no revocation continuation measured")
 }
 
 fn bind_budget<'a, 'ipl>(
@@ -641,7 +666,7 @@ pub fn run_retirement<'a, 'ipl>(
                 )
                 .unwrap();
         }
-        let (mut observer, funding) =
+        let (observer, funding) =
             ObjectSpace::bootstrap(context, frames.root_pool(), dat, 2, 2).unwrap();
         let identity = {
             let mut access = observer.access();
@@ -651,7 +676,7 @@ pub fn run_retirement<'a, 'ipl>(
             access.take_scheduler_identity(context, handle).unwrap()
         };
         let retained = identity.try_clone().unwrap();
-        let (mut objects, funding) =
+        let (objects, funding) =
             ObjectSpace::bootstrap(context, frames.root_pool(), dat, SLOTS, SLOTS).unwrap();
         for slot in (1..SLOTS).step_by(7) {
             objects
@@ -779,15 +804,33 @@ fn check_range_unmap_charge<'a, 'ipl>(
     roots: &mut RootRegions<'_>,
     timing: &TimingFacilities,
     budget: BoundBudget<'a, 'ipl>,
-    contended: bool,
+    peer: Option<budget_timing::PeerUse>,
 ) -> (u64, u64) {
     const BASE: u64 = 0x0020_0000;
     const PAGES: u64 = UNMAP_BATCH_STEPS + 2;
-    roots.with_test_page(|mut region| {
-        dat.initialize_region_page(&mut region, &[]).unwrap();
+    const RETAINED: VirtAddr = VirtAddr::new(1 << 53);
+    let cross_cpu = matches!(
+        peer,
+        Some(budget_timing::PeerUse::Dispatch | budget_timing::PeerUse::ActiveDispatch)
+    );
+    let test_dispatch = matches!(
+        peer,
+        Some(
+            budget_timing::PeerUse::Dispatch
+                | budget_timing::PeerUse::ReturnedDispatch
+                | budget_timing::PeerUse::ActiveDispatch
+        )
+    );
+    roots.with_test_pages(|regions: [_; PAGES as usize]| {
         let pool = frames.root_pool();
-        let owner = region.share(context, &pool).ok().unwrap();
-        let (mut objects, funding) =
+        let owners = regions.map(|mut region| {
+            dat.initialize_region_page(&mut region, &[]).unwrap();
+            region.share(context, &pool).ok().unwrap()
+        });
+        let addresses = core::array::from_fn::<_, { PAGES as usize }, _>(|page| {
+            VirtAddr::new(BASE + page as u64 * PAGE_SIZE)
+        });
+        let (objects, funding) =
             ObjectSpace::bootstrap(context, frames.root_pool(), dat, 2, 2).unwrap();
         let (target, shared) = {
             let mut access = objects.access();
@@ -795,14 +838,25 @@ fn check_range_unmap_charge<'a, 'ipl>(
                 .create_space(context, funding, 1, Rights::MANAGE)
                 .unwrap();
             let space = access.managed_space(target).unwrap();
-            for page in 0..PAGES {
+            for (page, (&address, owner)) in addresses.iter().zip(&owners).enumerate() {
+                // The final executable leaf exercises single-page IPTE.
+                // The surviving executable alias below keeps the direct
+                // map sealed, isolating the DAT invalidation costs.
+                let permissions = if test_dispatch && page == owners.len() - 1 {
+                    Permissions::ReadExecute
+                } else {
+                    Permissions::ReadOnly
+                };
+                space.map_region(context, address, owner, permissions).unwrap();
+            }
+            if peer.is_some() {
+                let permissions = if test_dispatch {
+                    Permissions::ReadExecute
+                } else {
+                    Permissions::ReadOnly
+                };
                 space
-                    .map_region(
-                        context,
-                        VirtAddr::new(BASE + page * PAGE_SIZE),
-                        &owner,
-                        Permissions::ReadOnly,
-                    )
+                    .map_region(context, RETAINED, owners.last().unwrap(), permissions)
                     .unwrap();
             }
             (target, space.reference().try_clone().unwrap())
@@ -816,6 +870,14 @@ fn check_range_unmap_charge<'a, 'ipl>(
                 &raw const scheduler_unmap_end,
             ],
         );
+        if matches!(peer, Some(budget_timing::PeerUse::ReturnedDispatch)) {
+            // Establish the first dispatch CPU before the peer attaches.
+            shared
+                .get()
+                .with_dispatch_primary(context, None, || {})
+                .unwrap();
+            assert!(shared.get().has_cpu_history(context.cpu().logical_id));
+        }
         let registers = Context::new(
             ENTRY,
             VirtAddr::new(0),
@@ -830,13 +892,17 @@ fn check_range_unmap_charge<'a, 'ipl>(
         let mut slices = 0;
         let mut replenishment = Replenishment::new(UNMAP_QUOTA_NS, UNMAP_PERIOD_NS);
         let cpu = context.cpu().logical_id;
-        let mut run = |context: &mut KernelContext<'_>| {
+        let mut run = |context: &mut KernelContext<'_>, mut gate: Option<&budget_timing::EditGate>| {
             budget_timing::measure(
                 cpu,
-                if contended {
-                    Workload::ContendedRangeUnmap
-                } else {
-                    Workload::RangeUnmap
+                match peer {
+                    None => Workload::RangeUnmap,
+                    Some(budget_timing::PeerUse::Dispatch) => Workload::ContendedRangeUnmap,
+                    Some(budget_timing::PeerUse::TemporaryCopy) => Workload::TemporaryCopyRangeUnmap,
+                    Some(budget_timing::PeerUse::ReturnedDispatch) => {
+                        Workload::ReturnedDispatchRangeUnmap
+                    }
+                    Some(budget_timing::PeerUse::ActiveDispatch) => Workload::ActivePeerRangeUnmap,
                 },
                 &[
                     Phase::LeafInvalidation,
@@ -844,9 +910,26 @@ fn check_range_unmap_charge<'a, 'ipl>(
                     Phase::TableScan,
                     Phase::TableReclaim,
                     Phase::LockWait,
+                    Phase::SubtreeInvalidation,
                 ],
                 || loop {
+                    let (leaf_before, branch_before) = budget_timing::invalidation_counts();
                     let dispatch = scheduler.step(context, timing).unwrap().unwrap();
+                    let (leaf_after, branch_after) = budget_timing::invalidation_counts();
+                    let yielded = if dispatch.continuation_charge.is_some()
+                        && let Some(gate) = gate.take()
+                    {
+                        assert_eq!(dispatch.event, Event::Yield);
+                        assert_eq!((leaf_after, branch_after), (leaf_before, branch_before));
+                        gate.release(context);
+                        true
+                    } else {
+                        false
+                    };
+                    assert!(leaf_after == leaf_before || branch_after == branch_before);
+                    if cross_cpu {
+                        assert!((leaf_after - leaf_before) + (branch_after - branch_before) <= 1);
+                    }
                     assert_eq!(dispatch.thread, thread);
                     replenishment.observe(dispatch);
                     match dispatch.event {
@@ -855,6 +938,7 @@ fn check_range_unmap_charge<'a, 'ipl>(
                             break;
                         }
                         Event::Interrupted | Event::SliceExpired => {}
+                        Event::Yield if yielded => {}
                         event => panic!("unexpected range unmap event: {event:?}"),
                     }
                     if let Some(charge) = dispatch.continuation_charge {
@@ -865,21 +949,33 @@ fn check_range_unmap_charge<'a, 'ipl>(
                 },
             )
         };
-        if contended {
-            budget_timing::with_contended_edit(context, &shared, run);
+        if let Some(peer) = peer {
+            let endpoints = [addresses[0], *addresses.last().unwrap()];
+            let removed = match peer {
+                budget_timing::PeerUse::ActiveDispatch => addresses.as_slice(),
+                _ => endpoints.as_slice(),
+            };
+            budget_timing::with_peer_edit(context, &shared, removed, RETAINED, peer, run);
         } else {
-            run(context);
+            run(context, None);
+        }
+        if cross_cpu {
+            let (leaf, branch) = budget_timing::invalidation_counts();
+            assert_eq!(branch, 1);
+            assert_eq!(budget_timing::invalidated_pages(), PAGES);
+            assert_eq!(leaf, PAGES);
         }
         assert!(slices >= 2);
         shared.close(context);
         scheduler.destroy(context);
         (
-            owner.try_unwrap(context).ok().unwrap(),
+            owners.map(|owner| owner.try_unwrap(context).ok().unwrap()),
             (max_charge, max_overshoot),
         )
     })
 }
 
+#[inline(never)]
 fn check_local_wakeup<'a, 'ipl>(
     context: &mut KernelContext<'_>,
     frames: &'a FrameAllocator<'ipl>,
@@ -890,7 +986,7 @@ fn check_local_wakeup<'a, 'ipl>(
     let pool = frames.root_pool();
     let baseline = pool.usage(context).unwrap();
     let mut scheduler = Scheduler::new(context.cpu().logical_id, frames);
-    let (mut publisher_objects, funding) =
+    let (publisher_objects, funding) =
         ObjectSpace::bootstrap(context, frames.root_pool(), dat, 2, 2).unwrap();
     let signal = publisher_objects
         .access()
@@ -905,7 +1001,7 @@ fn check_local_wakeup<'a, 'ipl>(
         .access()
         .prepare_ipc_capability(context, signal, Rights::READ)
         .unwrap();
-    let (mut waiter_objects, _) =
+    let (waiter_objects, _) =
         ObjectSpace::bootstrap(context, frames.root_pool(), dat, 2, 2).unwrap();
     let wait_handle = {
         let mut objects = waiter_objects.access();
@@ -988,6 +1084,7 @@ fn check_local_wakeup<'a, 'ipl>(
     assert_eq!(pool.usage(context).unwrap(), baseline);
 }
 
+#[inline(never)]
 fn check_priority_preemption<'a, 'ipl>(
     context: &mut KernelContext<'_>,
     frames: &'a FrameAllocator<'ipl>,
@@ -998,7 +1095,7 @@ fn check_priority_preemption<'a, 'ipl>(
     let pool = frames.root_pool();
     let baseline = pool.usage(context).unwrap();
     let mut scheduler = Scheduler::new(context.cpu().logical_id, frames);
-    let (mut controller_objects, funding) =
+    let (controller_objects, funding) =
         ObjectSpace::bootstrap(context, frames.root_pool(), dat, 2, 2).unwrap();
     let (handle, identity) = {
         let mut objects = controller_objects.access();
@@ -1106,6 +1203,7 @@ enum CallTest {
     InvalidAsn,
 }
 
+#[inline(never)]
 fn check_program_call<'a, 'ipl>(
     context: &mut KernelContext<'_>,
     frames: &'a FrameAllocator<'ipl>,
@@ -1142,7 +1240,7 @@ fn check_program_call<'a, 'ipl>(
                 &raw const scheduler_callee_end,
             ],
         );
-        let (mut objects, funding) =
+        let (objects, funding) =
             ObjectSpace::bootstrap(context, frames.root_pool(), dat, 2, 2).unwrap();
         let handle = objects
             .access()

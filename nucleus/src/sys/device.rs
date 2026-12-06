@@ -2,6 +2,10 @@
 // Copyright (C) 2026 assembler-0
 
 mod css;
+mod lifecycle;
+
+#[cfg(feature = "ipl-tests")]
+pub(crate) use lifecycle::ipl::check_transfer_owner;
 
 use super::objects::ObjectAccess;
 use crate::{
@@ -14,8 +18,8 @@ use crate::{
     },
     sync::KernelContext,
 };
-use affine_abi::{
-    device::{CssDeviceInfo, EckdExtent},
+use affine_uf::{
+    device::{CssDeviceInfo, DeviceInfo, DeviceInterface, DeviceModes, EckdExtent},
     object::{Handle, Rights},
     status::StatusCode,
 };
@@ -154,6 +158,15 @@ pub(super) fn pending(context: &KernelContext<'_>) -> bool {
 }
 
 impl<'a, 'ipl> Device<'a, 'ipl> {
+    pub(super) fn info(&self) -> DeviceInfo {
+        match &self.backend {
+            Backend::Css(_) => DeviceInfo {
+                interface: DeviceInterface::ChannelSubsystem,
+                modes: DeviceModes::CSS_COMMAND,
+            },
+        }
+    }
+
     pub(super) fn new_css(
         context: &mut KernelContext<'_>,
         pool: &Pool<'a, 'ipl>,

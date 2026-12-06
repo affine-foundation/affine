@@ -91,16 +91,13 @@ impl<'a, 'ipl> State<'a, 'ipl> {
             self.prefer_signal = true;
             return Some(match caller.phase.get() {
                 Phase::Calling { token, words } => {
-                    let request = caller.fault.get().map_or(
-                        Request::Call {
-                            words,
-                            badge: caller.badge.get(),
-                        },
-                        Request::Fault,
+                    let delivery = caller.fault.get().map_or(
+                        Delivery::Call { words, token },
+                        |notice| Delivery::Fault { header: notice.header(), token },
                     );
                     caller.phase.set(Phase::Delivered(token));
                     self.delivered.insert(caller);
-                    request.delivery(token)
+                    delivery
                 }
                 Phase::CallingRecord { token } => {
                     caller.phase.set(Phase::Delivered(token));

@@ -2,7 +2,7 @@
 
 use super::{DEVICES_PER_PAGE, Devices, title};
 use crate::protocol::{Color, Screen};
-use affine_abi::{
+use affine_uf::{
     device::CssDeviceInfo,
     machine::{CpuSummary, ExecutionFlags, MachineInfo},
     object::Handle,
@@ -13,7 +13,7 @@ use affine_demo::{
     control::{NULL, now},
     evidence,
 };
-use affine_zx::syscall;
+use affine_uf::syscall;
 
 pub(super) fn machine(screen: &mut Screen) -> Result<(), StatusCode> {
     let cpu = CpuSummary::from_words(syscall::call(CPU_SUMMARY, NULL, [0; 4])?)

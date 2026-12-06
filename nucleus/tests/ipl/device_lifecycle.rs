@@ -2,7 +2,7 @@
 // Copyright (C) 2026 assembler-0
 
 use super::TransferState;
-use affine_abi::status::StatusCode;
+use affine_uf::status::StatusCode;
 use core::num::NonZeroU64;
 
 pub(crate) fn check_transfer_owner() {

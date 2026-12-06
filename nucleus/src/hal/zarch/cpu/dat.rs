@@ -2,7 +2,7 @@
 // Copyright (C) 2026 assembler-0
 
 use super::ctlreg::Asce;
-use affine_abi::address::{PhysAddr, VirtAddr};
+use affine_uf::address::{PhysAddr, VirtAddr};
 use core::arch::asm;
 use core::sync::atomic::AtomicU64;
 
@@ -225,6 +225,11 @@ pub enum InvalidationScope {
     Local,
 }
 
+/// Serialize and clear the executing CPU's TLB without signalling peers.
+pub(crate) fn purge_local_tlb() {
+    unsafe { asm!("ptlb", options(nostack, preserves_flags)) };
+}
+
 macro_rules! invalidate {
     ($scope:expr, $instruction:literal, $($operands:tt)*) => {
         match $scope {
@@ -253,6 +258,29 @@ pub unsafe fn invalidate_page(origin: PhysAddr, address: VirtAddr, scope: Invali
             "ipte {origin},{address},0,{mask}",
             origin = in(reg_addr) origin.get(),
             address = in(reg_addr) address.get(),
+        );
+    }
+}
+
+/// Invalidate adjacent entries in one live page table. In addition to the
+/// requirements of `invalidate_page`, the caller needs facility 13 and
+/// must serialize page-table edits across the entire range.
+pub unsafe fn invalidate_pages(
+    origin: PhysAddr,
+    address: VirtAddr,
+    additional: u8,
+    scope: InvalidationScope,
+) {
+    assert!(Level::Page.index(address) + usize::from(additional) < Level::Page.entries());
+    unsafe {
+        // If interrupted, the instruction updates the address and remaining
+        // count in the saved registers so it can resume at the same PSW.
+        invalidate!(
+            scope,
+            "ipte {origin},{address},{additional},{mask}",
+            origin = in(reg_addr) origin.get(),
+            address = inout(reg_addr) address.get() => _,
+            additional = inout(reg_addr) u64::from(additional) => _,
         );
     }
 }

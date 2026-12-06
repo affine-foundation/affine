@@ -6,7 +6,7 @@ use super::{
     KernelContext, Ordering, Pool, QuarantinedConfiguration, StartError, State, Status, Storage,
     TABLE, Transfer, checked_slot, consume_status, instruction, irq, read_configuration,
 };
-use affine_abi::device::CSS_3270_MAX;
+use affine_uf::device::{CSS_3270_MAX, CSS_CTC_MAX};
 
 #[must_use]
 pub(crate) struct Listener(Configuration);
@@ -51,9 +51,11 @@ impl Listener {
     ) -> Result<Transfer<'a, 'ipl>, Error> {
         assert_eq!(context.cpu().logical_id, CPUS.bsp_id());
         match &command {
-            Command::SenseId => {}
+            Command::SenseId | Command::CtcSetExtended => {}
             Command::TerminalWrite(bytes) if (1..=CSS_3270_MAX).contains(&bytes.len()) => {}
             Command::TerminalRead(count) if (1..=CSS_3270_MAX).contains(&usize::from(*count)) => {}
+            Command::CtcWrite(bytes) if (1..=CSS_CTC_MAX).contains(&bytes.len()) => {}
+            Command::CtcRead(count) if (1..=CSS_CTC_MAX).contains(&usize::from(*count)) => {}
             _ => return Err(Error::InvalidCommand),
         }
         let configuration = self.0;

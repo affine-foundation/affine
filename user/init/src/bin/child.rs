@@ -6,18 +6,16 @@
 
 #[path = "child/dasd.rs"]
 mod dasd;
-#[path = "../syscall.rs"]
-mod syscall;
 #[path = "../workload.rs"]
 mod workload;
 
-use affine_abi::ipc::{MESSAGE_HEADER_BYTES, MESSAGE_TRANSFER_BYTES, MessageHeader};
-use affine_abi::{
+use affine_uf::ipc::{MESSAGE_HEADER_BYTES, MESSAGE_TRANSFER_BYTES, MessageHeader};
+use affine_uf::{
     object::{Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        FUTEX_WAIT, FUTEX_WAKE, OBJ_INFO, PORT_CALL, PORT_CALL_INFO, PORT_CALL_RECORD,
-        PORT_MESSAGE, PORT_RECV, PORT_RECV_RECORD, PORT_REPLY, PORT_REPLY_RECV, PORT_SEND, REPLY_SEND, SIGNAL_ARM,
+        self,         FUTEX_WAIT, FUTEX_WAKE, OBJ_INFO, PORT_CALL, PORT_CALL_INFO, PORT_CALL_RECORD,
+        PORT_MESSAGE, PORT_RECV, PORT_RECV_RECORD, PORT_REPLY, PORT_REPLY_RECV, PORT_SEND, REPLY_DETACH, REPLY_SEND, SIGNAL_ARM,
         SIGNAL_LABEL, SIGNAL_POOL_BIT, SIGNAL_WAIT, TIME_NOW,
     },
 };
@@ -83,7 +81,7 @@ extern "C" fn child_entry(mode: u64, port: u64, deadline: u64, control: u64) -> 
         let Ok([_, _, _, token]) = syscall::call_registers(PORT_RECV, port, [0; 4]) else {
             syscall::exit(0xBADF);
         };
-        if token & affine_abi::fault::REPLY_TOKEN_BIT == 0 {
+        if token & affine_uf::fault::REPLY_TOKEN_BIT == 0 {
             syscall::exit(0xBADF);
         }
         syscall::exit(CHILD_EXIT);
@@ -128,6 +126,19 @@ extern "C" fn child_entry(mode: u64, port: u64, deadline: u64, control: u64) -> 
             syscall::exit(0xBAF3);
         }
         syscall::exit(CHILD_EXIT);
+    }
+    if mode == HOLD_TASK_REPLY {
+        let Ok([a, b, c, token]) = syscall::call_registers(PORT_RECV, port, [0; 4]) else {
+            syscall::exit(0xBAC0);
+        };
+        if [a, b, c] != CHILD_REQUEST
+            || syscall::call_registers(REPLY_DETACH, token, [2, 0, 0, 0]).is_err()
+            || syscall::call_registers(PORT_SEND, deadline, [TASK_REPLY_HELD, 0, 0, 0]).is_err()
+        {
+            syscall::exit(0xBAC0);
+        }
+        let _ = syscall::call_registers(PORT_RECV, port, [0; 4]);
+        syscall::exit(0xBAC1);
     }
     if mode == DETACHED_SERVER {
         let [a, b, c] = CHILD_REPLY;
@@ -181,7 +192,7 @@ extern "C" fn child_entry(mode: u64, port: u64, deadline: u64, control: u64) -> 
                         .to_be_bytes(),
                 );
                 transfer[12..16]
-                    .copy_from_slice(&(affine_abi::ipc::TransferMode::Lend as u32).to_be_bytes());
+                    .copy_from_slice(&(affine_uf::ipc::TransferMode::Lend as u32).to_be_bytes());
                 transfer[24..32].copy_from_slice(&4096_u64.to_be_bytes());
             } else {
                 transfer[8..12]
@@ -202,8 +213,10 @@ extern "C" fn child_entry(mode: u64, port: u64, deadline: u64, control: u64) -> 
                 [record.as_ptr().addr() as u64, length as u64, 0, 0],
             ),
         ) {
-            (CALL_RECORD, 0, Ok([0, 0, 0, 0])) => syscall::exit(CHILD_EXIT),
-            (CALL_RECORD, 1.., Err(StatusCode::CAP_REVOKED)) => syscall::exit(0xAFF2),
+            (CALL_RECORD, _, Ok([0, 0, 0, 0])) if control == 0 => syscall::exit(CHILD_EXIT),
+            (CALL_RECORD, _, Err(status)) if u64::from(status.raw()) == control => {
+                syscall::exit(CHILD_EXIT)
+            }
             (CALL_LEND, _, Err(StatusCode::CANCELLED)) => syscall::exit(CHILD_EXIT),
             _ => syscall::exit(0xBAFF),
         }
@@ -213,14 +226,9 @@ extern "C" fn child_entry(mode: u64, port: u64, deadline: u64, control: u64) -> 
     }
     if matches!(
         mode,
-        RECEIVE_RECORD | RECEIVE_RECORD_BAD_SLOTS | RECEIVE_RECORD_FAULT_OUTPUT
+        RECEIVE_RECORD | RECEIVE_RECORD_BAD_SLOTS
     ) {
-        let mut message = [0; affine_abi::ipc::MESSAGE_RECORD_MAX_BYTES];
-        let output = if mode == RECEIVE_RECORD_FAULT_OUTPUT {
-            0x0000_7FFF_FFFF_F000
-        } else {
-            message.as_mut_ptr().addr() as u64
-        };
+        let mut message = [0; affine_uf::ipc::MESSAGE_RECORD_MAX_BYTES];
         let mut slots = [0_u8; 16];
         slots[0..4].copy_from_slice(&1_u32.to_be_bytes());
         let second_slot: u32 = if mode == RECEIVE_RECORD_BAD_SLOTS {
@@ -229,23 +237,18 @@ extern "C" fn child_entry(mode: u64, port: u64, deadline: u64, control: u64) -> 
             2
         };
         slots[4..8].copy_from_slice(&second_slot.to_be_bytes());
-        let expected_error = match mode {
-            RECEIVE_RECORD_BAD_SLOTS => Some(StatusCode::BUSY),
-            RECEIVE_RECORD_FAULT_OUTPUT => Some(StatusCode::FAULT),
-            _ => None,
-        };
         let result = syscall::call_registers(
             PORT_RECV_RECORD,
             port,
             [
-                output,
+                message.as_mut_ptr().addr() as u64,
                 message.len() as u64,
                 slots.as_ptr().addr() as u64,
                 0,
             ],
         );
-        if let Some(expected) = expected_error {
-            if !matches!(result, Err(status) if status == expected) {
+        if mode == RECEIVE_RECORD_BAD_SLOTS {
+            if result != Err(StatusCode::BUSY) {
                 syscall::exit(0xBAF9);
             }
             syscall::exit(CHILD_EXIT);
@@ -254,7 +257,7 @@ extern "C" fn child_entry(mode: u64, port: u64, deadline: u64, control: u64) -> 
             syscall::exit(0xBAFA);
         };
         const RECORD_LENGTH: usize = MESSAGE_HEADER_BYTES + 8 + 2 * MESSAGE_TRANSFER_BYTES;
-        let Some(record) = affine_abi::ipc::MessageView::decode(&message[..RECORD_LENGTH]) else {
+        let Some(record) = affine_uf::ipc::MessageView::decode(&message[..RECORD_LENGTH]) else {
             syscall::exit(0xBAFB);
         };
         let mut transfers = record.transfers();
@@ -439,9 +442,9 @@ fn echo(port: u64, fused: bool) -> ! {
 }
 
 fn receive_lend(port: u64, scenario: u64, control: u64) -> ! {
-    use affine_abi::ipc::CapabilityTransfer;
-    use affine_abi::syscall::{CAP_REVOKE, REPLY_DETACH, THREAD_YIELD, WINDOW_INFO};
-    use affine_zx::ipc::ReplyToken;
+    use affine_uf::ipc::CapabilityTransfer;
+    use affine_uf::syscall::{CAP_REVOKE, REPLY_DETACH, THREAD_YIELD, WINDOW_INFO};
+    use affine_uf::ipc::ReplyToken;
 
     let mut record = [0; MESSAGE_HEADER_BYTES + MESSAGE_TRANSFER_BYTES];
     let output = if scenario == LEND_FAULT_OUTPUT {
@@ -499,7 +502,7 @@ fn receive_lend(port: u64, scenario: u64, control: u64) -> ! {
                 {
                     syscall::exit(0xBAE5);
                 }
-            } else if scenario != LEND_REPLY || affine_zx::ipc::port_reply(reply).is_err() {
+            } else if scenario != LEND_REPLY || affine_uf::ipc::port_reply(reply).is_err() {
                 syscall::exit(0xBAE6);
             }
             if view(slot) == Err(StatusCode::INVALID_HANDLE) {

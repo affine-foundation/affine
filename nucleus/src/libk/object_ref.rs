@@ -10,7 +10,8 @@ use crate::{
     sync::KernelContext,
 };
 use core::{
-    ptr::NonNull,
+    mem::offset_of,
+    ptr::{self, NonNull},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -126,6 +127,17 @@ impl<'a, 'ipl, T> ObjectRef<'a, 'ipl, T> {
 
     pub(crate) fn published_address(&self) -> NonNull<()> {
         self.0.cast()
+    }
+
+    /// Transfer this reference into an intrusive collection.
+    pub(crate) fn into_raw(self) -> *const T {
+        unsafe { ptr::addr_of!((*self.0.as_ptr()).value) }
+    }
+
+    /// Reclaim the owning reference transferred by `into_raw`.
+    pub(crate) unsafe fn from_raw(value: *const T) -> Self {
+        let record = unsafe { value.byte_sub(offset_of!(Record<'a, 'ipl, T>, value)) };
+        Self(unsafe { NonNull::new_unchecked(record.cast_mut().cast()) })
     }
 
     /// The caller must protect a publication of this record against removal

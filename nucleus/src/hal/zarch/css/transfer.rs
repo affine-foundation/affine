@@ -19,7 +19,7 @@ use crate::{
     mm::pool::{Pool, PoolError},
     sync::KernelContext,
 };
-use affine_abi::device::{CONSOLE_WRITE_MAX, CssDeviceInfo};
+use affine_uf::device::{CONSOLE_WRITE_MAX, CssDeviceInfo};
 use core::{
     cell::RefCell,
     num::NonZeroU32,
@@ -548,7 +548,9 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
             Err(error) => return Err((self, error)),
         };
         let result = match state {
-            State::Complete(status) if matches!(self.storage.kind, Kind::TerminalRead) => {
+            State::Complete(status)
+                if matches!(self.storage.kind, Kind::TerminalRead | Kind::CtcRead) =>
+            {
                 match status.byte_count(self.storage.count, None) {
                     Ok(length) => {
                         return Ok(Ok(Completion::Input(Input {
@@ -568,7 +570,7 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
                     }
                     Kind::Write => Completion::Written(length),
                     Kind::Read => Completion::Read(length),
-                    Kind::TerminalRead => unreachable!(),
+                    Kind::TerminalRead | Kind::CtcRead => unreachable!(),
                 }),
             State::Cancelled => Ok(Completion::Cancelled),
             _ => unreachable!(),

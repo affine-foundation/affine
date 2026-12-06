@@ -7,7 +7,7 @@ use super::{
     eckd, submit,
 };
 use crate::{NULL, syscall};
-use affine_abi::{
+use affine_uf::{
     bootstrap::Manifest,
     device::{CSS_SENSE_ID, CssDeviceInfo, EckdRead, EckdReadRecords},
     object::{Handle, Rights},
@@ -18,7 +18,7 @@ use affine_abi::{
         TRANSFER_QUERY,
     },
 };
-use affine_zx::css;
+use affine_uf::css;
 
 const OUTPUT: u64 = 0x00A0_0000;
 const UNMAP_ALIASES: u64 = 0x00C0_0000;

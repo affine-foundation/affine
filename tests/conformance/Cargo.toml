@@ -6,4 +6,4 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-affine-abi = { path = "../../abi" }
+affine-uf = { git = "https://github.com/affine-foundation/affine-uf", tag = "v0.3.1" }

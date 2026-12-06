@@ -7,7 +7,7 @@ use crate::{
     mm::lineage::LiveUse,
     sync::{KernelContext, QSpinLock},
 };
-use affine_abi::{address::VirtAddr, status::StatusCode, syscall::FUTEX_WAKE_MAX};
+use affine_uf::{address::VirtAddr, status::StatusCode, syscall::FUTEX_WAKE_MAX};
 use core::{arch::asm, cell::Cell, mem::offset_of};
 use intrusive_collections::{
     Bound, KeyAdapter, RBTree, RBTreeAtomicLink, UnsafeRef, intrusive_adapter,

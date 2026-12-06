@@ -17,20 +17,19 @@ use crate::{
     sync::{KernelContext, QSpinLock},
     sys::panic::terminate,
 };
-use affine_abi::{
-    address::{PhysAddr, PhysRange, VirtAddr, VirtRange},
+use affine_uf::{
+    address::{Hhdm, PhysAddr, PhysRange, VirtAddr, VirtRange},
     status::StatusCode,
 };
 use affine_messages::{Diagnostic, Record, ids};
 use core::{
     num::{NonZeroU64, NonZeroUsize},
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
 };
 
 use super::{
     frames::{FrameAllocator, FrameRun},
-    hhdm::Hhdm,
     lineage::{AdmissionError, Lineage, MappingUse, PublishedUse},
     pool::{Pool, PoolError, PoolId},
     region::{Region, RegionRef},
@@ -43,6 +42,11 @@ pub use crate::hal::zarch::cpu::dat::{Granule, Permissions};
 pub use crate::hal::zarch::cpu::uaccess::AccessFault;
 
 pub const UNMAP_BATCH_STEPS: u64 = 16;
+
+// Bound both the IPTE range and the mapping releases before the next
+// dispatch timer check. A continuation can process several such ranges.
+const UNMAP_IPTE_PAGES: usize = 4;
+const UNMAP_SUBTREE_PAGES: usize = 8;
 
 const SPACE_EDIT_RANK: u8 = 1;
 const REGION_MAPPING_RANK: u8 = 2;
@@ -59,6 +63,54 @@ struct RegionMapping<'a, 'ipl> {
     owner: RegionRef<'a, 'ipl>,
     physical: PhysRange,
     authority: Option<NonNull<MappingUse>>,
+}
+
+/// An invalid leaf with any missing tables reserved. Publication consumes
+/// the lease while its Space edit lock and Region alias lock are held.
+pub(crate) struct LeafCommit<'scope, 'a, 'ipl> {
+    space: &'scope AddressSpace<'a, 'ipl>,
+    address: VirtAddr,
+    entry: Entry,
+    branch: &'scope [Table],
+    region: &'scope mut Option<RegionMapping<'a, 'ipl>>,
+}
+
+pub(crate) struct PublishedLeaf(());
+
+impl LeafCommit<'_, '_, '_> {
+    fn publish(self) -> PublishedLeaf {
+        let bottom = *self.branch.last().unwrap();
+        let index = bottom.level.index(self.address);
+        if self.region.is_some() {
+            // The unpublished leaf's software slot takes its Region pin.
+            unsafe { self.space.dat.region_slot(bottom, index).write(self.region.take()) };
+        }
+        // Publish the private branch bottom-up. If the tables already exist,
+        // the aligned leaf store is the only publication (PoP 3-69 to 3-70).
+        self.space.dat.store(bottom, index, self.entry);
+        for pair in self.branch.windows(2).rev() {
+            let parent = pair[0];
+            let child = pair[1];
+            self.space.dat.store(
+                parent,
+                parent.level.index(self.address),
+                parent.level.table(child.origin),
+            );
+        }
+        serialize_execution();
+        PublishedLeaf(())
+    }
+
+    pub(crate) fn publish_if<const HELD: u8>(
+        self,
+        context: &mut KernelContext<'_, HELD>,
+        authorize: impl FnOnce() -> Result<(), StatusCode>,
+    ) -> Result<PublishedLeaf, StatusCode> {
+        self.space.frames.with_publication_barrier(context, || {
+            authorize()?;
+            Ok(self.publish())
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,12 +515,12 @@ impl Dat {
         self.walk(table, address).ok()
     }
 
-    fn walk(&self, mut table: Table, address: VirtAddr) -> Result<Slot, Level> {
+    fn walk(&self, mut table: Table, address: VirtAddr) -> Result<Slot, Table> {
         loop {
             let index = table.level.index(address);
             let entry = self.load(table, index);
             if table.level.is_invalid(entry) {
-                return Err(table.level);
+                return Err(table);
             }
             if let Some(granule) = table.level.leaf_granule(entry) {
                 return Ok(Slot {
@@ -478,7 +530,7 @@ impl Dat {
                     granule,
                 });
             }
-            table = table.child(entry, table.level.child().ok_or(table.level)?);
+            table = table.child(entry, table.level.child().ok_or(table)?);
         }
     }
 
@@ -699,6 +751,19 @@ struct Slot {
 }
 
 impl Slot {
+    fn invalidate(self, address: VirtAddr, scope: InvalidationScope) {
+        // IPTE uses the old frame address to select cached translations.
+        // Leave the entry intact until the instruction reads it.
+        unsafe {
+            match self.granule {
+                Granule::Page => dat::invalidate_page(self.table.origin, address, scope),
+                Granule::Segment | Granule::Region => {
+                    dat::invalidate_table_entry(self.table.level, self.table.origin, address, scope)
+                }
+            }
+        }
+    }
+
     fn mapping(self, address: VirtAddr, executable: bool) -> Mapping {
         Mapping {
             base: VirtAddr::new(address.get() & !(self.granule.bytes() - 1)),
@@ -747,33 +812,90 @@ impl Backing<'_, '_> {
 
 const CPU_WORDS: usize = CONFIG_NR_CPUS.div_ceil(u64::BITS as usize);
 
-struct CpuHistory([AtomicU64; CPU_WORDS]);
+struct CpuHistory {
+    words: [AtomicU64; CPU_WORDS],
+    cache_cpu: AtomicU16,
+}
 
 impl CpuHistory {
+    const NO_CACHE_CPU: u16 = u16::MAX;
+
     const fn new() -> Self {
-        Self([const { AtomicU64::new(0) }; CPU_WORDS])
+        Self {
+            words: [const { AtomicU64::new(0) }; CPU_WORDS],
+            cache_cpu: AtomicU16::new(Self::NO_CACHE_CPU),
+        }
+    }
+
+    fn keep_after_dispatch(&self, cpu: LogicalCpuId) -> bool {
+        let owner = self.cache_cpu.load(Ordering::Relaxed);
+        if owner != Self::NO_CACHE_CPU {
+            return owner == cpu.get();
+        }
+        // Retain the usual warm TLB on the first dispatch CPU. Other
+        // CPUs can run the Space and drain their translations on return.
+        match self.cache_cpu.compare_exchange(
+            Self::NO_CACHE_CPU,
+            cpu.get(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => true,
+            Err(owner) => owner == cpu.get(),
+        }
     }
 
     fn record(&self, cpu: LogicalCpuId) {
         let id = usize::from(cpu.get());
-        let word = &self.0[id / u64::BITS as usize];
+        let word = &self.words[id / u64::BITS as usize];
         let mask = 1 << (id % u64::BITS as usize);
-        if word.load(Ordering::Relaxed) & mask == 0 {
-            word.fetch_or(mask, Ordering::Relaxed);
-        }
+        word.fetch_or(mask, Ordering::Relaxed);
+    }
+
+    fn forget(&self, cpu: LogicalCpuId) {
+        let id = usize::from(cpu.get());
+        let word = &self.words[id / u64::BITS as usize];
+        let mask = 1 << (id % u64::BITS as usize);
+        word.fetch_and(!mask, Ordering::Release);
+    }
+
+    fn contains(&self, cpu: LogicalCpuId) -> bool {
+        let id = usize::from(cpu.get());
+        self.words[id / u64::BITS as usize].load(Ordering::Relaxed)
+            & (1 << (id % u64::BITS as usize)) != 0
     }
 
     fn local(&self, cpu: LogicalCpuId) -> bool {
         let id = usize::from(cpu.get());
         let (local_word, local_bit) = (id / u64::BITS as usize, id % u64::BITS as usize);
-        self.0.iter().enumerate().all(|(index, word)| {
+        self.words.iter().enumerate().all(|(index, word)| {
             let allowed = if index == local_word {
                 1 << local_bit
             } else {
                 0
             };
-            word.load(Ordering::Relaxed) & !allowed == 0
+            word.load(Ordering::Acquire) & !allowed == 0
         })
+    }
+}
+
+struct TemporaryTranslations<'a> {
+    histories: [Option<&'a CpuHistory>; 2],
+    cpu: LogicalCpuId,
+}
+
+impl Drop for TemporaryTranslations<'_> {
+    fn drop(&mut self) {
+        if self.histories.iter().any(Option::is_some) {
+            // CR1 and any PC linkage registers have been restored. Drain
+            // both roots with a single local purge before clearing history.
+            irq::with_disabled(|| {
+                dat::purge_local_tlb();
+                for history in self.histories.into_iter().flatten() {
+                    history.forget(self.cpu);
+                }
+            });
+        }
     }
 }
 
@@ -804,14 +926,12 @@ impl<'a, 'ipl> SpaceRef<'a, 'ipl> {
             .release_in_place(context, AddressSpace::destroy_tables);
     }
 
-    pub(crate) fn retire(self, context: &KernelContext<'_>) -> Option<SpaceRetirement<'a, 'ipl>> {
-        let space = self.0.retire()?;
-        let cursor = space.get().begin_destroy(context);
-        Some(SpaceRetirement { space, cursor })
+    pub(crate) fn retire(self) -> Option<SpaceRetirement<'a, 'ipl>> {
+        self.0.retire().map(|space| SpaceRetirement { space, cursor: None })
     }
 
     #[cfg(feature = "ipl-tests")]
-    pub(crate) fn hold_edit_until_contended(
+    pub(crate) fn hold_test_edit(
         &self,
         context: &mut KernelContext<'_>,
         acquired: impl FnOnce(),
@@ -820,7 +940,7 @@ impl<'a, 'ipl> SpaceRef<'a, 'ipl> {
         let lock = &self.get().edit;
         lock.with(context, |_, held| {
             acquired();
-            while !lock.has_waiter() && !finished() {
+            while !finished() {
                 crate::hal::zarch::cpu::spin::yield_slice(held.cpu());
             }
         });
@@ -844,8 +964,8 @@ impl<'a, 'ipl> SpaceRef<'a, 'ipl> {
             {
                 return false;
             }
-            // The running or previously active CPUs can cache this leaf.
-            space.detach_region(held, address, slot, InvalidationScope::Configuration);
+            let scope = space.invalidation_scope(held);
+            space.detach_region(held, address, slot, scope);
             true
         })
     }
@@ -865,6 +985,20 @@ pub struct UnmapCursor {
     next: u64,
     end: u64,
     removed: u64,
+    // The Space keeps the table attached and charged until this check runs.
+    // Only retain an address, since another edit can replace the table.
+    prune_at: Option<VirtAddr>,
+}
+
+impl UnmapCursor {
+    fn skip(&mut self, bytes: u64) {
+        // The cursor can start inside an absent subtree or a large leaf.
+        self.next = (self.next | (bytes - 1)).saturating_add(1).min(self.end);
+    }
+
+    fn result(&self) -> Option<u64> {
+        (self.next == self.end && self.prune_at.is_none()).then_some(self.removed)
+    }
 }
 
 /// Unique mapping authority for a capability-managed Space. Execution
@@ -876,8 +1010,8 @@ impl<'a, 'ipl> SpaceOwner<'a, 'ipl> {
         &self.0
     }
 
-    pub(crate) fn retire(self, context: &KernelContext<'_>) -> Option<SpaceRetirement<'a, 'ipl>> {
-        self.0.retire(context)
+    pub(crate) fn retire(self) -> Option<SpaceRetirement<'a, 'ipl>> {
+        self.0.retire()
     }
 
     pub(crate) fn asce_bits(&self) -> u64 {
@@ -897,6 +1031,33 @@ impl<'a, 'ipl> SpaceOwner<'a, 'ipl> {
         space.edit.with(context, |_, held| {
             let authority = self.mapping_authority(lineage, address);
             space.insert_region(held, address, owner, physical, authority, rights)
+        })
+    }
+
+    pub(crate) fn map_fault_page(
+        &mut self,
+        context: &mut KernelContext<'_>,
+        address: VirtAddr,
+        owner: &RegionRef<'a, 'ipl>,
+        physical: PhysRange,
+        lineage: &Lineage<'a, 'ipl>,
+        rights: Permissions,
+        commit: impl FnOnce(
+            &mut KernelContext<'_, REGION_MAPPING_RANK>,
+            LeafCommit<'_, 'a, 'ipl>,
+        ) -> Result<PublishedLeaf, StatusCode>,
+    ) -> Result<(), StatusCode> {
+        let space = self.0.get();
+        space.edit.with(context, |_, held| {
+            let authority = self.mapping_authority(lineage, address);
+            space.add_region_mapping(
+                held, owner, physical, authority, rights,
+                |held, retained, seal| {
+                    space.insert_with(
+                        held, address, physical, Granule::Page, rights, retained, seal, commit,
+                    )
+                },
+            )
         })
     }
 
@@ -1034,7 +1195,7 @@ impl<'a, 'ipl> SpaceOwner<'a, 'ipl> {
                             .region_slot(slot.table, slot.index)
                             .replace(retained.take())
                     };
-                    Ok(old.unwrap_or_else(|| {
+                    Ok::<_, DatError>(old.unwrap_or_else(|| {
                         terminate(Some(
                             DatError::FrameOwnership(slot.entry.physical(slot.granule)).record(),
                         ))
@@ -1084,15 +1245,39 @@ impl<'a, 'ipl> SpaceOwner<'a, 'ipl> {
         context: &mut KernelContext<'_>,
         address: VirtAddr,
     ) -> Result<(), DatError> {
-        let (space, scope) = self.mutation_scope(context);
+        let space = self.0.get();
         space.edit.with(context, |_, held| {
-            let slot = space.mapping_slot(address)?;
-            if space.mapped_region(slot).is_none() {
-                return Err(DatError::BackingMismatch);
-            }
+            let scope = space.invalidation_scope(held);
+            let slot = space.region_leaf(address)?;
             space.detach_region(held, address, slot, scope);
             Ok(())
         })
+    }
+
+    /// Returns no step on contention. A completed leaf removal reports
+    /// whether the page table needs a separate reclamation step.
+    pub(crate) fn unmap_leaf(
+        &mut self,
+        context: &mut KernelContext<'_>,
+        address: VirtAddr,
+    ) -> Option<Result<bool, DatError>> {
+        let space = self.0.get();
+        space.edit.try_with(context, |_, held| {
+            let scope = space.invalidation_scope(held);
+            let slot = space.region_leaf(address)?;
+            space.remove_regions(held, address, core::slice::from_ref(&slot), scope);
+            Ok(space.table_empty(held, address, slot.table))
+        })
+    }
+
+    pub(crate) fn reclaim_at(&mut self, context: &mut KernelContext<'_>, address: VirtAddr) -> bool {
+        let space = self.0.get();
+        space
+            .edit
+            .try_with(context, |_, held| {
+                space.reclaim_page_table(held, address, space.invalidation_scope(held));
+            })
+            .is_some()
     }
 
     pub fn begin_unmap(&self, range: VirtRange) -> Result<UnmapCursor, DatError> {
@@ -1109,6 +1294,7 @@ impl<'a, 'ipl> SpaceOwner<'a, 'ipl> {
             next,
             end,
             removed: 0,
+            prune_at: None,
         })
     }
 
@@ -1117,50 +1303,91 @@ impl<'a, 'ipl> SpaceOwner<'a, 'ipl> {
         context: &mut KernelContext<'_>,
         cursor: &mut UnmapCursor,
         mut slice_expired: impl FnMut() -> bool,
-    ) -> Result<Option<u64>, DatError> {
-        let (space, scope) = self.mutation_scope(context);
-        space.edit.with(context, |_, held| {
+    ) -> Option<Result<Option<u64>, DatError>> {
+        let space = self.0.get();
+        space.edit.try_with(context, |_, held| {
+            let scope = space.invalidation_scope(held);
             let level = space.root.level;
             if !level.root_supports(VirtAddr::new(cursor.end - 1)) {
                 return Err(DatError::Address);
             }
-            for _ in 0..UNMAP_BATCH_STEPS {
-                if cursor.next == cursor.end {
-                    break;
-                }
+            if let Some(address) = cursor.prune_at.take() {
+                space.reclaim_page_table(held, address, scope);
+                // Charge reclamation on its own dispatch. A leaf edit can
+                // need a separate configuration-wide synchronization.
+                return Ok(cursor.result());
+            }
+            let mut steps = UNMAP_BATCH_STEPS;
+            let range_ipte = scope == InvalidationScope::Local
+                && held.cpu().facilities.has(Facility::IpteRange);
+            let broadcast = scope == InvalidationScope::Configuration;
+            while steps > 0 && cursor.next < cursor.end {
                 let address = VirtAddr::new(cursor.next);
-                let span = match space.dat.walk(space.root, address) {
-                    Ok(slot) => {
-                        if space.mapped_region(slot).is_some() {
-                            space.detach_region(held, address, slot, scope);
-                            cursor.removed += 1;
+                match space.dat.walk(space.root, address) {
+                    Ok(slot) if space.mapped_region(slot).is_some() => {
+                        if broadcast
+                            && !slice_expired()
+                            && let Some(count) = space.unmap_page_table(held, cursor, slot, steps)
+                        {
+                            cursor.skip(Granule::Segment.bytes());
+                            cursor.removed += count;
+                            break;
                         }
-                        slot.granule.bytes()
+                        let mut pages = [slot; UNMAP_IPTE_PAGES];
+                        let limit = if range_ipte && !slice_expired() {
+                            steps
+                                .min((cursor.end - cursor.next) / PAGE_BYTES)
+                                .min((Level::Page.entries() - slot.index) as u64)
+                                .min(UNMAP_IPTE_PAGES as u64) as usize
+                        } else {
+                            1
+                        };
+                        let mut count = 1;
+                        for (offset, page) in pages.iter_mut().enumerate().take(limit).skip(1) {
+                            let index = slot.index + offset;
+                            let entry = space.dat.load(slot.table, index);
+                            let next = Slot { index, entry, ..slot };
+                            if Level::Page.is_invalid(entry) || space.mapped_region(next).is_none() {
+                                break;
+                            }
+                            *page = next;
+                            count += 1;
+                        }
+                        space.remove_regions(held, address, &pages[..count], scope);
+                        let last = VirtAddr::new(address.get() + (count - 1) as u64 * PAGE_BYTES);
+                        if space.table_empty(held, last, slot.table) {
+                            cursor.prune_at = Some(last);
+                        }
+                        let count = count as u64;
+                        cursor.next += count * PAGE_BYTES;
+                        cursor.removed += count;
+                        steps -= count;
+                        if broadcast {
+                            break;
+                        }
                     }
-                    Err(level) => 1u64 << level.shift(),
-                };
-                // The current address can be inside an absent subtree or a
-                // nucleus-owned large leaf, including the last one in the ASCE.
-                let last = cursor.next | (span - 1);
-                cursor.next = last.saturating_add(1).min(cursor.end);
-                if cursor.next == cursor.end || slice_expired() {
+                    Ok(slot) => {
+                        cursor.skip(slot.granule.bytes());
+                        steps -= 1;
+                    }
+                    Err(table) => {
+                        if table.level == Level::Page && space.table_empty(held, address, table) {
+                            // A prior unmap may have been interrupted before
+                            // it reclaimed this empty table.
+                            cursor.prune_at = Some(address);
+                            cursor.skip(Granule::Segment.bytes());
+                        } else {
+                            cursor.skip(1u64 << table.level.shift());
+                        }
+                        steps -= 1;
+                    }
+                }
+                if cursor.prune_at.is_some() || cursor.next == cursor.end || slice_expired() {
                     break;
                 }
             }
-            Ok((cursor.next == cursor.end).then_some(cursor.removed))
+            Ok(cursor.result())
         })
-    }
-
-    fn mutation_scope(
-        &mut self,
-        context: &KernelContext<'_>,
-    ) -> (&AddressSpace<'a, 'ipl>, InvalidationScope) {
-        let scope = match self.0.get_mut() {
-            Some(space) => space.invalidation_scope(context),
-            // A CPU can install this Space while the mutation is in flight.
-            None => InvalidationScope::Configuration,
-        };
-        (self.0.get(), scope)
     }
 
     pub fn close<const RANK: u8>(self, context: &mut KernelContext<'_, RANK>) {
@@ -1182,21 +1409,41 @@ pub struct AddressSpace<'a, 'ipl> {
 }
 
 struct TableDrain {
-    path: heapless::Vec<(Table, usize), 5>,
+    // Each index points just past the last inspected entry. The parent
+    // entries of a live path stay intact until the child has drained.
+    path: heapless::Vec<u16, 5>,
 }
 
 pub(crate) struct SpaceRetirement<'a, 'ipl> {
     space: RetiredRef<'a, 'ipl, AddressSpace<'a, 'ipl>>,
-    cursor: TableDrain,
+    cursor: Option<TableDrain>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SpaceRetirementStep {
+    Invalidated,
+    Draining,
+    Complete,
 }
 
 impl SpaceRetirement<'_, '_> {
-    pub(crate) fn step(&mut self, context: &mut KernelContext<'_>) -> bool {
-        self.space.get().drain_step(context, &mut self.cursor)
+    pub(crate) fn step(&mut self, context: &mut KernelContext<'_>) -> SpaceRetirementStep {
+        let space = self.space.get();
+        let Some(cursor) = &mut self.cursor else {
+            // The retired reference keeps every table and mapping pinned.
+            // Drain hardware translations before walking that backing.
+            self.cursor = Some(space.begin_destroy(context));
+            return SpaceRetirementStep::Invalidated;
+        };
+        if space.drain_step(context, cursor) {
+            SpaceRetirementStep::Complete
+        } else {
+            SpaceRetirementStep::Draining
+        }
     }
 
     pub(crate) fn finish(self, context: &mut KernelContext<'_>) {
-        assert!(self.cursor.path.is_empty());
+        assert!(self.cursor.is_some_and(|cursor| cursor.path.is_empty()));
         self.space.finish(context);
     }
 }
@@ -1281,6 +1528,15 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
             return Err(UserCopyError::FacilityUnavailable);
         }
 
+        let first_use = self.record_primary(context).map_err(UserCopyError::Activation)?;
+        // The caller's CPU cannot dispatch another Thread within this copy.
+        // An already recorded CPU can still have translations from a user
+        // dispatch or a PC-ss callee. Keep that history in place.
+        let temporary = first_use && context.cpu().facilities.has(Facility::LocalTlbClearing);
+        let _translations = TemporaryTranslations {
+            histories: [temporary.then_some(&self.history), None],
+            cpu: context.cpu().logical_id,
+        };
         let mut copied = 0;
         while copied < length {
             let primary = user.get() + copied as u64;
@@ -1290,10 +1546,9 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
                 .min((PAGE_BYTES - kernel % PAGE_BYTES) as usize);
             // Restore CR1 and interrupt delivery between chunks. One MVCOS
             // instruction covers at most 4 KiB in the masked scope.
-            self.with_primary(context, || unsafe {
+            self.with_recorded_primary(|| unsafe {
                 uaccess::copy(direction, kernel, primary, chunk)
             })
-            .map_err(UserCopyError::Activation)?
             .map_err(|cause| UserCopyError::Fault {
                 address: VirtAddr::new(primary),
                 copied,
@@ -1306,24 +1561,62 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
 
     /// Install this root in CR1 while executing a supervisor-only scope
     /// in home space. The scope cannot outlive the borrow of its tables.
+    #[cfg(feature = "ipl-tests")]
     pub fn with_primary<R>(
         &self,
         context: &mut KernelContext<'_>,
         operation: impl FnOnce() -> R,
     ) -> Result<R, DatError> {
         self.record_execution(context)?;
+        Ok(self.with_recorded_primary(operation))
+    }
+
+    pub(crate) fn with_dispatch_primary<R>(
+        &self,
+        context: &mut KernelContext<'_>,
+        alternate: Option<&Self>,
+        operation: impl FnOnce() -> R,
+    ) -> Result<R, DatError> {
+        let temporary_primary = self.dispatch_history(context)?;
+        let mut translations = TemporaryTranslations {
+            histories: [temporary_primary, None],
+            cpu: context.cpu().logical_id,
+        };
+        if let Some(alternate) = alternate {
+            translations.histories[1] = alternate.dispatch_history(context)?;
+        }
+        Ok(self.with_recorded_primary(operation))
+    }
+
+    fn dispatch_history(
+        &self,
+        context: &mut KernelContext<'_>,
+    ) -> Result<Option<&CpuHistory>, DatError> {
+        let first_use = self.record_primary(context)?;
+        let temporary = context.cpu().facilities.has(Facility::LocalTlbClearing)
+            && !self.history.keep_after_dispatch(context.cpu().logical_id);
+        Ok((first_use && temporary).then_some(&self.history))
+    }
+
+    fn with_recorded_primary<R>(&self, operation: impl FnOnce() -> R) -> R {
         // The borrow pins the root. A writer can detach leaves only after
         // draining the affected hardware translations.
-        Ok(irq::with_disabled(|| {
+        irq::with_disabled(|| {
             let restore = RestorePrimary(unsafe { Cr1::read() });
             unsafe { Cr1::from(self.asce()).write() };
             let value = operation();
             drop(restore);
             value
-        }))
+        })
     }
 
-    pub(crate) fn record_execution(&self, context: &KernelContext<'_>) -> Result<(), DatError> {
+    #[cfg(feature = "ipl-tests")]
+    pub(crate) fn record_execution(&self, context: &mut KernelContext<'_>) -> Result<(), DatError> {
+        self.record_primary(context).map(|_| ())
+    }
+
+    /// Returns true when the current CPU had no outstanding translations.
+    fn record_primary(&self, context: &mut KernelContext<'_>) -> Result<bool, DatError> {
         if (self.segment_leaves != 0 && !context.cpu().facilities.has(Facility::Edat1))
             || (self.region_leaves != 0 && !context.cpu().facilities.has(Facility::Edat2))
         {
@@ -1337,8 +1630,14 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         {
             return Err(DatError::ExecuteProtectionUnavailable);
         }
-        self.history.record(context.cpu().logical_id);
-        Ok(())
+        let cpu = context.cpu().logical_id;
+        if self.history.contains(cpu) {
+            return Ok(false);
+        }
+        // Serialize first use with live edits. The context pins execution
+        // and no other CPU sets this CPU's bit.
+        self.edit.with(context, |_, _| self.history.record(cpu));
+        Ok(true)
     }
 
     fn check_leaf<const HELD: u8>(
@@ -1370,6 +1669,11 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
     #[cfg(feature = "ipl-tests")]
     pub fn translate(&mut self, address: VirtAddr) -> Option<Mapping> {
         self.lookup_mapping(address)
+    }
+
+    #[cfg(feature = "ipl-tests")]
+    pub(crate) fn has_cpu_history(&self, cpu: LogicalCpuId) -> bool {
+        self.history.contains(cpu)
     }
 
     fn lookup_mapping(&self, address: VirtAddr) -> Option<Mapping> {
@@ -1457,7 +1761,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         )
     }
 
-    fn add_region_mapping<T, const HELD: u8>(
+    fn add_region_mapping<T, E: From<DatError>, const HELD: u8>(
         &self,
         context: &mut KernelContext<'_, HELD>,
         owner: &RegionRef<'a, 'ipl>,
@@ -1468,25 +1772,25 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
             &mut KernelContext<'_, REGION_MAPPING_RANK>,
             &mut Option<RegionMapping<'a, 'ipl>>,
             bool,
-        ) -> Result<T, DatError>,
-    ) -> Result<T, DatError> {
+        ) -> Result<T, E>,
+    ) -> Result<T, E> {
         let region = owner.get();
         let region_physical = region.physical();
         if physical.byte_len() != PAGE_BYTES
             || physical.start() < region_physical.start()
             || physical.end() > region_physical.end()
         {
-            return Err(DatError::UnsupportedGranule);
+            return Err(DatError::UnsupportedGranule.into());
         }
         if !region.initialized() {
-            return Err(DatError::RegionUninitialized);
+            return Err(DatError::RegionUninitialized.into());
         }
-        let owner = owner.try_clone()?;
+        let owner = owner.try_clone().map_err(DatError::from)?;
         let authority = match self.reserve_mapping_use(context, authority) {
             Ok(authority) => authority,
             Err(error) => {
                 owner.release(context, |_, _| {});
-                return Err(error);
+                return Err(error.into());
             }
         };
         let mut retained = Some(RegionMapping {
@@ -1496,7 +1800,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         });
         let result = region.mappings.with(context, |aliases, held| {
             if !aliases.permits(rights) {
-                return Err(DatError::MappingPermissions);
+                return Err(DatError::MappingPermissions.into());
             }
             let next = aliases.with(rights).ok_or(DatError::MappingLimit)?;
             let value = commit(
@@ -1539,6 +1843,26 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         region: &mut Option<RegionMapping<'a, 'ipl>>,
         seal_direct: bool,
     ) -> Result<(), DatError> {
+        self.insert_with(
+            context, address, physical, granule, rights, region, seal_direct,
+            |_, leaf| Ok(leaf.publish()),
+        )
+    }
+
+    fn insert_with<E: From<DatError>, const HELD: u8>(
+        &self,
+        context: &mut KernelContext<'_, HELD>,
+        address: VirtAddr,
+        physical: PhysRange,
+        granule: Granule,
+        rights: Permissions,
+        region: &mut Option<RegionMapping<'a, 'ipl>>,
+        seal_direct: bool,
+        commit: impl FnOnce(
+            &mut KernelContext<'_, HELD>,
+            LeafCommit<'_, 'a, 'ipl>,
+        ) -> Result<PublishedLeaf, E>,
+    ) -> Result<(), E> {
         self.check_leaf(context, address, granule)?;
         let target = granule.level();
         let mut parent = self.root;
@@ -1548,19 +1872,19 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
                 break;
             }
             if parent.level == target || parent.level.leaf_granule(entry).is_some() {
-                return Err(DatError::Conflict);
+                return Err(DatError::Conflict.into());
             }
             let level = parent.level.child().ok_or(DatError::TablePath(address))?;
             parent = parent.child(entry, level);
         }
 
         if parent.level.shift() < target.shift() {
-            return Err(DatError::Conflict);
+            return Err(DatError::Conflict.into());
         }
         let mut branch = [parent; 5];
         let mut count = 0;
         let mut bottom = parent;
-        let prepare = (|| {
+        let prepare = (|| -> Result<(), DatError> {
             while bottom.level != target {
                 let child = bottom.level.child().ok_or(DatError::TablePath(address))?;
                 // The root table charge pins this Space's Pool.
@@ -1577,34 +1901,29 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
             }
             Ok(())
         })();
-        if let Err(error) = prepare {
-            for &table in &branch[1..=count] {
-                self.dat
-                    .release_table(self.frames, self.pool, context, table, true);
+        let result = match prepare {
+            Ok(()) => {
+                let leaf = LeafCommit {
+                    space: self,
+                    address,
+                    entry: target.space_leaf(physical.start(), rights, self.dat.iep),
+                    branch: &branch[..=count],
+                    region,
+                };
+                let result = commit(context, leaf);
+                if result.is_err() && seal_direct {
+                    self.dat.open_direct(self.frames, context, physical);
+                }
+                result.map(|_| ())
             }
-            return Err(error);
+            Err(error) => Err(error.into()),
+        };
+        if result.is_err() {
+            for &table in &branch[1..=count] {
+                self.dat.release_table(self.frames, self.pool, context, table, true);
+            }
         }
-
-        let leaf = target.space_leaf(physical.start(), rights, self.dat.iep);
-        let index = target.index(address);
-        if region.is_some() {
-            // The unpublished leaf's software slot now owns the reference.
-            unsafe { self.dat.region_slot(bottom, index).write(region.take()) };
-        }
-        // One aligned atomic store makes each invalid entry valid without
-        // an intermediate designation. See PoP 3-69 to 3-70.
-        self.dat.store(bottom, index, leaf);
-        for index in (1..=count).rev() {
-            let child = branch[index];
-            let table = branch[index - 1];
-            self.dat.store(
-                table,
-                table.level.index(address),
-                table.level.table(child.origin),
-            );
-        }
-        serialize_execution();
-        Ok(())
+        result
     }
 
     fn mapped_region(&self, slot: Slot) -> Option<&RegionRef<'a, 'ipl>> {
@@ -1642,7 +1961,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         if permissions == Permissions::ReadExecute && !was_executable {
             self.dat.seal_direct(self.frames, context, backing)?;
         }
-        self.invalidate(context, slot, address, scope);
+        slot.invalidate(address, scope);
         if was_executable && permissions != Permissions::ReadExecute {
             self.dat.open_direct(self.frames, context, backing);
         }
@@ -1714,6 +2033,12 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         Ok(slot)
     }
 
+    fn region_leaf(&self, address: VirtAddr) -> Result<Slot, DatError> {
+        let slot = self.mapping_slot(address)?;
+        self.mapped_region(slot).ok_or(DatError::BackingMismatch)?;
+        Ok(slot)
+    }
+
     /// Detach a mapping. Only an exclusive mapping returns a backing lease.
     pub fn unmap(
         &mut self,
@@ -1728,7 +2053,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         }
         let base = slot.entry.physical(slot.granule);
         let physical = physical_range(base, slot.granule.bytes())?;
-        self.invalidate(context, slot, address, scope);
+        slot.invalidate(address, scope);
         if self.is_executable(slot) {
             self.dat.open_direct(self.frames, context, physical);
         }
@@ -1754,17 +2079,85 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         slot: Slot,
         scope: InvalidationScope,
     ) {
+        self.remove_regions(context, address, core::slice::from_ref(&slot), scope);
+        self.prune_empty(context, address, slot.table, scope);
+    }
+
+    fn remove_regions<const HELD: u8>(
+        &self,
+        context: &mut KernelContext<'_, HELD>,
+        address: VirtAddr,
+        slots: &[Slot],
+        scope: InvalidationScope,
+    ) {
+        let first = slots[0];
         #[cfg(feature = "ipl-tests")]
         let invalidate = Probe::start(context.cpu().logical_id, Phase::LeafInvalidation);
-        self.invalidate(context, slot, address, scope);
+        if slots.len() == 1 {
+            first.invalidate(address, scope);
+        } else {
+            // All slots were read under the same Space edit lock and
+            // still contain their old frame addresses for IPTE.
+            unsafe {
+                dat::invalidate_pages(first.table.origin, address, (slots.len() - 1) as u8, scope)
+            };
+        }
         #[cfg(feature = "ipl-tests")]
         drop(invalidate);
         #[cfg(feature = "ipl-tests")]
+        crate::ipl_tests::budget_timing::record_leaf_invalidation(
+            context.cpu().logical_id,
+            slots.len(),
+        );
+        #[cfg(feature = "ipl-tests")]
         let release = Probe::start(context.cpu().logical_id, Phase::MappingRelease);
-        self.release_region(context, slot);
+        for &slot in slots {
+            self.release_region(context, slot);
+        }
         #[cfg(feature = "ipl-tests")]
         drop(release);
-        self.prune_empty(context, address, slot.table, scope);
+    }
+
+    fn unmap_page_table<const HELD: u8>(
+        &self,
+        context: &mut KernelContext<'_, HELD>,
+        cursor: &UnmapCursor,
+        first: Slot,
+        steps: u64,
+    ) -> Option<u64> {
+        let address = VirtAddr::new(cursor.next);
+        let inside = (cursor.end - cursor.next) / PAGE_BYTES;
+        let mut owned: heapless::Vec<Slot, UNMAP_SUBTREE_PAGES> = heapless::Vec::new();
+        let limit = steps.min(UNMAP_SUBTREE_PAGES as u64) as usize;
+        for (index, word) in self.dat.entries(first.table).iter().enumerate() {
+            let entry = Entry(word.load(Ordering::Relaxed));
+            if Level::Page.is_invalid(entry) {
+                continue;
+            }
+            let slot = Slot { index, entry, ..first };
+            if index < first.index
+                || (index - first.index) as u64 >= inside
+                || owned.len() == limit
+                || self.mapped_region(slot).is_none()
+                || self.is_executable(slot)
+            {
+                // Removing the parent would also remove a mapping beyond this
+                // step, or releasing it would need another broadcast.
+                return None;
+            }
+            assert!(owned.push(slot).is_ok());
+        }
+        let branch =
+            self.detach_table(context, address, first.table, InvalidationScope::Configuration);
+        #[cfg(feature = "ipl-tests")]
+        let _release = Probe::start(context.cpu().logical_id, Phase::MappingRelease);
+        for &slot in &owned {
+            self.release_region(context, slot);
+        }
+        #[cfg(feature = "ipl-tests")]
+        drop(_release);
+        self.release_detached_tables(context, branch);
+        Some(owned.len() as u64)
     }
 
     fn release_region<const HELD: u8>(&self, context: &mut KernelContext<'_, HELD>, slot: Slot) {
@@ -1803,44 +2196,13 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         context: &KernelContext<'_, HELD>,
     ) -> InvalidationScope {
         let cpu = context.cpu();
-        // The exclusive Space borrow excludes active translations and new
-        // CR1 installations. Only already cached translations can remain.
+        // Live edits hold the Space edit lock, which also orders the first
+        // attachment on each CPU. Exclusive/retired Spaces cannot acquire
+        // another execution reference while this decision is in use.
         if cpu.facilities.has(Facility::LocalTlbClearing) && self.history.local(cpu.logical_id) {
             InvalidationScope::Local
         } else {
             InvalidationScope::Configuration
-        }
-    }
-
-    fn invalidate<const HELD: u8>(
-        &self,
-        context: &KernelContext<'_, HELD>,
-        slot: Slot,
-        address: VirtAddr,
-        scope: InvalidationScope,
-    ) {
-        let facilities = &context.cpu().facilities;
-        // IPTE uses the old frame address to select cached translations.
-        // Keep the entry intact until the invalidating instruction reads it.
-        unsafe {
-            match slot.granule {
-                Granule::Page => dat::invalidate_page(slot.table.origin, address, scope),
-                Granule::Segment if facilities.has(Facility::IdteSegmentClear) => {
-                    dat::invalidate_table_entry(slot.table.level, slot.table.origin, address, scope)
-                }
-                Granule::Region if facilities.has(Facility::IdteRegionClear) => {
-                    dat::invalidate_table_entry(slot.table.level, slot.table.origin, address, scope)
-                }
-                _ => {
-                    self.dat.replace_attached(
-                        slot.table,
-                        slot.index,
-                        slot.entry,
-                        slot.table.level.invalid(),
-                        address,
-                    );
-                }
-            }
         }
     }
 
@@ -1862,65 +2224,116 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         &self,
         context: &mut KernelContext<'_, HELD>,
         address: VirtAddr,
-        mut leaf: Table,
+        leaf: Table,
         scope: InvalidationScope,
     ) {
-        while leaf.level != self.root.level {
-            #[cfg(feature = "ipl-tests")]
-            let scan = Probe::start(context.cpu().logical_id, Phase::TableScan);
-            // Range unmap advances in address order. Look beyond the
-            // removed entry before rescanning the preceding holes.
-            let (prefix, suffix) = self.dat.entries(leaf).split_at(leaf.level.index(address));
-            let empty = suffix
+        if leaf.level == self.root.level {
+            return;
+        }
+        if self.table_empty(context, address, leaf) {
+            let branch = self.detach_table(context, address, leaf, scope);
+            self.release_detached_tables(context, branch);
+        }
+    }
+
+    fn reclaim_page_table<const HELD: u8>(
+        &self,
+        context: &mut KernelContext<'_, HELD>,
+        address: VirtAddr,
+        scope: InvalidationScope,
+    ) {
+        if let Err(table) = self.dat.walk(self.root, address)
+            && table.level == Level::Page
+        {
+            self.prune_empty(context, address, table, scope);
+        }
+    }
+
+    fn table_empty<const HELD: u8>(
+        &self,
+        _context: &KernelContext<'_, HELD>,
+        address: VirtAddr,
+        table: Table,
+    ) -> bool {
+        #[cfg(feature = "ipl-tests")]
+        let _scan = Probe::start(_context.cpu().logical_id, Phase::TableScan);
+        // Range unmap advances in address order. Check later entries first.
+        let (prefix, suffix) = self.dat.entries(table).split_at(table.level.index(address));
+        suffix
+            .iter()
+            .chain(prefix)
+            .all(|word| table.level.is_invalid(Entry(word.load(Ordering::Relaxed))))
+    }
+
+    // The leaf and all branches selected above it have no mappings that
+    // should survive. Invalidate the highest such entry and its descendants.
+    fn detach_table<const HELD: u8>(
+        &self,
+        _context: &mut KernelContext<'_, HELD>,
+        address: VirtAddr,
+        leaf: Table,
+        scope: InvalidationScope,
+    ) -> heapless::Vec<Table, 4> {
+        #[cfg(feature = "ipl-tests")]
+        let _reclaim = Probe::start(_context.cpu().logical_id, Phase::TableReclaim);
+        let mut path: heapless::Vec<Table, 4> = heapless::Vec::new();
+        let mut parent = self.root;
+        while parent.level != leaf.level {
+            let entry = self.dat.load(parent, parent.level.index(address));
+            let Some(child) = parent.level.child().filter(|_| {
+                !parent.level.is_invalid(entry) && parent.level.leaf_granule(entry).is_none()
+            }) else {
+                terminate(Some(DatError::TablePath(address).record()));
+            };
+            assert!(path.push(parent).is_ok());
+            parent = parent.child(entry, child);
+        }
+        if parent.origin != leaf.origin {
+            terminate(Some(DatError::TablePath(address).record()));
+        }
+
+        let mut detached = heapless::Vec::new();
+        assert!(detached.push(leaf).is_ok());
+        let mut parent = path.pop().unwrap();
+        while !path.is_empty() {
+            let index = parent.level.index(address);
+            let (prefix, suffix) = self.dat.entries(parent).split_at(index);
+            let empty = suffix[1..]
                 .iter()
                 .chain(prefix)
-                .all(|word| leaf.level.is_invalid(Entry(word.load(Ordering::Relaxed))));
-            #[cfg(feature = "ipl-tests")]
-            drop(scan);
+                .all(|word| parent.level.is_invalid(Entry(word.load(Ordering::Relaxed))));
             if !empty {
                 break;
             }
-            #[cfg(feature = "ipl-tests")]
-            let _reclaim = Probe::start(context.cpu().logical_id, Phase::TableReclaim);
-            let mut parent = self.root;
-            loop {
-                let index = parent.level.index(address);
-                let entry = self.dat.load(parent, index);
-                let Some(child_level) = parent.level.child().filter(|_| {
-                    !parent.level.is_invalid(entry) && parent.level.leaf_granule(entry).is_none()
-                }) else {
-                    terminate(Some(DatError::TablePath(address).record()));
-                };
-                let child = parent.child(entry, child_level);
-                if child_level == leaf.level {
-                    if child.origin != leaf.origin {
-                        terminate(Some(DatError::TablePath(address).record()));
-                    }
-                    let facilities = &context.cpu().facilities;
-                    let selective = match parent.level {
-                        Level::Segment => Facility::IdteSegmentClear,
-                        _ => Facility::IdteRegionClear,
-                    };
-                    if facilities.has(selective) {
-                        unsafe {
-                            dat::invalidate_table_entry(parent.level, parent.origin, address, scope)
-                        };
-                    } else {
-                        self.dat.replace_attached(
-                            parent,
-                            index,
-                            entry,
-                            parent.level.invalid(),
-                            address,
-                        );
-                    }
-                    break;
-                }
-                parent = child;
-            }
-            self.dat
-                .release_table(self.frames, self.pool, context, leaf, true);
-            leaf = parent;
+            assert!(detached.push(parent).is_ok());
+            parent = path.pop().unwrap();
+        }
+
+        #[cfg(feature = "ipl-tests")]
+        let _invalidation = Probe::start(_context.cpu().logical_id, Phase::SubtreeInvalidation);
+        if parent.level == Level::RegionFirst {
+            // Hyperion 4.9 decodes the wrong index bits for region-first
+            // IDTE. CSPG addresses the exact entry and covers the subtree.
+            let index = parent.level.index(address);
+            let entry = self.dat.load(parent, index);
+            self.dat.replace_attached(parent, index, entry, parent.level.invalid(), address);
+        } else {
+            // Facilities 4 and 5 affect selectivity. Facility 3, checked when
+            // constructing this Space, supplies IDTE even when they are absent.
+            unsafe { dat::invalidate_table_entry(parent.level, parent.origin, address, scope) };
+        }
+        detached
+    }
+
+    fn release_detached_tables<const HELD: u8>(
+        &self,
+        context: &mut KernelContext<'_, HELD>,
+        tables: heapless::Vec<Table, 4>,
+    ) {
+        #[cfg(feature = "ipl-tests")]
+        let _reclaim = Probe::start(context.cpu().logical_id, Phase::TableReclaim);
+        for table in tables {
+            self.dat.release_table(self.frames, self.pool, context, table, true);
         }
     }
 
@@ -1938,7 +2351,7 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         let scope = self.invalidation_scope(context);
         unsafe { dat::clear_asce(self.asce(), scope) };
         let mut path = heapless::Vec::new();
-        assert!(path.push((self.root, 0)).is_ok());
+        assert!(path.push(0).is_ok());
         TableDrain { path }
     }
 
@@ -1947,17 +2360,21 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
         context: &mut KernelContext<'_, RANK>,
         cursor: &mut TableDrain,
     ) -> bool {
-        let (table, next) = cursor.path.last_mut().unwrap();
-        let table = *table;
-        if *next == table.level.entries() {
+        let (next, parents) = cursor.path.split_last_mut().unwrap();
+        let mut table = self.root;
+        for &parent in parents.iter() {
+            let entry = self.dat.load(table, usize::from(parent) - 1);
+            table = table.child(entry, table.level.child().unwrap());
+        }
+        let first = usize::from(*next);
+        if first == table.level.entries() {
             cursor.path.pop();
             self.dat.release_table(self.frames, self.pool, context, table, true);
             return cursor.path.is_empty();
         }
         // Bound the scan even when most of the remaining table is empty.
-        let stop = (*next + 32).min(table.level.entries());
-        while *next < stop {
-            let index = *next;
+        let stop = (first + 32).min(table.level.entries());
+        for index in first..stop {
             *next += 1;
             let entry = self.dat.load(table, index);
             if table.level.is_invalid(entry) {
@@ -1987,8 +2404,8 @@ impl<'a, 'ipl> AddressSpace<'a, 'ipl> {
                     self.dat.open_direct(self.frames, context, run.physical());
                 }
                 unsafe { run.release(context) };
-            } else if let Some(level) = table.level.child() {
-                assert!(cursor.path.push((table.child(entry, level), 0)).is_ok());
+            } else if table.level.child().is_some() {
+                assert!(cursor.path.push(0).is_ok());
             }
             break;
         }

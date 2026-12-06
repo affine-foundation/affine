@@ -11,7 +11,7 @@ use crate::{
     hal::zarch::cpu::{clock, percpu},
     libk::cmdline::{CMDLINE_LOG_TRACE, CommandLine},
 };
-use affine_abi::crash::{self, CrashRecord};
+use affine_uf::crash::{self, CrashRecord};
 use affine_messages::{Diagnostic, Record};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering};

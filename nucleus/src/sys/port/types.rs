@@ -16,15 +16,16 @@ use crate::{
     sync::KernelContext,
     sys::objects::IpcTransfers,
 };
-use affine_abi::{
+use affine_uf::{
     ipc::{MESSAGE_TRANSFERS_MAX, MessageRecord},
     status::StatusCode,
+    task::TaskState,
 };
 use core::{
     cell::Cell,
     mem::offset_of,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use intrusive_collections::{
     KeyAdapter, LinkedListAtomicLink, RBTreeAtomicLink, UnsafeRef, intrusive_adapter,
@@ -69,20 +70,23 @@ pub(crate) struct Buffered {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Request {
+pub(crate) enum Request<'task> {
     Call { words: [u64; 3], badge: u64 },
     CallRecord { badge: u64 },
-    Fault(Notice),
+    Fault {
+        notice: Notice,
+        task_phase: Option<&'task AtomicU8>,
+    },
     Send(Message),
 }
 
-impl Request {
+impl Request<'_> {
     pub(crate) fn delivery(self, token: u64) -> Delivery {
         match self {
             Self::Call { words, .. } => Delivery::Call { words, token },
             Self::CallRecord { .. } => Delivery::CallRecord { token },
             Self::Send(message) => Delivery::Message(message),
-            Self::Fault(notice) => Delivery::Fault {
+            Self::Fault { notice, .. } => Delivery::Fault {
                 header: notice.header(),
                 token,
             },
@@ -152,6 +156,7 @@ pub(crate) struct Wait<'a, 'ipl> {
     pub(crate) cpu: Cell<Option<LogicalCpuId>>,
     pub(crate) phase: Cell<Phase>,
     pub(crate) fault: Cell<Option<Notice>>,
+    pub(super) fault_task: Cell<Option<NonNull<AtomicU8>>>,
     pub(crate) badge: Cell<u64>,
     pub(crate) deadline: Cell<Deadline>,
     pub(crate) revocation: LiveUse,
@@ -183,6 +188,7 @@ impl<'a, 'ipl> Wait<'a, 'ipl> {
             cpu: Cell::new(None),
             phase: Cell::new(Phase::Idle),
             fault: Cell::new(None),
+            fault_task: Cell::new(None),
             badge: Cell::new(0),
             deadline: Cell::new(Deadline::Infinite),
             revocation: LiveUse::new(),
@@ -226,6 +232,19 @@ impl<'a, 'ipl> Wait<'a, 'ipl> {
     pub(crate) fn check_reply_authority(&self) -> Result<(), StatusCode> {
         // Access to the authority stays under the Port lock.
         unsafe { &*self.reply_lineage.as_ptr() }.check_live()
+    }
+
+    pub(super) fn fault_for_reply(&self) -> Result<Notice, StatusCode> {
+        let notice = self.fault.get().ok_or(StatusCode::FAULT_CLOSED)?;
+        // The Port lock pins the delivered wait. Its Thread holds Task
+        // membership until the wait has been completed or cancelled.
+        if let Some(task) = self.fault_task.get()
+            && unsafe { task.as_ref() }.load(Ordering::Acquire) != TaskState::Open as u8
+        {
+            return Err(StatusCode::FAULT_CLOSED);
+        }
+        self.check_reply_authority()?;
+        Ok(notice)
     }
 
     pub(crate) fn timeout_status(&self) -> StatusCode {

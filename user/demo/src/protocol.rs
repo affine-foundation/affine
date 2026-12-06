@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use affine_abi::{device::CSS_3270_MAX, status::StatusCode};
+use affine_uf::{device::CSS_3270_MAX, status::StatusCode};
 use core::fmt::{self, Write};
 
 const SET_BUFFER_ADDRESS: u8 = 0x11;

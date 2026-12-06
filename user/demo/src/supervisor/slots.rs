@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use affine_abi::{bootstrap::Header, status::StatusCode};
+use affine_uf::{bootstrap::Header, status::StatusCode};
 
 pub struct Slots {
     first: u32,

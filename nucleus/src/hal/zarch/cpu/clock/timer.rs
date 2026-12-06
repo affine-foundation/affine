@@ -4,12 +4,12 @@
 //! CPU-local timer state and the external-interruption handlers that own it.
 
 use super::{
-    super::{ctlreg::Cr0, interrupt::IrqContext, irq},
+    super::{ctlreg::Cr0, interrupt::IrqContext, irq, percpu::PerCpu},
     TodTicks,
 };
 use crate::{sync::KernelContext, sys::panic::terminate};
 use affine_messages::{Diagnostic, Record, ids};
-use core::{arch::asm, cell::Cell};
+use core::{arch::asm, cell::Cell, marker::PhantomData};
 
 /// Runs on the owning CPU with external and I/O interruptions masked.
 pub type TimerHandler = fn(&IrqContext);
@@ -17,6 +17,7 @@ pub type TimerHandler = fn(&IrqContext);
 #[derive(Clone, Copy)]
 enum TimerOwner {
     Callback(TimerHandler),
+    Dispatch,
     UserSlice,
     Idle,
 }
@@ -69,6 +70,72 @@ impl LocalTimers {
     }
 }
 
+/// One scheduler dispatch owns the CPU timer through accounting, user
+/// execution, and kernel completion. Delivery is enabled only in userspace.
+pub(crate) struct DispatchTimer<'cpu> {
+    cpu: &'cpu PerCpu,
+    allowance: TodTicks,
+    _local: PhantomData<*mut ()>,
+}
+
+impl<'cpu> DispatchTimer<'cpu> {
+    pub(crate) fn measure<R>(
+        cpu: &'cpu PerCpu,
+        allowance: TodTicks,
+        dispatch: impl FnOnce(&Self) -> R,
+    ) -> Result<(R, u64), TimerError> {
+        if !(1..=i64::MAX as u64).contains(&allowance.0) {
+            return Err(TimerError::InvalidCpuDuration);
+        }
+        irq::with_disabled(|| {
+            let source = TimerInterrupt::CpuTimer;
+            let slot = cpu.timers.owner(source);
+            if slot.get().is_some() {
+                return Err(TimerError::AlreadyArmed(source));
+            }
+            slot.set(Some(TimerOwner::Dispatch));
+            source.program(allowance);
+            let timer = Self {
+                cpu,
+                allowance,
+                _local: PhantomData,
+            };
+            let result = dispatch(&timer);
+            Ok((result, timer.elapsed()))
+        })
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        TimerInterrupt::store_cpu_timer() <= 0
+    }
+
+    fn elapsed(&self) -> u64 {
+        (i128::from(self.allowance.0) - i128::from(TimerInterrupt::store_cpu_timer())).max(0) as u64
+    }
+
+    pub(in crate::hal::zarch::cpu) fn cpu(&self) -> &'cpu PerCpu {
+        self.cpu
+    }
+
+    pub(in crate::hal::zarch::cpu) fn with_user_delivery(&self, enter: impl FnOnce()) {
+        let timer = TimerInterrupt::CpuTimer;
+        let slot = self.cpu.timers.owner(timer);
+        assert!(matches!(slot.get(), Some(TimerOwner::Dispatch)));
+        slot.set(Some(TimerOwner::UserSlice));
+        timer.set_enabled(true);
+        enter();
+        timer.set_enabled(false);
+        slot.set(Some(TimerOwner::Dispatch));
+    }
+}
+
+impl Drop for DispatchTimer<'_> {
+    fn drop(&mut self) {
+        let slot = self.cpu.timers.owner(TimerInterrupt::CpuTimer);
+        assert!(matches!(slot.take(), Some(TimerOwner::Dispatch)));
+    }
+}
+
 impl TimerInterrupt {
     pub(in crate::hal::zarch::cpu) const CLOCK_COMPARATOR_CODE: u16 = 0x1004;
     pub(in crate::hal::zarch::cpu) const CPU_TIMER_CODE: u16 = 0x1005;
@@ -90,13 +157,6 @@ impl TimerInterrupt {
         handler: TimerHandler,
     ) -> Result<(), TimerError> {
         self.arm_owned(context.cpu(), ticks, TimerOwner::Callback(handler))
-    }
-
-    pub(in crate::hal::zarch::cpu) fn arm_user_slice(
-        cpu: &crate::hal::zarch::cpu::percpu::PerCpu,
-        ticks: TodTicks,
-    ) -> Result<(), TimerError> {
-        Self::CpuTimer.arm_owned(cpu, ticks, TimerOwner::UserSlice)
     }
 
     /// Wait for an external interruption, with a local relative wakeup
@@ -151,28 +211,39 @@ impl TimerInterrupt {
         self.cancel_local(context.cpu())
     }
 
-    pub(in crate::hal::zarch::cpu) fn cancel_local(
-        self,
-        cpu: &crate::hal::zarch::cpu::percpu::PerCpu,
-    ) -> bool {
+    fn cancel_local(self, cpu: &PerCpu) -> bool {
         irq::with_disabled(|| {
-            self.set_enabled(false);
-            cpu.timers.owner(self).take().is_some()
+            let slot = cpu.timers.owner(self);
+            if matches!(slot.get(), Some(TimerOwner::Callback(_) | TimerOwner::Idle)) {
+                self.set_enabled(false);
+                slot.set(None);
+                true
+            } else {
+                false
+            }
         })
     }
 
     /// Returns true when this interruption ends a hardware user slice.
     pub(in crate::hal::zarch::cpu) fn handle(self, context: &IrqContext) -> bool {
         self.set_enabled(false);
-        let handler = context.cpu().and_then(|cpu| cpu.timers.owner(self).take());
-        match handler {
+        let Some(slot) = context.cpu().map(|cpu| cpu.timers.owner(self)) else {
+            terminate(Some(TimerError::UnarmedInterrupt(self).record()));
+        };
+        match slot.get() {
             Some(TimerOwner::Callback(handler)) => {
+                slot.set(None);
                 handler(context);
                 false
             }
             Some(TimerOwner::UserSlice) => true,
-            Some(TimerOwner::Idle) => false,
-            None => terminate(Some(TimerError::UnarmedInterrupt(self).record())),
+            Some(TimerOwner::Idle) => {
+                slot.set(None);
+                false
+            }
+            Some(TimerOwner::Dispatch) | None => {
+                terminate(Some(TimerError::UnarmedInterrupt(self).record()))
+            }
         }
     }
 

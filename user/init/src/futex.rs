@@ -3,14 +3,14 @@
 
 use super::workload::{PUBLISHED, WAITER};
 use super::{
-    CHILD_PRIORITY, REGISTER_SAVE_AREA, create_object, launch_child, map, syscall, wait_for_child,
+    CHILD_PRIORITY, REGISTER_SAVE_AREA, create_object, launch_child, map, wait_for_child,
     wait_for_state,
 };
-use affine_abi::{
+use affine_uf::{
     object::{Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        BUDGET_CONFIG, FUTEX_WAIT, FUTEX_WAKE, OBJ_CLOSE, REGION_ZERO, SPACE_UNMAP, THREAD_KILL,
+        self,         BUDGET_CONFIG, FUTEX_WAIT, FUTEX_WAKE, OBJ_CLOSE, REGION_ZERO, SPACE_UNMAP, THREAD_KILL,
         THREAD_REGS, THREAD_RESUME, THREAD_STOP,
     },
     thread::ThreadState,

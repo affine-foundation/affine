@@ -3,10 +3,11 @@
 version = 4
 
 [[package]]
-name = "affine-abi"
-version = "0.1.0"
+name = "affine-ipl"
+version = "0.3.1"
+source = "git+https://github.com/affine-foundation/affine-ipl?tag=v0.3.9#736ae176b9da59c63f62491b1724c2db316b42a6"
 dependencies = [
- "affine-messages",
+ "affine-uf",
  "bitflags",
 ]
 
@@ -14,7 +15,9 @@ dependencies = [
 name = "affine-messages"
 version = "0.1.0"
 dependencies = [
+ "affine-ipl",
  "affine-msg-catalog",
+ "affine-uf",
  "anyhow",
 ]
 
@@ -28,10 +31,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "affine-uf"
+version = "0.3.1"
+source = "git+https://github.com/affine-foundation/affine-uf?tag=v0.3.1#e8da2edaf2d398bdf4f94e2cd857f99b88c45103"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
 name = "anyhow"
-version = "1.0.104"
+version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "bitflags"
@@ -47,9 +58,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "hashbrown"
-version = "0.17.1"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "indexmap"
@@ -131,9 +142,9 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "1.2.1+spec-1.1.0"
+version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5755c51863cdac711f1956baf8eb9588e060755f7d3c4c979e70ea1e1f32cd7"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
  "indexmap",
  "serde_core",
@@ -155,9 +166,9 @@ dependencies = [
 
 [[package]]
 name = "toml_parser"
-version = "1.1.5+spec-1.1.0"
+version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]

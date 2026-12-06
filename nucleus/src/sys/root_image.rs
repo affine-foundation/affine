@@ -7,12 +7,12 @@ use crate::mm::{
     hhdm::KERNEL_VIRTUAL_OFFSET,
     region::Region,
 };
-use affine_abi::{
+use affine_ipl::protocol::{SysModule, ValidatedProtocol};
+use affine_messages::{Diagnostic, Record, ids};
+use affine_uf::{
     address::{PhysAddr, PhysRange, VirtAddr, VirtRange},
     bootstrap::{ROOT_SIGNATURE_BYTES, SIGNED_ROOT_MAGIC},
-    protocol::{SysModule, ValidatedProtocol},
 };
-use affine_messages::{Diagnostic, Record, ids};
 use core::{num::NonZeroUsize, ptr, slice};
 use elf::{ElfBytes, abi, endian::BigEndian, file::Class, segment::ProgramHeader};
 
@@ -239,7 +239,7 @@ impl<'image> RootImage<'image> {
 
     #[cfg(feature = "ipl-tests")]
     /// The supplied direct map must still cover the loaded image readably.
-    pub unsafe fn check_loaded(&self, loaded: &LoadedRootImage, hhdm: affine_abi::address::Hhdm) {
+    pub unsafe fn check_loaded(&self, loaded: &LoadedRootImage, hhdm: affine_uf::address::Hhdm) {
         assert_eq!(loaded.entry, self.entry);
         assert_eq!(loaded.segments.iter().flatten().count(), self.count);
         let range = hhdm.physical_to_virtual(loaded.region.physical()).unwrap();

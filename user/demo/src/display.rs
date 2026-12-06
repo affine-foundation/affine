@@ -9,7 +9,7 @@ mod panels;
 mod protocol;
 mod terminal;
 
-use affine_abi::{
+use affine_uf::{
     device::{CSS_3270_MAX, CSS_STATUS_ATTENTION, CSS_STATUS_DEVICE_END},
     object::Handle,
     status::StatusCode,
@@ -19,7 +19,7 @@ use affine_demo::{
     control::{self, now},
     evidence::{self, Samples},
 };
-use affine_zx::syscall;
+use affine_uf::syscall;
 use core::panic::PanicInfo;
 use operator::{Action, Page};
 use panels::{Notice, View};

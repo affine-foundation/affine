@@ -4,8 +4,8 @@ version = 4
 
 [[package]]
 name = "affine-ipl"
-version = "0.3.0"
-source = "git+https://github.com/assembler-0/affine-ipl?tag=v0.3.7#6f5bf96da6cdbfa3204a77b92dc061aa428afb63"
+version = "0.3.1"
+source = "git+https://github.com/affine-foundation/affine-ipl?tag=v0.3.9#736ae176b9da59c63f62491b1724c2db316b42a6"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -22,8 +22,8 @@ dependencies = [
 
 [[package]]
 name = "affine-uf"
-version = "0.3.0"
-source = "git+https://github.com/assembler-0/affine-uf?tag=v0.3.0#e3b93f573175440569af40947acda44590dd95a3"
+version = "0.3.1"
+source = "git+https://github.com/affine-foundation/affine-uf?tag=v0.3.1#e8da2edaf2d398bdf4f94e2cd857f99b88c45103"
 dependencies = [
  "bitflags",
 ]
@@ -223,9 +223,9 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "once_cell"

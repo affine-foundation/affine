@@ -11,12 +11,29 @@ to native queues once the kernel can also revoke access and fence the device.
 Binding
 -------
 
+``device_query`` (selector ``0x18D``) takes a Device with ``QUERY`` in R2
+and zeros in R3 through R6. It returns the guest-visible interface in R3,
+a bitmap of submission modes in R4 and zero in R5. Interface 1 is CSS.
+Bit 0 advertises the mediated CSS command path. Individual commands still
+depend on the device class. The query describes the API the nucleus
+offers for that endpoint. Binding-specific queries report hardware
+identity and path information.
+
 **DEV-1.** ``device_bind(device, port, badge)`` attaches the device's
 interrupts and completions as Signals on a Port (SIG-1). A device has at most
 one binding per Port.
 
 **DEV-2.** A Device capability discovered at boot or hot-plug is delivered to
 the root task. Which driver gets it is a root-task decision.
+
+Select the backend from the endpoint named by the Device capability.
+CSS subchannels can run storage and tape, channel-to-channel networking,
+queued adapters and console devices at the same time. Native PCI
+functions and coupling links can have their own control paths. Each
+binding defines its endpoint identity, interrupt routes and fence scope.
+When multiple endpoints share a physical adapter or control unit, an
+operation with a wider reset scope must account for every affected
+endpoint before recovery can release their pins.
 
 DMA
 ---
@@ -36,6 +53,11 @@ changes and the Transfer rules below for device-side changes.
 
 **DEV-5.** W^X (MEM-7) applies to device-write bindings: a page with a
 device-write binding cannot also be executable.
+
+Admit the Device and Region authorities as one operation before exposing
+a DMA binding. Transfer admission checks both the submitter's authority
+and the DMA binding's authorities at the same revocation barrier.
+Accepted work retains its pin through completion or quarantine.
 
 Transfers
 ---------

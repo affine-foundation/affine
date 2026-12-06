@@ -17,4 +17,5 @@ pub mod scheduler;
 pub(super) mod signal;
 pub mod state;
 pub mod syscall;
+pub(crate) mod task;
 pub(crate) mod wake;

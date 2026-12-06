@@ -1,0 +1,13 @@
+[package]
+name = "affine-messages"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+affine-ipl = { git = "https://github.com/affine-foundation/affine-ipl", tag = "v0.3.9", default-features = false, features = ["protocol"] }
+affine-uf = { git = "https://github.com/affine-foundation/affine-uf", tag = "v0.3.1" }
+
+[build-dependencies]
+affine-msg-catalog = { path = "generator" }
+anyhow = "1.0"

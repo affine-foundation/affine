@@ -14,18 +14,18 @@ mod image;
 mod messages;
 mod record_ipc;
 mod signal;
-mod syscall;
+mod shared_task;
 mod workload;
 
 use workload::*;
 
-use affine_abi::{
+use affine_uf::{
     bootstrap::{MANIFEST_BYTES, Manifest},
     machine::{CpuSummary, CpuTopology, ExecutionFlags, INTERFACE_VERSION, MachineInfo},
     object::{CSpaceSize, Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        BUDGET_CONFIG, CAP_DUP, CAP_MINT, CAP_MOVE, CAP_REVOKE, CPU_SUMMARY, CPU_TOPOLOGY,
+        self,         BUDGET_CONFIG, CAP_DUP, CAP_MINT, CAP_MOVE, CAP_REVOKE, CPU_SUMMARY, CPU_TOPOLOGY,
         MACHINE_INFO, MACHINE_INFO_RESTART_LIMITS, MACHINE_INFO_WINDOW_LIMITS, OBJ_CLOSE, OBJ_CREATE, OBJ_INFO, POOL_USAGE,
         PORT_CALL, PORT_CALL_INFO, PORT_RECV, PORT_REPLY, PORT_REPLY_RECV, REGION_INFO,
         REGION_MERGE, REGION_SPLIT, REGION_ZERO, SIGNAL_ARM, SIGNAL_BIND, SIGNAL_CLEAR,
@@ -260,6 +260,7 @@ fn start_child(
     } else {
         configure_budget(budget, secondary.unwrap_or(cpu))?;
         check_unstarted_exit_info(funding, vacant)?;
+        check_configured_retirement(funding, vacant, space, budget, child_stack)?;
         const EXIT_CODE: u64 = 0x0123_4567_89AB_CDEF;
         for mode in [SPIN, EXIT] {
             let thread = launch_child(
@@ -303,7 +304,9 @@ fn start_child(
             CHILD_STACK + page - REGISTER_SAVE_AREA,
         )?;
         let port_scratch = vacant;
-        record_ipc::run(funding, &mut vacant, space, budget, child_stack, fault_page)?;
+        record_ipc::run(
+            funding, &mut vacant, space, budget, child_stack, fault_page, root_space, page,
+        )?;
         if art_windows {
             vacant = port_scratch;
             record_ipc::lend(
@@ -380,6 +383,9 @@ fn start_child(
             manifest_address,
             page,
         )?;
+        if let Some(peer) = secondary {
+            shared_task::run(funding, vacant, space, [cpu, peer], [fault_page, replacement], page)?;
+        }
     }
     syscall::call(SPACE_UNMAP, space, [CHILD_ENTRY, 0, 0, 0])?;
     syscall::call(SPACE_UNMAP, space, [CHILD_ENTRY + page, 0, 0, 0])?;
@@ -410,7 +416,7 @@ fn check_lineage_reclaim(funding: Handle, page: u64, first: u32) -> Result<(), S
     // A separate Pool capability gets its own lineage. The funding
     // capability can still query the account after that lineage closes.
     let [raw, ..] = syscall::call(
-        affine_abi::syscall::POOL_SPLIT,
+        affine_uf::syscall::POOL_SPLIT,
         funding,
         [
             page,
@@ -459,7 +465,7 @@ fn check_revocation(funding: Handle, page: u64, first: u32) -> Result<(), Status
         .map(|[raw, ..]| Handle::from_raw(raw))
     };
     let [raw, ..] = syscall::call(
-        affine_abi::syscall::POOL_SPLIT,
+        affine_uf::syscall::POOL_SPLIT,
         funding,
         [page, u64::from(first), u64::from(rights.bits()), 0],
     )?;
@@ -946,14 +952,14 @@ fn check_port_revocation(
         return Err(StatusCode::INTERNAL_FAILURE);
     }
     let [reply, ..] = syscall::call_registers(
-        affine_abi::syscall::REPLY_DETACH,
+        affine_uf::syscall::REPLY_DETACH,
         token,
         [take_slot(vacant)?, 0, 0, 0],
     )?;
     syscall::call(OBJ_CLOSE, Handle::from_raw(read), [0; 4])?;
     syscall::call(CAP_REVOKE, branch, [0; 4])?;
     if syscall::call(
-        affine_abi::syscall::REPLY_SEND,
+        affine_uf::syscall::REPLY_SEND,
         Handle::from_raw(reply),
         [0; 4],
     ) != Err(StatusCode::CALL_CANCELLED)
@@ -1253,6 +1259,37 @@ pub(crate) fn check_thread_exit(thread: Handle, expected: ThreadExit) -> Result<
             Err(error) => return Err(error),
         }
     }
+}
+
+fn check_configured_retirement(
+    funding: Handle,
+    vacant: u32,
+    space: Handle,
+    budget: Handle,
+    stack: u64,
+) -> Result<(), StatusCode> {
+    let before = syscall::call(POOL_USAGE, funding, [0; 4])?;
+    for kill in [true, false] {
+        let mut slots = vacant;
+        let thread = configure_child(funding, &mut slots, space, budget, stack, EXIT, None, 0)?;
+        if syscall::call(THREAD_REGS, thread, [0; 4])?
+            != [ThreadState::Configured as u64, CHILD_ENTRY, stack]
+        {
+            return Err(StatusCode::INTERNAL_FAILURE);
+        }
+        if kill {
+            syscall::call(THREAD_KILL, thread, [0; 4])?;
+            check_thread_exit(thread, ThreadExit::Killed)?;
+            if syscall::call(THREAD_START, thread, [0; 4]) != Err(StatusCode::PEER_CLOSED) {
+                return Err(StatusCode::INTERNAL_FAILURE);
+            }
+        }
+        syscall::call(OBJ_CLOSE, thread, [0; 4])?;
+        if syscall::call(POOL_USAGE, funding, [0; 4])? != before {
+            return Err(StatusCode::INTERNAL_FAILURE);
+        }
+    }
+    Ok(())
 }
 
 fn find_region(manifest: &Manifest<'_>, required: u64) -> Result<(Handle, u64), StatusCode> {

@@ -10,6 +10,8 @@
 
 #![no_std]
 
+mod abi;
+
 use core::fmt;
 
 /// One piece of a console template.

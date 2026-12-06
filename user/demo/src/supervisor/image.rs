@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{handle, slots::Slots};
-use affine_abi::{
+use affine_uf::{
     bootstrap::Manifest,
     object::{Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{REGION_INFO, REGION_LOAD, REGION_MERGE, REGION_SPLIT, REGION_ZERO, SPACE_MAP},
 };
-use affine_zx::syscall;
+use affine_uf::syscall;
 use elf::{ElfBytes, abi, endian::BigEndian, file::Class};
 
 const TERMINAL_IMAGE: &[u8] =

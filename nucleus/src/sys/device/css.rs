@@ -7,14 +7,13 @@ mod command;
 mod dma;
 mod engine;
 
-use super::{DeviceRef, Reply, Scope};
+use super::{DeviceRef, Reply, Scope, lifecycle::TransferState};
 use crate::{
     hal::zarch::css::{DmaBuffer, Input, Quarantined, QuarantinedConfiguration, Transfer},
     mm::lineage::{Lineage, LiveUse},
     sync::{KernelContext, QSpinLock},
-    sys::signal::SignalRef,
 };
-use affine_abi::device::{CssDeviceInfo, EckdExtent};
+use affine_uf::device::{CssDeviceInfo, EckdExtent};
 use command::DeviceClass;
 use core::num::NonZeroU64;
 
@@ -67,7 +66,7 @@ impl Device<'_, '_> {
     }
 
     pub(super) fn close(mut self, context: &mut KernelContext<'_>) {
-        if let Some(binding) = self.runtime.get_mut().signal.take() {
+        if let Some(binding) = self.runtime.get_mut().transfer.signal.take() {
             binding.signal.close(context);
         }
     }
@@ -75,30 +74,24 @@ impl Device<'_, '_> {
     pub(super) fn close_cspace(&self, context: &mut KernelContext<'_>, owner: NonZeroU64) {
         let (signal, dma, slot, listener, result) = self.runtime.with(context, |state, held| {
             let signal = if state
-                .signal
+                .transfer.signal
                 .as_ref()
                 .is_some_and(|binding| binding.owner == owner)
             {
-                state.signal.take()
+                state.transfer.signal.take()
             } else {
                 None
             };
-            let owns_request = state.request_owner == Some(owner);
-            let mut cancel = owns_request && state.result.is_none();
-            let result = if owns_request {
-                state.request_owner = None;
-                state.result.take()
-            } else {
-                None
-            };
+            let owns_request = state.transfer.owner() == Some(owner);
+            let mut cancel = owns_request && state.transfer.result.is_none();
+            let result = state.transfer.abandon(owner);
             let mut dma = None;
             if let Some(binding) = state
                 .dma
                 .as_mut()
                 .filter(|binding| binding.belongs_to(owner))
             {
-                if binding.in_use {
-                    binding.revoked = true;
+                if binding.revoke() {
                     cancel = true;
                 } else {
                     dma = state.take_dma(self, held);
@@ -132,14 +125,12 @@ impl Device<'_, '_> {
 
 #[derive(Default)]
 struct Runtime<'a, 'ipl> {
-    signal: Option<CompletionBinding<'a, 'ipl>>,
+    transfer: TransferState<'a, 'ipl, TransferResult<'a, 'ipl>>,
     class: DeviceClass,
     dma: Option<dma::Binding<'a, 'ipl>>,
     active: Option<Transfer<'a, 'ipl>>,
     authority: Lineage<'a, 'ipl>,
     stop: Option<Stop>,
-    result: Option<(u64, TransferResult<'a, 'ipl>)>,
-    request_owner: Option<NonZeroU64>,
     quarantine: Option<Quarantine<'a, 'ipl>>,
     listener: Option<ListenBinding<'a, 'ipl>>,
 }
@@ -178,11 +169,6 @@ impl ListenBinding<'_, '_> {
     }
 }
 
-struct CompletionBinding<'a, 'ipl> {
-    signal: SignalRef<'a, 'ipl>,
-    owner: NonZeroU64,
-}
-
 enum Quarantine<'a, 'ipl> {
     Configuration(QuarantinedConfiguration),
     Transfer {
@@ -192,6 +178,20 @@ enum Quarantine<'a, 'ipl> {
 }
 
 impl<'a, 'ipl> Runtime<'a, 'ipl> {
+    fn check_dma_admission(&self) -> Result<(), affine_uf::status::StatusCode> {
+        use affine_uf::status::StatusCode;
+        if self.quarantine.is_some() {
+            return Err(StatusCode::NOT_QUIESCENT);
+        }
+        if !self.class.supports_dma() {
+            return Err(StatusCode::UNSUPPORTED);
+        }
+        if self.dma.is_some() || self.active.is_some() {
+            return Err(StatusCode::BUSY);
+        }
+        Ok(())
+    }
+
     fn cancel_request(&mut self, stop: Stop) -> Option<usize> {
         if self.stop >= Some(stop) {
             return None;
@@ -217,9 +217,7 @@ impl<'a, 'ipl> Runtime<'a, 'ipl> {
         quarantine: bool,
     ) -> Option<dma::Binding<'a, 'ipl>> {
         let binding = self.dma.as_mut()?;
-        let uncertain = binding.in_use && quarantine;
-        binding.in_use = false;
-        if uncertain || binding.revoked {
+        if binding.finish(quarantine) {
             self.take_dma(device, context)
         } else {
             None

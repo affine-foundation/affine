@@ -5,12 +5,12 @@
 
 mod supervisor;
 
-use affine_abi::{
+use affine_uf::{
     bootstrap::{MANIFEST_BYTES, Manifest},
     object::Handle,
     status::StatusCode,
 };
-use affine_zx::syscall;
+use affine_uf::syscall;
 use core::panic::PanicInfo;
 
 #[unsafe(no_mangle)]

@@ -73,10 +73,32 @@ impl<T, const RANK: u8> QSpinLock<T, RANK> {
             // The context pins execution to this CPU. With IRQs masked, its
             // queue node is exclusively available until acquisition detaches it.
             self.acquire(cpu.logical_id, wait);
-            let _release = Release(self);
-            let value = unsafe { &mut *self.value.get() };
-            context.with_rank(|held| operation(value, held))
+            self.with_acquired(context, operation)
         })
+    }
+
+    pub fn try_with<const HELD: u8, R>(
+        &self,
+        context: &mut KernelContext<'_, HELD>,
+        operation: impl for<'scope> FnOnce(&'scope mut T, &mut KernelContext<'scope, RANK>) -> R,
+    ) -> Option<R> {
+        const {
+            assert!(RANK > HELD, "LOCK RANK MUST INCREASE");
+        }
+        irq::with_disabled(|| {
+            self.try_acquire(context.cpu().logical_id.get())
+                .then(|| self.with_acquired(context, operation))
+        })
+    }
+
+    fn with_acquired<const HELD: u8, R>(
+        &self,
+        context: &mut KernelContext<'_, HELD>,
+        operation: impl for<'scope> FnOnce(&'scope mut T, &mut KernelContext<'scope, RANK>) -> R,
+    ) -> R {
+        let _release = Release(self);
+        let value = unsafe { &mut *self.value.get() };
+        context.with_rank(|held| operation(value, held))
     }
 
     pub fn get_mut(&mut self) -> &mut T {
@@ -87,11 +109,6 @@ impl<T, const RANK: u8> QSpinLock<T, RANK> {
     pub fn pending_and_queued(&self) -> bool {
         let word = self.word.load(Ordering::Relaxed);
         word & PENDING != 0 && word >> TAIL_SHIFT != 0
-    }
-
-    #[cfg(feature = "ipl-tests")]
-    pub fn has_waiter(&self) -> bool {
-        self.word.load(Ordering::Relaxed) & !OWNER_MASK != 0
     }
 
     #[cfg(feature = "ipl-tests")]

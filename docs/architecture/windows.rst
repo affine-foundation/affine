@@ -21,7 +21,7 @@ Definitions
    The page-granular sub-range of a Region, with rights, that a slot exposes.
 
 *Accessor*
-   A routine in the user library (libzx) that performs one bounded access
+   A routine in the user library (``affine-uf``) that performs one bounded access
    through a slot. Accessors are the only supported way to use a window.
 
 Requirements
@@ -43,10 +43,10 @@ sharing uses a copy.
 
 **WIN-4. Accessors are bounded.** An accessor takes a byte offset and length
 relative to the view and MUST fail with ``invalid_address`` if the range leaves
-the view. Byte-exact bounds are enforced by libzx, not by the kernel
+the view. Byte-exact bounds are enforced by ``affine-uf``, not by the kernel
 (see WIN-3).
 
-**WIN-5. No pointers.** The kernel and libzx MUST NOT hand out a pointer that
+**WIN-5. No pointers.** The kernel and ``affine-uf`` MUST NOT hand out a pointer that
 can be dereferenced with ordinary loads and stores to window contents.
 Accessors are copy-shaped: ``read``, ``write``, ``compare``, ``zero`` and
 ``copy`` between two windows or between a window and ordinary memory.
@@ -96,13 +96,13 @@ Operations
    * - ``window_info``
      - Return the Region incarnation, offset and length. On z/Architecture,
        setting R3 to 1 returns the ALET, length and access rights in R3
-       through R5. The libzx lend accessor validates its descriptor against
+       through R5. The ``affine-uf`` lend accessor validates its descriptor against
        this query before issuing hardware window accesses.
 
 Accessor library
 ----------------
 
-libzx exports, for each slot, a handle type that owns the slot and unbinds on
+``affine-uf`` exports, for each slot, a handle type that owns the slot and unbinds on
 drop. The accessors are:
 
 .. code-block:: rust

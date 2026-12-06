@@ -4,7 +4,7 @@
 use super::{
     FAULT_CLOSE_ORDERS, FaultCloseOrder, Publication, Step, TASK_CLOSE, TASK_PUBLICATION, Thread,
 };
-use affine_abi::{object::Handle, status::StatusCode, task::TaskState};
+use affine_uf::{object::Handle, status::StatusCode, task::TaskState};
 use std::collections::{BTreeSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

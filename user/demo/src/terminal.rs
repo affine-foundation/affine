@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use affine_abi::{
-    device::{
-        CSS_3270_ERASE_WRITE, CSS_3270_READ_MODIFIED, CSS_SENSE_ID, DEVICE_ATTENTION,
-        DEVICE_COMPLETE,
-    },
+use affine_uf::{
+    device::{CSS_3270_ERASE_WRITE, CSS_3270_READ_MODIFIED, CSS_SENSE_ID},
     object::Handle,
     status::StatusCode,
-    syscall::{
-        DEVICE_BIND, DEVICE_EVENTS, DEVICE_LISTEN, PORT_RECV, SIGNAL_LABEL, THREAD_YIELD,
-        TRANSFER_QUERY,
-    },
+    syscall::{DEVICE_BIND, DEVICE_EVENTS, DEVICE_LISTEN, THREAD_YIELD, TRANSFER_QUERY},
 };
-use affine_zx::{css, syscall};
+use affine_uf::{css, syscall};
 
 use affine_demo::control::{NULL, now};
 const BADGE: u64 = 1;
@@ -105,13 +99,6 @@ impl Terminal {
     }
 
     fn receive(&self, deadline: u64) -> Result<(), StatusCode> {
-        match syscall::call_registers(PORT_RECV, self.port.raw(), [0, 0, 0, deadline])? {
-            [SIGNAL_LABEL, BADGE, bits, 0]
-                if bits != 0 && bits & !(DEVICE_COMPLETE | DEVICE_ATTENTION) == 0 =>
-            {
-                Ok(())
-            }
-            _ => Err(StatusCode::INTERNAL_FAILURE),
-        }
+        css::wait_signal(self.port, BADGE, deadline).map(|_| ())
     }
 }

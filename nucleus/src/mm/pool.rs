@@ -17,7 +17,7 @@ use crate::{
         signal::{PendingSignal, PoolSource, PublishedSignal},
     },
 };
-use affine_abi::{address::PhysAddr, status::StatusCode};
+use affine_uf::{address::PhysAddr, status::StatusCode};
 use affine_messages::{Diagnostic, Record, ids};
 use core::{iter, num::NonZeroUsize};
 use intrusive_collections::{
