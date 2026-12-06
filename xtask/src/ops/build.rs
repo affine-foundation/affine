@@ -1,8 +1,6 @@
 use crate::cli::{BuildArgs, BuildTarget};
-use crate::cmake::generate_zxfl_cmake;
 use crate::config::UserConfig;
 use crate::paths::Paths;
-use crate::tools::run_checked;
 use anyhow::{Context, Result, bail, ensure};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,8 +32,8 @@ pub fn run(paths: &Paths, args: &BuildArgs) -> Result<BuildOutputs> {
     if matches!(args.only, BuildTarget::All | BuildTarget::Nucleus) {
         out.nucleus_bin = Some(build_nucleus(paths, cfg.nucleus.release)?);
     }
-    if matches!(args.only, BuildTarget::All | BuildTarget::Zxfl) {
-        let (l0, l1) = build_zxfl(paths, &cfg, args.reconfigure)?;
+    if matches!(args.only, BuildTarget::All | BuildTarget::Ipl) {
+        let (l0, l1) = build_ipl(paths, &cfg)?;
         out.loader00 = Some(l0);
         out.loader01 = Some(l1);
     }
@@ -205,7 +203,9 @@ pub(super) fn build_rust_binary(
     }
 
     if name == "affine"
-        && !environment.iter().any(|(name, _)| *name == "AFFINE_ROOT_PUBLIC_KEY")
+        && !environment
+            .iter()
+            .any(|(name, _)| *name == "AFFINE_ROOT_PUBLIC_KEY")
         && let Some(path) = std::env::var_os("AFFINE_ROOT_PUBLIC_KEY")
     {
         let path = PathBuf::from(path);
@@ -240,10 +240,8 @@ pub(super) fn build_rust_binary(
                 .and_then(|k| k.as_array())
                 .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("bin")));
 
-        if is_binary {
-            if let Some(exe) = val.get("executable").and_then(|e| e.as_str()) {
-                artifact = Some(PathBuf::from(exe));
-            }
+        if is_binary && let Some(exe) = val.get("executable").and_then(|e| e.as_str()) {
+            artifact = Some(PathBuf::from(exe));
         }
     }
 
@@ -253,70 +251,19 @@ pub(super) fn build_rust_binary(
     artifact.with_context(|| format!("could not determine cargo output path for {name}"))
 }
 
-pub fn build_zxfl(
-    paths: &Paths,
-    cfg: &UserConfig,
-    force_reconfigure: bool,
-) -> Result<(PathBuf, PathBuf)> {
-    if !paths.zxfl_src_dir.join("CMakeLists.txt").exists() {
-        bail!(
-            "ZXFL not found at {} (run `cargo xtask bootstrap` first)",
-            paths.zxfl_src_dir.display()
-        );
-    }
-
-    let generated = generate_zxfl_cmake(cfg, &paths.zxfl_build_dir)?;
-    let cmake_cache = paths.zxfl_build_dir.join("CMakeCache.txt");
-
-    if force_reconfigure || generated.changed || !cmake_cache.exists() {
-        let mut cmd = Command::new("cmake");
-        cmd.arg("-S")
-            .arg(&paths.zxfl_src_dir)
-            .arg("-B")
-            .arg(&paths.zxfl_build_dir)
-            .arg(format!(
-                "-DZX_TOOLCHAIN_FILE={}",
-                generated.toolchain_file.display()
-            ))
-            .arg(format!(
-                "-DZX_CONFIG_FILE={}",
-                generated.config_file.display()
-            ))
-            .arg("-G")
-            .arg(&cfg.toolchain.generator);
-        run_checked(&mut cmd, "cmake configure zxfl")?;
-    }
-
-    let mut build_cmd = Command::new("cmake");
-    build_cmd
-        .arg("--build")
-        .arg(&paths.zxfl_build_dir)
-        .arg("--parallel");
-    run_checked(&mut build_cmd, "cmake build zxfl")?;
-
-    let l0 = find_artifact(&paths.zxfl_build_dir, "core.zxfoundationloader00.sys")?;
-    let l1 = find_artifact(&paths.zxfl_build_dir, "core.zxfoundationloader01.sys")?;
-    Ok((l0, l1))
+pub fn build_ipl(paths: &Paths, _cfg: &UserConfig) -> Result<(PathBuf, PathBuf)> {
+    let out = paths.ipl_build_dir.clone();
+    affine_ipl::host::build(None, &out)?;
+    loader_artifacts(paths)
 }
 
-pub fn find_artifact(root: &Path, filename: &str) -> Result<PathBuf> {
-    let direct = root.join(filename);
-    if direct.is_file() {
-        return Ok(direct);
-    }
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let p = entry?.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.file_name().and_then(|n| n.to_str()) == Some(filename) {
-                return Ok(p);
-            }
-        }
-    }
-    bail!(
-        "expected artifact `{filename}` not found under {}",
-        root.display()
-    )
+pub fn loader_artifacts(paths: &Paths) -> Result<(PathBuf, PathBuf)> {
+    let first = paths.ipl_build_dir.join(affine_ipl::host::STAGE1_FILE);
+    let second = paths.ipl_build_dir.join(affine_ipl::host::STAGE2_FILE);
+    ensure!(
+        first.is_file() && second.is_file(),
+        "IPL stages are missing under {}",
+        paths.ipl_build_dir.display()
+    );
+    Ok((first, second))
 }

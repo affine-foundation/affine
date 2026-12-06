@@ -6,29 +6,76 @@ Workspace
 
 .. code-block:: text
 
+   affine-ipl/
+     guest/              Rust IPL stages and linker scripts
+     src/                IPL handoff and loader image formats
+     xtask/              build and inspect IPL media
+   affine-uf/
+     src/                shared interface types and native userspace operations
    affine/
      nucleus/            kernel binary (no_std, no_main)
        src/sys/          objects, capabilities, scheduling, IPC and device mediation
        src/mm/           memory ownership, allocation and mappings
        src/hal/zarch/    z/Architecture entry, interrupts and instruction wrappers
        tests/ipl/        privileged tests run by the separate IPL test image
-     abi/                ABI types, compile-time layout assertions
-     deps/affine-tools/  checkout containing the ZXFL loader
-     user/libzx/         user library: handles, accessors, message helpers
+       messages/         nucleus diagnostic catalog and generator
      user/init/          Rust root task and service programs
      user/demo/          TN3270 demonstration workload
+     tests/              shared conformance model and benchmark inputs
      xtask/              cargo xtask commands
      docs/architecture/  this documentation
 
-Target is ``s390x-unknown-none-softfloat``. Kernel code never touches
-floating-point or vector registers.
+The SDK lives in the separate affine-uf repository. Kernel, host tooling
+and userspace manifests select the same tagged Git release. The shared
+interface types compile on host and guest targets. Native applications
+enable the ``userspace`` feature for s390x syscall invocation and window
+access. Each consuming project selects its own target. The nucleus catalog
+crate maps shared validation errors to diagnostics.
+
+The nucleus imports the IPL handoff from the tagged ``affine-ipl`` crate.
+The host stage builder from that repository builds the stage pair. Affine's
+test xtask assembles the disposable Hercules CKD volume from those stages, the
+nucleus, and modules. Affine owns its Hercules profile and constructs any
+signed root envelope. Guest linking uses Rust's bundled assembler and linker.
+
+The nucleus and native userspace target is ``s390x-unknown-none-softfloat``.
+Kernel code never touches floating-point or vector registers.
+
+Build and IPL
+-------------
+
+Run these commands from an Affine checkout with Hercules and its DASD
+utilities on PATH.
+
+.. code-block:: sh
+
+   cargo xtask build --release
+   cargo xtask package --release
+   cargo xtask run
+
+Affine fetches the tagged ``affine-ipl`` host library through Cargo. It builds
+the Rust stages into ``xtask/.cache/ipl/`` and prepares
+``xtask/.cache/dist/sysres.cckd`` with the installed Hercules DASD utility.
+No ``affine-ipl`` executable, CMake checkout, or ``affine-tools`` directory is
+required. ``cargo xtask build --only nucleus`` builds the kernel ELF by itself.
+``cargo xtask test --cpus 4`` checks the IPL path and boots a separate image
+with the Rust root workload.
 
 Reference model design
 ----------------------
 
 The rules below specify the intended portable core and reference hardware
-model. That host-testable split and conformance suite remain open. The tree
-above is the current implementation layout.
+model. The Task model is the first host-side conformance slice. Its
+publication and close sequences also run against the nucleus through the
+userspace regression image. The tree above is the current implementation
+layout.
+
+Run the host model with
+``cargo test --manifest-path tests/conformance/Cargo.toml``. Run the
+corresponding target regressions with ``cargo xtask test --cpus 4`` and
+``cargo xtask test --cpus 256``. The host model explores the ordering of
+remote start notification, Task close and retirement. CSS stress
+independently exercises Task close with outstanding DMA.
 
 **CON-1.** ``core`` contains objects, capabilities, revocation, Port, Signal,
 scheduling decisions and invalidation *bookkeeping*. It does not contain

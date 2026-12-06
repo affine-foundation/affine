@@ -1,5 +1,4 @@
 mod cli;
-mod cmake;
 mod config;
 mod ops;
 mod paths;

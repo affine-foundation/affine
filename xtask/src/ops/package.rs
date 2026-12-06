@@ -2,21 +2,16 @@ use crate::cli::{BuildArgs, BuildTarget, PackageArgs};
 use crate::config::UserConfig;
 use crate::ops::build;
 use crate::paths::Paths;
-use crate::tools::{find_in_path, run_checked};
-use affine_abi::bootstrap::{ROOT_SIGNATURE_BYTES, SIGNED_ROOT_MAGIC};
-use anyhow::{Context, Result, bail, ensure};
+use affine_uf::bootstrap::{ROOT_SIGNATURE_BYTES, SIGNED_ROOT_MAGIC};
+use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::Path,
-    process::Command,
 };
 
 const ROOT_DATASET: &str = "ZXF.INIT";
 const ROOT_FILE: &str = "zxf.init";
-const ZXFL_CMDLINE_BYTES: usize = 511;
-const DASD_BLOCK_BYTES: u64 = 4096;
-const DASD_BLOCKS_PER_TRACK: u64 = 12;
 
 pub(super) struct RootFiles<'a> {
     pub image: &'a Path,
@@ -44,8 +39,7 @@ pub(super) fn run_with_profile(
     cfg.validate()?;
 
     let (nucleus_bin, l0, l1) = if args.no_build {
-        let l0 = build::find_artifact(&paths.zxfl_build_dir, "core.zxfoundationloader00.sys")?;
-        let l1 = build::find_artifact(&paths.zxfl_build_dir, "core.zxfoundationloader01.sys")?;
+        let (l0, l1) = build::loader_artifacts(paths)?;
         let bin = build::build_nucleus(paths, cfg.nucleus.release)?;
         (bin, l0, l1)
     } else {
@@ -54,7 +48,6 @@ pub(super) fn run_with_profile(
             &BuildArgs {
                 only: BuildTarget::All,
                 release: cfg.nucleus.release,
-                reconfigure: false,
                 overrides: args.overrides.clone(),
             },
         )?;
@@ -86,8 +79,9 @@ pub(super) fn run_with_profile(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn stage(
-    paths: &Paths,
+    _paths: &Paths,
     cfg: &UserConfig,
     dist_dir: &std::path::Path,
     nucleus_bin: &std::path::Path,
@@ -105,74 +99,46 @@ pub(super) fn stage(
         .to_string();
 
     // 1. Copy binaries into dist/
-    std::fs::copy(l0, dist_dir.join("core.zxfoundationloader00.sys"))?;
-    std::fs::copy(l1, dist_dir.join("core.zxfoundationloader01.sys"))?;
-    std::fs::copy(nucleus_bin, dist_dir.join(&nucleus_name))?;
+    let deck = dist_dir.join("core.zxfoundationloader00.sys");
+    let stage2 = dist_dir.join("core.zxfoundationloader01.sys");
+    let nucleus = dist_dir.join(&nucleus_name);
+    for (source, destination) in [
+        (l0, deck.as_path()),
+        (l1, stage2.as_path()),
+        (nucleus_bin, nucleus.as_path()),
+    ] {
+        if destination.exists() && source.canonicalize()? == destination.canonicalize()? {
+            continue;
+        }
+        fs::copy(source, destination)?;
+    }
 
     // 2. Stage the emulator configuration and ZXFL parmfile.
     std::fs::write(dist_dir.join("hercules.cnf"), hercules_config)?;
-    let root_tracks = if let Some(root) = root {
-        fs::write(dist_dir.join("affine.parm"), with_root_module(parmfile)?)?;
-        let size = stage_root(root, &dist_dir.join(ROOT_FILE))?;
-        // Allow a separate record for the end-of-file marker.
-        Some((size.div_ceil(DASD_BLOCK_BYTES) + 1).div_ceil(DASD_BLOCKS_PER_TRACK))
-    } else {
-        fs::write(dist_dir.join("affine.parm"), parmfile)
-            .context("failed to stage the ZXFL parmfile")?;
-        None
-    };
-
-    // 3. Render sysres.conf into dist/
-    let src_sysres = paths.scripts_dir.join("sysres.conf");
-    let sysres_raw = std::fs::read_to_string(&src_sysres)
-        .with_context(|| format!("failed to read {}", src_sysres.display()))?;
-    let mut sysres_rendered = sysres_raw.replace("${AFFINE_IMAGE_NAME}", &nucleus_name);
-    if let Some(tracks) = root_tracks {
-        // A one-byte logical record keeps the last block's exact length.
-        sysres_rendered.push_str(&format!(
-            "\n{ROOT_DATASET} SEQ {ROOT_FILE} TRK {tracks} 0 0 PS FB 1 {DASD_BLOCK_BYTES} 0\n"
-        ));
+    fs::write(dist_dir.join("affine.parm"), parmfile)?;
+    let root_file = dist_dir.join(ROOT_FILE);
+    if let Some(root) = &root {
+        stage_root(root, &root_file)?;
     }
-    std::fs::write(dist_dir.join("sysres.conf"), sysres_rendered)?;
-
-    // 4. Run dasdload inside dist/
-    if find_in_path(&cfg.dasd.dasdload_path).is_none() {
-        bail!("dasdload executable `{}` not found", cfg.dasd.dasdload_path);
-    }
-
-    let output_image = dist_dir.join(&cfg.dasd.image_name);
-    if output_image.exists() {
-        std::fs::remove_file(&output_image)
-            .with_context(|| format!("failed to remove existing {}", output_image.display()))?;
-    }
-
-    let mut cmd = Command::new(&cfg.dasd.dasdload_path);
-    cmd.current_dir(dist_dir);
-    match cfg.dasd.compression.as_str() {
-        "none" => {
-            cmd.arg("-0");
-        }
-        "z" => {
-            cmd.arg("-z");
-        }
-        "bz2" => {
-            cmd.arg("-bz2");
-        }
-        _ => {}
-    }
-    if cfg.dasd.lfs {
-        cmd.arg("-lfs");
-    }
-    cmd.arg("sysres.conf")
-        .arg(&cfg.dasd.image_name)
-        .arg(cfg.dasd.msg_level.to_string());
-
-    run_checked(&mut cmd, "dasdload")?;
-    eprintln!("Packaged {} in {}", cfg.dasd.image_name, dist_dir.display());
-    Ok(())
+    let modules = root
+        .as_ref()
+        .map(|_| vec![(ROOT_DATASET.to_string(), root_file.clone())])
+        .unwrap_or_default();
+    crate::ops::test::media::package_files(
+        &deck,
+        &stage2,
+        &nucleus,
+        &dist_dir.join("affine.parm"),
+        &modules,
+        &dist_dir.join(&cfg.dasd.image_name),
+        &cfg.dasd.dasdload()?,
+        &cfg.dasd.compression,
+        cfg.dasd.lfs,
+        cfg.dasd.msg_level,
+    )
 }
 
-fn stage_root(root: RootFiles<'_>, destination: &Path) -> Result<u64> {
+fn stage_root(root: &RootFiles<'_>, destination: &Path) -> Result<()> {
     let mut image = File::open(root.image)
         .with_context(|| format!("open root ELF {}", root.image.display()))?;
     let size = image.metadata()?.len();
@@ -218,36 +184,5 @@ fn stage_root(root: RootFiles<'_>, destination: &Path) -> Result<u64> {
     output
         .persist(destination)
         .with_context(|| format!("stage {}", destination.display()))?;
-    Ok(copied + prefix_bytes)
-}
-
-fn with_root_module(parmfile: &str) -> Result<String> {
-    let (first_line, remainder) = parmfile.split_once('\n').unwrap_or((parmfile, ""));
-    let first_line = first_line.strip_suffix('\r').unwrap_or(first_line);
-    if first_line.contains(['\0', '\r']) {
-        bail!("affine.parm first line contains an embedded ZXFL terminator");
-    }
-    let first_line = first_line.trim_end_matches([' ', '\t']);
-    let staged = first_line
-        .split([' ', '\t'])
-        .filter_map(|arg| arg.strip_prefix("sysmodule="))
-        .flat_map(|list| list.split(','))
-        .filter(|name| *name == ROOT_DATASET)
-        .count();
-    let mut first = first_line.to_owned();
-    match staged {
-        0 => {
-            if !first.is_empty() {
-                first.push(' ');
-            }
-            first.push_str("sysmodule=");
-            first.push_str(ROOT_DATASET);
-        }
-        1 => {}
-        _ => bail!("affine.parm lists {ROOT_DATASET} more than once"),
-    }
-    if first.len() > ZXFL_CMDLINE_BYTES {
-        bail!("affine.parm first line exceeds the ZXFL {ZXFL_CMDLINE_BYTES}-byte limit");
-    }
-    Ok(format!("{first}\n{remainder}"))
+    Ok(())
 }

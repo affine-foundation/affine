@@ -1,4 +1,6 @@
 mod css;
+mod ctc;
+pub(crate) mod media;
 mod root;
 
 use crate::{
@@ -27,7 +29,7 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
     paths.ensure_cache_dirs()?;
     let cfg = UserConfig::load_or_default(&paths.config_file)?;
     cfg.validate()?;
-    let (l0, l1) = build::build_zxfl(paths, &cfg, false)?;
+    let (l0, l1) = build::build_ipl(paths, &cfg)?;
     let test_dir = paths
         .cache_dir
         .join("ipl-tests")
@@ -115,12 +117,20 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
         }),
     )?;
     stage_dasd_fixture(&cfg, &test_dir, true)?;
+    let mut ctc = ctc::Pair::stage(&test_dir)?;
     let mut stress = args.css_stress.then(css::Stress::default);
     run_ipl(&cfg, &test_dir, timeout, |console, input| {
+        ctc.advance(console, input)?;
         if let Some(stress) = &mut stress {
             stress.advance(console, input)?;
         }
         let passed = userspace_passed(console, args.cpus)?;
+        if passed {
+            ensure!(
+                console.lines().any(|line| line.ends_with(ctc::VERIFIED)),
+                "missing CTC coexistence result"
+            );
+        }
         if passed && let Some(stress) = &stress {
             stress.verify(console)?;
         }
@@ -150,13 +160,18 @@ pub(super) fn stage_dasd_at(
     if fixture.exists() {
         fs::remove_file(&fixture)?;
     }
-    let dasdload =
-        find_in_path(&cfg.dasd.dasdload_path).context("locate the configured dasdload")?;
-    let sibling = dasdload.with_file_name("dasdinit64");
-    let dasdinit = if sibling.is_file() {
-        sibling
+    let dasdinit = if let Some(tool) = &cfg.tools.dasdinit {
+        find_in_path(tool).with_context(|| format!("locate dasdinit executable {tool}"))?
     } else {
-        find_in_path("dasdinit64").context("locate dasdinit64 for the CSS fixture")?
+        let dasdload = cfg.dasd.dasdload()?;
+        let sibling = dasdload.with_file_name("dasdinit64");
+        if sibling.is_file() {
+            sibling
+        } else {
+            find_in_path("dasdinit64")
+                .or_else(|| find_in_path("dasdinit"))
+                .context("locate dasdinit for the CSS fixture")?
+        }
     };
     let mut create = Command::new(dasdinit);
     create
@@ -201,7 +216,7 @@ fn run_ipl_until(
 ) -> Result<()> {
     let log = test_dir.join("hercules.log");
     let output = File::create(&log)?;
-    let mut child = Command::new(&cfg.dasd.hercules_path)
+    let mut child = Command::new(cfg.dasd.hercules()?)
         .args(["-n", "-f", "hercules.cnf"])
         .current_dir(test_dir)
         // EOF can shut down Hercules before the IPL CPU starts.
@@ -211,12 +226,19 @@ fn run_ipl_until(
         .spawn()
         .context("start Hercules for IPL tests")?;
     let mut input = child.stdin.take().context("open Hercules command pipe")?;
-    let result = wait_for_result(&mut child, &mut input, &log, timeout, expected_abend, passed);
+    let result = wait_for_result(
+        &mut child,
+        &mut input,
+        &log,
+        timeout,
+        expected_abend,
+        passed,
+    );
     if child.try_wait()?.is_none() {
-        if let Err(error) = child.kill() {
-            if child.try_wait()?.is_none() {
-                return Err(error).context("stop Hercules after IPL tests");
-            }
+        if let Err(error) = child.kill()
+            && child.try_wait()?.is_none()
+        {
+            return Err(error).context("stop Hercules after IPL tests");
         }
         child.wait().context("reap Hercules after IPL tests")?;
     }
@@ -260,15 +282,21 @@ fn userspace_passed(console: &str, cpus: u16) -> Result<bool> {
     };
     ensure!(status == 0, "root task exited with {status:#x}");
     ensure!(
-        console.lines().any(|line| line.ends_with("/ROOT TASK CSS CONSOLE WRITE")),
+        console
+            .lines()
+            .any(|line| line.ends_with("/ROOT TASK CSS CONSOLE WRITE")),
         "Hercules did not receive the root task CSS console record",
     );
     ensure!(
-        console.lines().any(|line| line.ends_with("/ROOT TASK DASD SERVICE VERIFIED")),
+        console
+            .lines()
+            .any(|line| line.ends_with("/ROOT TASK DASD SERVICE VERIFIED")),
         "the isolated DASD client did not verify its read",
     );
     ensure!(
-        console.lines().any(|line| line.ends_with("/ROOT TASK DASD IDLE DMA RELEASE VERIFIED")),
+        console
+            .lines()
+            .any(|line| line.ends_with("/ROOT TASK DASD IDLE DMA RELEASE VERIFIED")),
         "driver teardown did not release its idle DMA binding",
     );
     require_high_dma(console)?;
@@ -342,13 +370,17 @@ fn wait_for_result(
         let complete = console
             .rsplit_once('\n')
             .map_or("", |(complete, _)| complete);
-        ensure!(!complete.contains("program interrupt loop"), "program interrupt loop during IPL");
+        ensure!(
+            !complete.contains("program interrupt loop"),
+            "program interrupt loop during IPL"
+        );
         if complete.contains("AFNSYFE001X") {
             ensure!(
                 expected_abend.is_some_and(|diagnostic| {
                     complete.lines().any(|line| {
-                        line.split_once(" C000 ")
-                            .is_some_and(|(_, record)| record.split_ascii_whitespace().next() == Some(diagnostic))
+                        line.split_once(" C000 ").is_some_and(|(_, record)| {
+                            record.split_ascii_whitespace().next() == Some(diagnostic)
+                        })
                     })
                 }),
                 "nucleus failed during IPL",

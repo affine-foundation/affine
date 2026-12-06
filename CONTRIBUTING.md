@@ -23,8 +23,11 @@ area you changed.
 | Change | Local check |
 | --- | --- |
 | Architecture documentation | `cargo xtask doc --component architecture` (requires Sphinx) |
-| ABI or generated message catalog | `cargo test --manifest-path abi/Cargo.toml` and `cargo xtask msg check` |
-| Kernel or userspace behavior | `cargo xtask bootstrap`, then `cargo xtask test --cpus 4` on a host with the cross toolchain and Hercules tools |
+| IPL handoff and media | Run `cargo test --locked --workspace --all-features` in [affine-ipl](https://github.com/assembler-0/affine-ipl) and exercise the packaged image on Hercules |
+| ABI | Run `cargo test --locked` in the [affine-uf repository](https://github.com/assembler-0/affine-uf) |
+| Message catalog | `cargo xtask msg check` |
+| Reference model | `cargo test --manifest-path tests/conformance/Cargo.toml` |
+| Kernel or userspace behavior | `cargo xtask build --release`, then `cargo xtask test --cpus 4` with Hercules and its DASD utilities on PATH |
 
 ## Licensing
 

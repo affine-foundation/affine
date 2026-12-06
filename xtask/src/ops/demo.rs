@@ -164,7 +164,7 @@ fn verify_exhibit(
     let version = client.wait_screen("AFFINE DEMO VERSION")?;
     ensure!(
         version.contains("PACKAGED KERNEL")
-            && metric(&version, "LIVE KERNEL ABI")? == affine_abi::machine::INTERFACE_VERSION
+            && metric(&version, "LIVE KERNEL ABI")? == affine_uf::machine::INTERFACE_VERSION
     );
     client.command("read label extra")?;
     client.wait_screen("COMMAND NOT RECOGNIZED")?;

@@ -18,7 +18,7 @@ pub fn run(paths: &Paths, args: &CleanArgs) -> Result<()> {
             std::fs::remove_dir_all(&paths.cache_dir)?;
         }
     } else {
-        for dir in [&paths.zxfl_build_dir, &paths.dist_dir] {
+        for dir in [&paths.ipl_build_dir, &paths.dist_dir] {
             if dir.exists() {
                 std::fs::remove_dir_all(dir)?;
             }

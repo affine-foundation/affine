@@ -12,7 +12,7 @@ const CRW_PEER_IO_VERIFIED: &str = "/ROOT TASK CSS CRW PEER IO VERIFIED";
 const CRW_PIN_VERIFIED: &str = "/ROOT TASK CSS CRW PIN VERIFIED";
 const CRW_RESET_VERIFIED: &str = "/ROOT TASK CSS CRW RESET VERIFIED";
 const CRASH_READY: &str = "/ROOT TASK DASD DRIVER CRASH READY";
-const DRIVER_KILLED: &str = "/ROOT TASK DASD DRIVER KILLED";
+const DRIVER_TASK_CLOSED: &str = "/ROOT TASK DASD DRIVER TASK CLOSED";
 const DRIVER_REVOKED: &str = "/ROOT TASK DASD DRIVER GRANT REVOKED";
 const PIN_VERIFIED: &str = "/ROOT TASK DASD CRASH PIN VERIFIED";
 const RESTART_VERIFIED: &str = "/ROOT TASK DASD DRIVER RESTART VERIFIED";
@@ -75,7 +75,11 @@ impl Stress {
                     && read_started(read)
                 {
                     let (number, set) = report_address(read)?;
-                    writeln!(input, "mckinject crw{}\niodelay 0", report_chain(number, set))?;
+                    writeln!(
+                        input,
+                        "mckinject crw{}\niodelay 0",
+                        report_chain(number, set)
+                    )?;
                     *self = Self::ReportDelivered;
                 }
             }
@@ -87,10 +91,13 @@ impl Stress {
                 *self = Self::DriverDelaying;
             }
             Self::DriverDelaying
-                if console.split_once(DRIVER_KILLED).is_some_and(|(_, tail)| {
-                    tail.lines()
-                        .any(|line| line.contains("AFNHLIO005E") && line.contains(" OP 14 FAILED "))
-                }) =>
+                if console
+                    .split_once(DRIVER_TASK_CLOSED)
+                    .is_some_and(|(_, tail)| {
+                        tail.lines().any(|line| {
+                            line.contains("AFNHLIO005E") && line.contains(" OP 14 FAILED ")
+                        })
+                    }) =>
             {
                 writeln!(input, "iodelay 0")?;
                 *self = Self::DriverRestarting;
@@ -216,9 +223,15 @@ impl Stress {
         let (before_peer, after_peer) = during
             .split_once(CRW_PEER_IO_VERIFIED)
             .context("unrelated console I/O failed during CRW recovery")?;
-        let parameter = before_peer.lines().find_map(|line| {
-            line.split_once("0:0110 CHAN: ORB: IntP:")?.1.split_ascii_whitespace().next()
-        }).context("missing active CRW transfer")?;
+        let parameter = before_peer
+            .lines()
+            .find_map(|line| {
+                line.split_once("0:0110 CHAN: ORB: IntP:")?
+                    .1
+                    .split_ascii_whitespace()
+                    .next()
+            })
+            .context("missing active CRW transfer")?;
         let ending = |line: &str| {
             line.contains("I/O interrupt code ") && line.contains(&format!(" parm {parameter} "))
         };
@@ -231,7 +244,9 @@ impl Stress {
                 && fencing.contains(CLEAR_COMPLETE),
             "CRW quarantine, unrelated I/O, late status or fencing occurred out of order"
         );
-        println!("Channel reports drained in bounded batches. Unrelated I/O continued, and the affected DMA stayed pinned through late status until reset.");
+        println!(
+            "Channel reports drained in bounded batches. Unrelated I/O continued, and the affected DMA stayed pinned through late status until reset."
+        );
         println!("3390 cached 4096-byte reads, median batch mean over 576 operations per path");
         let mib_per_second = |ns: u64| 1_000_000_000_f64 / (256.0 * ns as f64);
         println!(
@@ -256,7 +271,7 @@ impl Stress {
             "A delayed DMA read survived a 600 ms Port wait. The short transfer entered quarantine after {elapsed_ms} ms."
         );
         println!(
-            "The isolated DASD client's call ended with SERVER_GONE. DMA stayed pinned until reset and a new driver completed the read."
+            "Closing the DASD Task retired the driver and its remote peer. The client got SERVER_GONE, and DMA stayed pinned until reset."
         );
         Ok(())
     }
@@ -266,8 +281,8 @@ impl Stress {
             .split_once(CRASH_READY)
             .context("missing DASD crash setup")?;
         let (running, crash) = crash
-            .split_once(DRIVER_KILLED)
-            .context("missing DASD driver kill")?;
+            .split_once(DRIVER_TASK_CLOSED)
+            .context("missing DASD Task close")?;
         let parameter = running
             .lines()
             .find_map(|line| {
@@ -276,7 +291,7 @@ impl Stress {
                     .split_ascii_whitespace()
                     .next()
             })
-            .context("no 3390 request before the driver was killed")?;
+            .context("no 3390 request before the driver Task closed")?;
         let parameter = format!(" parm {parameter} ");
         let ending = |line: &str| line.contains("I/O interrupt code ") && line.contains(&parameter);
         ensure!(
@@ -287,7 +302,7 @@ impl Stress {
                     |line| line.contains("0:0110 CHAN: idaw ") && line.contains(", len 0050=>")
                 )
                 && !running.lines().any(ending),
-            "the DASD driver was killed outside the delayed read"
+            "the DASD driver Task closed outside the delayed read"
         );
         let (retained, recovery) = crash
             .split_once(PIN_VERIFIED)

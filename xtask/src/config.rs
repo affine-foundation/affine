@@ -1,15 +1,23 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct UserConfig {
-    pub toolchain: ToolchainConfig,
-    pub zxfl: ZxflConfig,
     pub nucleus: NucleusConfig,
     pub dasd: DasdConfig,
     pub docs: DocsConfig,
+    pub tools: ToolPaths,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolPaths {
+    pub dasdinit: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,62 +34,10 @@ impl Default for DocsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ToolchainConfig {
-    pub family: String,    // clang | gcc | unknown
-    pub cc: String,        // clang | gcc | ...
-    pub cxx: String,       // clang++ | g++ | ...
-    pub version: String,   // e.g. "17"
-    pub prefix: String,    // e.g. "s390x-linux-gnu"
-    pub generator: String, // Ninja | Unix Makefiles
-}
-
-impl Default for ToolchainConfig {
-    fn default() -> Self {
-        Self {
-            family: "clang".into(),
-            cc: "clang".into(),
-            cxx: "clang++".into(),
-            version: String::new(),
-            prefix: String::new(),
-            generator: "Ninja".into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ZxflConfig {
-    pub opt: String,         // 0, 1, 2, 3, s, z
-    pub dsym: String,        // 0, 1, 2, 3
-    pub march: String,       // z13, z14, z15, z16 ...
-    pub dasd_serial: String, // 12-digit numeric serial
-    pub nocheck: bool,
-}
-
-impl Default for ZxflConfig {
-    fn default() -> Self {
-        Self {
-            opt: "2".into(),
-            dsym: "0".into(),
-            march: "z13".into(),
-            dasd_serial: "001842095440".into(),
-            nocheck: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct NucleusConfig {
     pub release: bool,
-}
-
-impl Default for NucleusConfig {
-    fn default() -> Self {
-        Self { release: false }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +64,23 @@ impl Default for DasdConfig {
     }
 }
 
+impl DasdConfig {
+    pub fn dasdload(&self) -> Result<PathBuf> {
+        crate::tools::find_in_path(&self.dasdload_path)
+            .or_else(|| {
+                (self.dasdload_path == "dasdload64")
+                    .then(|| crate::tools::find_in_path("dasdload"))
+                    .flatten()
+            })
+            .with_context(|| format!("locate dasdload executable {}", self.dasdload_path))
+    }
+
+    pub fn hercules(&self) -> Result<PathBuf> {
+        crate::tools::find_in_path(&self.hercules_path)
+            .with_context(|| format!("locate Hercules executable {}", self.hercules_path))
+    }
+}
+
 impl UserConfig {
     pub fn load_or_default(path: &Path) -> Result<Self> {
         if !path.exists() {
@@ -120,28 +93,36 @@ impl UserConfig {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         crate::paths::ensure_parent_dir(path)?;
-        let raw = toml::to_string_pretty(self)?;
-        std::fs::write(path, raw).with_context(|| format!("failed to write {}", path.display()))?;
+        let mut document = match std::fs::read_to_string(path) {
+            Ok(raw) => toml::from_str::<toml::Table>(&raw)
+                .with_context(|| format!("failed to parse {}", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
+        for (key, value) in toml::Table::try_from(self)? {
+            if let Some(existing) = document.get_mut(&key).and_then(toml::Value::as_table_mut)
+                && let Some(fields) = value.as_table()
+            {
+                existing.extend(fields.clone());
+            } else {
+                document.insert(key, value);
+            }
+        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut output = tempfile::NamedTempFile::new_in(parent)?;
+        output.write_all(toml::to_string_pretty(&document)?.as_bytes())?;
+        output
+            .persist(path)
+            .with_context(|| format!("failed to write {}", path.display()))?;
         Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !self.zxfl.nocheck {
-            if !["clang", "gcc", "unknown"].contains(&self.toolchain.family.as_str()) {
-                bail!("toolchain.family must be clang | gcc | unknown");
-            }
-            if !["0", "1", "2", "3", "s", "z"].contains(&self.zxfl.opt.as_str()) {
-                bail!("zxfl.opt must be 0 | 1 | 2 | 3 | s | z");
-            }
-            if !["0", "1", "2", "3"].contains(&self.zxfl.dsym.as_str()) {
-                bail!("zxfl.dsym must be 0 | 1 | 2 | 3");
-            }
-            if self.zxfl.dasd_serial.is_empty()
-                || !self.zxfl.dasd_serial.chars().all(|c| c.is_ascii_digit())
-            {
-                bail!("zxfl.dasd_serial must be numeric");
-            }
-        }
         if !["none", "z", "bz2"].contains(&self.dasd.compression.as_str()) {
             bail!("dasd.compression must be none | z | bz2");
         }
@@ -149,39 +130,5 @@ impl UserConfig {
             bail!("dasd.msg_level must be 0..=5");
         }
         Ok(())
-    }
-
-    pub fn resolved_compilers(&self) -> (String, String) {
-        let mut cc = self.toolchain.cc.clone();
-        let mut cxx = self.toolchain.cxx.clone();
-        if !self.toolchain.version.is_empty() {
-            cc = format!("{cc}-{}", self.toolchain.version);
-            cxx = format!("{cxx}-{}", self.toolchain.version);
-        }
-        if !self.toolchain.prefix.is_empty() {
-            cc = format!("{}-{cc}", self.toolchain.prefix);
-            cxx = format!("{}-{cxx}", self.toolchain.prefix);
-        }
-        (cc, cxx)
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct DepsManifest {
-    pub affine_tools: AffineToolsDep,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct AffineToolsDep {
-    pub url: String,
-    pub branch: Option<String>,
-    pub rev: Option<String>,
-}
-
-impl DepsManifest {
-    pub fn load(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
     }
 }

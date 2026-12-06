@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 const UNKNOWN_ID: &str = "-----------";
 
 pub fn run(paths: &Paths, command: MsgCommand) -> Result<()> {
-    let catalog_path = paths.repo_root.join("messages/catalog");
+    let catalog_path = paths.nucleus_dir.join("messages/catalog");
     let load = || Catalog::load(&catalog_path);
 
     match command {

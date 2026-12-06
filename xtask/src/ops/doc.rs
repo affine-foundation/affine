@@ -55,11 +55,15 @@ pub fn run(paths: &Paths, args: &DocArgs) -> Result<()> {
                 architecture = include_str!("doc/architecture.html");
             }
             Abi => {
-                rustdoc(paths, &target, "abi", false, &[])?;
+                run_checked(
+                    rustdoc_command(paths, &target, "xtask", false, &[])
+                        .args(["--package", "affine-uf"]),
+                    "document the shared ABI",
+                )?;
                 link(
                     &mut api_links,
-                    "api/host/affine_abi/index.html",
-                    "Kernel ABI",
+                    "api/host/affine_uf/index.html",
+                    "Kernel interface",
                 );
             }
             Nucleus => {
@@ -72,7 +76,7 @@ pub fn run(paths: &Paths, args: &DocArgs) -> Result<()> {
             }
             User => user_docs(paths, &target, &mut api_links)?,
             Messages => {
-                rustdoc(paths, &target, "messages", false, &[])?;
+                rustdoc(paths, &target, "nucleus/messages", false, &[])?;
                 link(
                     &mut api_links,
                     "api/host/affine_messages/index.html",
@@ -80,7 +84,7 @@ pub fn run(paths: &Paths, args: &DocArgs) -> Result<()> {
                 );
             }
             Tools => {
-                rustdoc(paths, &target, "tools/msg-catalog", false, &[])?;
+                rustdoc(paths, &target, "nucleus/messages/generator", false, &[])?;
                 link(
                     &mut api_links,
                     "api/host/affine_msg_catalog/index.html",
@@ -148,7 +152,10 @@ pub fn run(paths: &Paths, args: &DocArgs) -> Result<()> {
 }
 
 fn user_docs(paths: &Paths, target: &Path, index: &mut String) -> Result<()> {
-    rustdoc(paths, target, "user/libzx", true, &[])?;
+    run_checked(
+        rustdoc_command(paths, target, "user/init", true, &[]).args(["--package", "affine-uf"]),
+        "document the userspace library",
+    )?;
     let init = paths.repo_root.join("user/init");
     let child = build_rust_binary(&init, "affine-child", true, None, Some(target), &[])?;
     let dasd = build_rust_binary(&init, "affine-dasd", true, None, Some(target), &[])?;
@@ -160,7 +167,7 @@ fn user_docs(paths: &Paths, target: &Path, index: &mut String) -> Result<()> {
         &[("AFFINE_CHILD_IMAGE", &child), ("AFFINE_DASD_IMAGE", &dasd)],
     )?;
     for (crate_name, title) in [
-        ("affine_zx", "Userspace library"),
+        ("affine_uf", "Userspace library"),
         ("affine_init", "Root task"),
         ("affine_child", "Child task"),
         ("affine_dasd", "DASD service"),
@@ -214,7 +221,10 @@ fn rustdoc_command(
     environment: &[(&str, &Path)],
 ) -> Command {
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(paths.repo_root.join(component))
+    let directory = paths.repo_root.join(component);
+    // Host documentation must use the host configuration even for crates
+    // located below nucleus/.cargo, which selects the guest target.
+    cmd.current_dir(if zarch { &directory } else { &paths.repo_root })
         .args([
             "doc",
             "--no-deps",
@@ -222,6 +232,8 @@ fn rustdoc_command(
             "--target-dir",
         ])
         .arg(target)
+        .arg("--manifest-path")
+        .arg(directory.join("Cargo.toml"))
         .envs(environment.iter().copied());
     if zarch {
         cmd.args(["--target", ZARCH]);

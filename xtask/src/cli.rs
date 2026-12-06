@@ -10,11 +10,11 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Fetch deps/affine-tools (+ submodules) and initialize xtask/.cache/config.toml
+    /// Find installed tools and initialize the tool settings file
     Bootstrap(BootstrapArgs),
-    /// View or update xtask/.cache/config.toml
+    /// View or update the tool settings file
     Config(ConfigArgs),
-    /// Build the nucleus, ZXFL or Rust root image
+    /// Build the nucleus, IPL stages or Rust root image
     Build(BuildArgs),
     /// Generate the architecture guide and Rust API documentation
     Doc(DocArgs),
@@ -122,9 +122,6 @@ pub enum MsgCommand {
 
 #[derive(Args)]
 pub struct BootstrapArgs {
-    /// Update existing deps/affine-tools instead of leaving local tree untouched
-    #[arg(long)]
-    pub update: bool,
     /// Skip interactive prompts and use detected/default settings
     #[arg(long)]
     pub non_interactive: bool,
@@ -151,9 +148,6 @@ pub struct BuildArgs {
     /// Build nucleus in release mode
     #[arg(long)]
     pub release: bool,
-    /// Force CMake reconfigure of ZXFL
-    #[arg(long)]
-    pub reconfigure: bool,
     #[command(flatten)]
     pub overrides: ConfigOverrides,
 }
@@ -162,7 +156,8 @@ pub struct BuildArgs {
 pub enum BuildTarget {
     All,
     Nucleus,
-    Zxfl,
+    #[value(alias = "zxfl")]
+    Ipl,
     Init,
     IpcBenchmark,
     Demo,
@@ -198,25 +193,13 @@ pub struct CleanArgs {
 #[derive(Args, Clone, Default)]
 pub struct ConfigOverrides {
     #[arg(long)]
-    pub family: Option<String>,
-    #[arg(long)]
-    pub cc: Option<String>,
-    #[arg(long)]
-    pub cxx: Option<String>,
-    #[arg(long)]
-    pub version: Option<String>,
-    #[arg(long)]
-    pub prefix: Option<String>,
-    #[arg(long)]
-    pub opt: Option<String>,
-    #[arg(long)]
-    pub dsym: Option<String>,
-    #[arg(long)]
-    pub march: Option<String>,
-    #[arg(long)]
-    pub dasd_serial: Option<String>,
-    #[arg(long)]
     pub dasdload: Option<String>,
+    #[arg(long)]
+    pub hercules: Option<String>,
+    #[arg(long)]
+    pub dasdinit: Option<String>,
+    #[arg(long)]
+    pub objcopy: Option<String>,
     #[arg(long)]
     pub compression: Option<String>,
     #[arg(long)]
@@ -225,35 +208,14 @@ pub struct ConfigOverrides {
 
 impl ConfigOverrides {
     pub fn apply_to(&self, cfg: &mut crate::config::UserConfig) {
-        if let Some(v) = &self.family {
-            cfg.toolchain.family = v.clone();
-        }
-        if let Some(v) = &self.cc {
-            cfg.toolchain.cc = v.clone();
-        }
-        if let Some(v) = &self.cxx {
-            cfg.toolchain.cxx = v.clone();
-        }
-        if let Some(v) = &self.version {
-            cfg.toolchain.version = v.clone();
-        }
-        if let Some(v) = &self.prefix {
-            cfg.toolchain.prefix = v.clone();
-        }
-        if let Some(v) = &self.opt {
-            cfg.zxfl.opt = v.clone();
-        }
-        if let Some(v) = &self.dsym {
-            cfg.zxfl.dsym = v.clone();
-        }
-        if let Some(v) = &self.march {
-            cfg.zxfl.march = v.clone();
-        }
-        if let Some(v) = &self.dasd_serial {
-            cfg.zxfl.dasd_serial = v.clone();
-        }
         if let Some(v) = &self.dasdload {
             cfg.dasd.dasdload_path = v.clone();
+        }
+        if let Some(v) = &self.hercules {
+            cfg.dasd.hercules_path = v.clone();
+        }
+        if let Some(v) = &self.dasdinit {
+            cfg.tools.dasdinit = Some(v.clone());
         }
         if let Some(v) = &self.compression {
             cfg.dasd.compression = v.clone();
