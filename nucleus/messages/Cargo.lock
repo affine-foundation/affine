@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "affine-ipl"
 version = "0.3.1"
-source = "git+https://github.com/affine-foundation/affine-ipl?tag=v0.3.9#736ae176b9da59c63f62491b1724c2db316b42a6"
+source = "git+https://github.com/affine-foundation/affine-ipl?branch=main#59578a14a5ff44515c934be9d1bb9ffbcaa3163f"
 dependencies = [
  "affine-uf",
  "bitflags",
@@ -33,7 +33,7 @@ dependencies = [
 [[package]]
 name = "affine-uf"
 version = "0.3.1"
-source = "git+https://github.com/affine-foundation/affine-uf?tag=v0.3.1#e8da2edaf2d398bdf4f94e2cd857f99b88c45103"
+source = "git+https://github.com/affine-foundation/affine-uf?branch=master#0b9820e17a4fdb005916c231fbb73a0c2875dd31"
 dependencies = [
  "bitflags",
 ]

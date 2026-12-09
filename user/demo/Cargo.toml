@@ -16,7 +16,7 @@ path = "src/display.rs"
 recovery-test = []
 
 [dependencies]
-affine-uf = { git = "https://github.com/affine-foundation/affine-uf", tag = "v0.3.1", features = ["userspace"] }
+affine-uf = { git = "https://github.com/affine-foundation/affine-uf", branch = "master", features = ["userspace"] }
 elf = { version = "0.8", default-features = false }
 
 [profile.dev]

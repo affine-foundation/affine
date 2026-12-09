@@ -21,7 +21,6 @@ dependencies = [
 [[package]]
 name = "affine-uf"
 version = "0.3.1"
-source = "git+https://github.com/affine-foundation/affine-uf?tag=v0.3.1#e8da2edaf2d398bdf4f94e2cd857f99b88c45103"
 dependencies = [
  "bitflags",
 ]
@@ -37,3 +36,7 @@ name = "elf"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55dd888a213fc57e957abf2aa305ee3e8a28dbe05687a251f33b637cd46b0070"
+
+[[patch.unused]]
+name = "affine-ipl"
+version = "0.3.1"
