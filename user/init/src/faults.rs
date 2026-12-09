@@ -2,7 +2,8 @@
 // Copyright (C) 2026 assembler-0
 
 use super::workload::{
-    DROP_FAULT, FAULT_PAGE, INSTRUCTION_FAULT, PAGE_FAULT, PROTECTION_FAULT, SHARED_VALUE,
+    DROP_FAULT, FAULT_PAGE, INSTRUCTION_FAULT, PAGE_FAULT, PROTECTION_FAULT, SECONDARY_PAGE_FAULT,
+    SHARED_VALUE,
 };
 use super::{
     CHILD_ENTRY, CHILD_PRIORITY, NULL, REGISTER_SAVE_AREA, check_thread_exit, configure_child,
@@ -101,6 +102,34 @@ pub fn run(
         syscall::call(SPACE_QUERY, space, [FAULT_PAGE, 0, 0, 0])?
             == [FAULT_PAGE, page_size, u64::from(rw.bits())],
     )?;
+    wait_for_child(target)?;
+    close(target)?;
+
+    syscall::call(SPACE_UNMAP, space, [FAULT_PAGE, 0, 0, 0])?;
+    let target = configure_child(
+        funding,
+        vacant,
+        space,
+        budget,
+        stack,
+        SECONDARY_PAGE_FAULT,
+        None,
+        0,
+    )?;
+    bind(target, port, Actions::RETRY)?;
+    syscall::call(THREAD_START, target, [0; 4])?;
+    let (token, flags) = receive(port, target, Class::Page, Actions::RETRY, 1)?;
+    let [_, page, syndrome, _] = inspect(token)?;
+    check(
+        flags.contains(Flags::ADDRESS_VALID | Flags::RETRYABLE)
+            && page == FAULT_PAGE
+            && syndrome as u16 == 0x39,
+    )?;
+    check(
+        map_and_retry(token, root_space, page_region, 0, rw)
+            == Err(StatusCode::INVALID_ARGUMENT),
+    )?;
+    map_and_retry(token, space, page_region, 0, rw)?;
     wait_for_child(target)?;
     close(target)?;
 

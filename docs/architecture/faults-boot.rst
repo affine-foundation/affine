@@ -35,16 +35,39 @@ resumes the faulting instruction. The kernel checks the Space and Region
 capabilities, the fault's address and translation context, and the usual
 mapping restrictions. A reported store requires a writable mapping.
 
-On z/Architecture this operation serves retryable primary-space translation
-faults in a managed user Space. Protection faults and faults in a Window's
+On z/Architecture this operation serves retryable primary and secondary
+translation faults in a managed user Space, including ART operands using
+the special ALETs zero and one. The program-interruption handler resolves
+the fault's ASCE against the current dispatch binding and records the
+Space incarnation. The reply binds to that incarnation through the
+lifetime of the fault. Protection faults and faults in a Window's separate
 translation context use the ordinary fault reply path. The kernel checks
-the pending fault and all three authorities again at publication, publishes
-the leaf before waking the Thread, and releases any reserved resources if it
+the pending fault and all three authorities again
+at publication, publishes the leaf before waking the Thread, and releases any reserved resources if it
 rejects the request. A rejected request leaves mappings and Pool charges
 unchanged. If another fault has already populated the page, the operation
 returns ``address_conflict`` and preserves the pending reply. The pager can
 inspect the resulting mapping and decide whether to retry. Replacement and
 copy-on-write remain explicit pager operations.
+
+Application recovery records
+----------------------------
+
+An application supervisor can assemble a diagnostic record from the fault
+Port message and ``fault_info``. The message identifies the Thread and fault
+generation. The detail call supplies the instruction, fault page and syndrome.
+The supervisor must honor the validity flags before using those fields.
+It can keep its own copy after the reply is consumed and add application
+information such as the image version, current request and last committed
+checkpoint. A supervisor with the Thread's ``QUERY`` authority can also read
+the saved instruction address and stack pointer with ``thread_regs``.
+
+A richer snapshot of user registers should be evaluated on the same fault
+reply path. It needs an explicit inspection grant and a generation check at
+capture, so the snapshot belongs to the interrupted Thread and the same
+fault. The application runtime owns symbolization, any stack inspection
+through authorized user memory, and decisions about resuming an operation
+or restarting the service.
 
 Kernel failure and machine checks
 ---------------------------------
@@ -69,8 +92,9 @@ initial root-task image, the boot Pool reserve size, and an optional signature
 block.
 
 **BOOT-3.** The kernel builds root Regions, the boot Pool, and the root CSpace,
-and starts the root task with a bootstrap manifest of capabilities. The
-manifest carries the Device capabilities discovered.
+and starts the root task with a bootstrap manifest of capabilities. It
+includes one DeviceInventory capability. Root enumerates endpoints and
+acquires individual Device capabilities using its own Pool and slots.
 
 **BOOT-4.** Signature verification checks the kernel and the root-task image
 against a trusted key. An unverified image runs only in an explicit

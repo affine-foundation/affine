@@ -116,8 +116,29 @@ eligible time.
 Insertion and removal take logarithmic time and use a link embedded in the
 Thread. An idle CPU waits on a relative timer and checks the monotonic clock
 on delivery. After making due Threads runnable, the scheduler refreshes its
-time sample before setting another slice. Starting, resuming or reprioritizing
-another Thread leaves the caller's remaining turn available. The highest
+time sample before setting another slice. First attachment of a Space,
+unmap, capability teardown, and admission of Port, futex, Thread control,
+Device and object calls can defer when a required gate is held. Live Space
+edits, nested CSpace access, and Port reply operations also defer at their
+contended gates. A deferred reply retains its authority and rechecks it on
+retry. The scheduler puts the attempt back in the deadline tree for the 1 ms
+polling interval and charges the time already spent to the Budget. The
+Thread becomes eligible when both its retry delay and its Budget allow it.
+Register Port operations check the dispatch timer between removals of
+expired waiters. If the slice ends first, the scheduler resumes the
+operation under the next available slice. A deferred reply-and-receive
+keeps the reply until it can commit both operations under the Port lock.
+Cross-CPU DAT purges advance through scheduler continuations. One
+uninterrupted Space edit attempt can poll until the limit reported by
+``machine_info`` query 4. Committed revocation and Space retirement
+retain their backing through any wait for acknowledgement.
+Retirement of a closing CSpace stops
+the current batch when it cannot acquire the descriptor gate and retains
+ownership of the descriptor. A continuation whose slice has expired yields
+before starting work.
+
+Starting, resuming or reprioritizing another Thread leaves the caller's
+remaining turn available. The highest
 eligible priority still determines who runs next.
 
 An unhandled program interruption stops only the owning Thread and
@@ -127,7 +148,9 @@ Thread and Budget objects, then start, stop, resume, inspect, reprioritize,
 and terminate Threads across CPUs. The configured Space is pinned against
 mapping edits while a Thread retains a reference. Its private CSpace is
 transferred at configuration. A remote start queues the Thread on the
-Budget's CPU using a per-CPU inbox. A SIGP external call wakes an idle CPU
+Budget's CPU using a per-CPU inbox. The receiver processes each pending
+inbox list in bounded batches and accepts starts before processing controls
+from the same snapshot. A SIGP external call wakes an idle CPU
 or returns execution to its scheduler from problem state. The inbox lock
 serializes transfer and coalesces notifications while the inbox is nonempty.
 The receiver checks for new work with external interrupts masked before
@@ -147,7 +170,11 @@ deadline with the Port locked. An expiration racing a completion consumes
 the same wait record exactly once. A Thread with a bound fault Port parks
 while its handler decides whether to resume it, leave it stopped, or
 terminate it under :doc:`faults-boot`. Budget donation and a qualified
-Budget overshoot bound remain open.
+Budget overshoot bound remain open. Live configuration-wide invalidation
+still synchronizes CPUs inside an instruction. Shared locks and synchronous
+work within syscalls, including CSpace growth and direct-map changes,
+still contribute to the maximum indivisible work. See
+:doc:`appendix/verification-log` for Hercules measurements and contention cases.
 
 Selectors
 ---------

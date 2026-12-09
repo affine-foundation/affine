@@ -15,10 +15,11 @@ use super::{
     fault::Notice,
     objects::{IpcTransfers, release_ipc_transfers},
     signal::PendingSignal,
+    syscall::CallError,
 };
 use crate::{
     hal::zarch::cpu::{
-        clock::{TimingFacilities, TodTicks},
+        clock::{TimingFacilities, TodTicks, timer::TimerInterrupt},
         inventory::CPUS,
     },
     libk::object_ref::ObjectRef,
@@ -37,6 +38,12 @@ use intrusive_collections::{LinkedList, RBTree, UnsafeRef};
 
 const PORT_RANK: u8 = 4;
 
+#[derive(Clone, Copy)]
+pub(super) enum Admission {
+    Synchronous,
+    Scheduled,
+}
+
 pub type PortRef<'a, 'ipl> = ObjectRef<'a, 'ipl, Port<'a, 'ipl>>;
 
 /// Exclusive authority for one delivered call. It lives either in the
@@ -52,10 +59,15 @@ impl Reply<'_, '_> {
         context: &mut KernelContext<'_>,
         words: [u64; 3],
         timing: &TimingFacilities,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<(), CallError> {
         self.port
             .get()
-            .reply(context, self.token, Ok(Delivery::Reply(words)), timing)
+            .state
+            .try_with(context, |state, held| {
+                state.complete_call(held, self.token, Ok(Delivery::Reply(words)), timing)
+            })
+            .ok_or(CallError::Contended)?
+            .map_err(CallError::from)
     }
 
     pub fn release(self, context: &mut KernelContext<'_>) {
@@ -226,6 +238,35 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
         })
     }
 
+    // An empty step pruned one expired peer. The next attempt rechecks
+    // the timer before it can commit a send, receive, or reply.
+    fn admit<T, const RANK: u8>(
+        &self,
+        context: &mut KernelContext<'_, RANK>,
+        admission: Admission,
+        mut step: impl for<'scope> FnMut(
+            &'scope mut State<'a, 'ipl>,
+            &mut KernelContext<'scope, PORT_RANK>,
+        ) -> Result<Option<T>, StatusCode>,
+    ) -> Result<T, CallError> {
+        loop {
+            let result = match admission {
+                Admission::Synchronous => self.state.with(context, &mut step),
+                Admission::Scheduled => {
+                    if TimerInterrupt::store_cpu_timer() <= 0 {
+                        return Err(CallError::SliceExpired);
+                    }
+                    self.state
+                        .try_with(context, &mut step)
+                        .ok_or(CallError::Contended)?
+                }
+            };
+            if let Some(value) = result? {
+                return Ok(value);
+            }
+        }
+    }
+
     /// The caller owns the idle wait storage until it is linked. It retains
     /// this Port and the storage until it finishes or cancels the wait.
     /// A faulting caller retains the Task containing its phase for that
@@ -237,88 +278,82 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
         request: Request<'_>,
         deadline: Deadline,
         timing: &TimingFacilities,
-    ) -> Result<bool, StatusCode> {
-        loop {
-            let committed = self.state.with(context, |state, held| {
-                if let Request::CallRecord { .. } = request
-                    && unsafe { &*wait }.revoked()
-                {
-                    return Err(StatusCode::CAP_REVOKED);
-                }
-                if deadline.check(timing)? {
-                    return Err(StatusCode::TIMED_OUT);
-                }
-                if state.receive_caps == 0 {
-                    return Err(match request {
-                        Request::Call { .. } | Request::CallRecord { .. } | Request::Send(_) => {
-                            StatusCode::PEER_CLOSED
-                        }
-                        Request::Fault { .. } => StatusCode::HANDLER_UNAVAILABLE,
-                    });
-                }
-                if prune_expired(&mut state.receivers, held, timing)? {
-                    return Ok(None);
-                }
-                if let Request::Send(message) = request {
-                    if let Some(receiver) = state.receivers.pop_front() {
-                        state.prefer_signal = true;
-                        wake(held, receiver, Ok(Delivery::Message(message)));
-                        return Ok(Some(false));
+        admission: Admission,
+    ) -> Result<bool, CallError> {
+        self.admit(context, admission, |state, held| {
+            if unsafe { &*wait }.revoked() {
+                return Err(StatusCode::CAP_REVOKED);
+            }
+            if deadline.check(timing)? {
+                return Err(StatusCode::TIMED_OUT);
+            }
+            if state.receive_caps == 0 {
+                return Err(match request {
+                    Request::Call { .. } | Request::CallRecord { .. } | Request::Send(_) => {
+                        StatusCode::PEER_CLOSED
                     }
-                    if state.capacity != 0 {
-                        if state.buffered.len() == state.capacity {
-                            return Err(StatusCode::QUEUE_FULL);
-                        }
-                        let sequence = state.next_sequence()?;
-                        state
-                            .buffered
-                            .push_back(Buffered { sequence, message })
-                            .unwrap_or_else(|_| unreachable!("PORT BUFFER EXCEEDS ITS CAPACITY"));
-                        return Ok(Some(false));
+                    Request::Fault { .. } => StatusCode::HANDLER_UNAVAILABLE,
+                });
+            }
+            if prune_expired(&mut state.receivers, held, timing)? {
+                return Ok(None);
+            }
+            if let Request::Send(message) = request {
+                if let Some(receiver) = state.receivers.pop_front() {
+                    state.prefer_signal = true;
+                    wake(held, receiver, Ok(Delivery::Message(message)));
+                    return Ok(Some(false));
+                }
+                if state.capacity != 0 {
+                    if state.buffered.len() == state.capacity {
+                        return Err(StatusCode::QUEUE_FULL);
                     }
                     let sequence = state.next_sequence()?;
-                    let wait = unsafe { UnsafeRef::from_raw(wait) };
-                    wait.begin(held, deadline, Phase::Sending { sequence, message });
-                    state.callers.push_back(wait);
-                    return Ok(Some(true));
+                    state
+                        .buffered
+                        .push_back(Buffered { sequence, message })
+                        .unwrap_or_else(|_| unreachable!("PORT BUFFER EXCEEDS ITS CAPACITY"));
+                    return Ok(Some(false));
                 }
-                let token = state.next_sequence()?;
+                let sequence = state.next_sequence()?;
                 let wait = unsafe { UnsafeRef::from_raw(wait) };
-                match request {
-                    Request::Call { badge, .. } | Request::CallRecord { badge } => {
-                        wait.badge.set(badge)
-                    }
-                    Request::Fault { notice, task_phase } => {
-                        wait.fault.set(Some(notice));
-                        wait.fault_task.set(task_phase.map(NonNull::from));
-                    }
-                    Request::Send(_) => unreachable!(),
-                }
-                if let Some(receiver) = state.receivers.pop_front() {
-                    wait.begin(held, deadline, Phase::Delivered(token));
-                    state.delivered.insert(wait);
-                    state.prefer_signal = true;
-                    wake(held, receiver, Ok(request.delivery(token)));
-                } else {
-                    let words = match request {
-                        Request::Call { words, .. } => words,
-                        Request::CallRecord { .. } => {
-                            wait.begin(held, deadline, Phase::CallingRecord { token });
-                            state.callers.push_back(wait);
-                            return Ok(Some(true));
-                        }
-                        Request::Fault { .. } => [0; 3],
-                        Request::Send(_) => unreachable!(),
-                    };
-                    wait.begin(held, deadline, Phase::Calling { token, words });
-                    state.callers.push_back(wait);
-                }
-                Ok(Some(true))
-            })?;
-            if let Some(parked) = committed {
-                return Ok(parked);
+                wait.begin(held, deadline, Phase::Sending { sequence, message });
+                state.callers.push_back(wait);
+                return Ok(Some(true));
             }
-        }
+            let token = state.next_sequence()?;
+            let wait = unsafe { UnsafeRef::from_raw(wait) };
+            match request {
+                Request::Call { badge, .. } | Request::CallRecord { badge } => {
+                    wait.badge.set(badge)
+                }
+                Request::Fault { notice, task_phase } => {
+                    wait.fault.set(Some(notice));
+                    wait.fault_task.set(task_phase.map(NonNull::from));
+                }
+                Request::Send(_) => unreachable!(),
+            }
+            if let Some(receiver) = state.receivers.pop_front() {
+                wait.begin(held, deadline, Phase::Delivered(token));
+                state.delivered.insert(wait);
+                state.prefer_signal = true;
+                wake(held, receiver, Ok(request.delivery(token)));
+            } else {
+                let words = match request {
+                    Request::Call { words, .. } => words,
+                    Request::CallRecord { .. } => {
+                        wait.begin(held, deadline, Phase::CallingRecord { token });
+                        state.callers.push_back(wait);
+                        return Ok(Some(true));
+                    }
+                    Request::Fault { .. } => [0; 3],
+                    Request::Send(_) => unreachable!(),
+                };
+                wait.begin(held, deadline, Phase::Calling { token, words });
+                state.callers.push_back(wait);
+            }
+            Ok(Some(true))
+        })
     }
 
     /// The wait has the same ownership contract as Port::submit.
@@ -328,21 +363,20 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
         wait: *mut Wait<'a, 'ipl>,
         deadline: Deadline,
         timing: &TimingFacilities,
-    ) -> Result<Option<Delivery>, StatusCode> {
-        loop {
-            let committed = self.state.with(context, |state, held| {
-                if deadline.check(timing)? {
-                    return Err(StatusCode::TIMED_OUT);
-                }
-                if !state.prepare_receive(held, timing)? {
-                    return Ok(None);
-                }
-                Ok(Some(unsafe { state.receive(held, wait, deadline) }))
-            })?;
-            if let Some(delivery) = committed {
-                return Ok(delivery);
+        admission: Admission,
+    ) -> Result<Option<Delivery>, CallError> {
+        self.admit(context, admission, |state, held| {
+            if unsafe { &*wait }.revoked() {
+                return Err(StatusCode::CAP_REVOKED);
             }
-        }
+            if deadline.check(timing)? {
+                return Err(StatusCode::TIMED_OUT);
+            }
+            if !state.prepare_receive(held, timing)? {
+                return Ok(None);
+            }
+            Ok(Some(unsafe { state.receive(held, wait, deadline) }))
+        })
     }
 
     /// The receiver owns an idle wait, holds READ on this Port, and has the
@@ -354,23 +388,21 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
         token: u64,
         words: [u64; 3],
         timing: &TimingFacilities,
-    ) -> Result<Option<Delivery>, StatusCode> {
-        loop {
-            let committed = self.state.with(context, |state, held| {
-                // Finish clock-dependent receive checks before consuming the
-                // reply. After commit the receive can complete or queue.
-                if !state.prepare_receive(held, timing)? {
-                    return Ok::<_, StatusCode>(None);
-                }
-                state.complete_call(held, token, Ok(Delivery::Reply(words)), timing)?;
-                Ok(Some(unsafe {
-                    state.receive(held, wait, Deadline::Infinite)
-                }))
-            })?;
-            if let Some(delivery) = committed {
-                return Ok(delivery);
+    ) -> Result<Option<Delivery>, CallError> {
+        self.admit(context, Admission::Scheduled, |state, held| {
+            if unsafe { &*wait }.revoked() {
+                return Err(StatusCode::CAP_REVOKED);
             }
-        }
+            // Finish clock-dependent receive checks before consuming the
+            // reply. After commit the receive can complete or queue.
+            if !state.prepare_receive(held, timing)? {
+                return Ok(None);
+            }
+            state.complete_call(held, token, Ok(Delivery::Reply(words)), timing)?;
+            Ok(Some(unsafe {
+                state.receive(held, wait, Deadline::Infinite)
+            }))
+        })
     }
 
     /// The entry belongs to this Port and stays pinned through final detach.
@@ -489,7 +521,9 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
                 return Err(StatusCode::CALL_CANCELLED);
             }
 
-            let lineage = authority.as_ref().expect("RECORD DELIVERY OWNS REPLY AUTHORITY");
+            let lineage = authority
+                .as_ref()
+                .expect("RECORD DELIVERY OWNS REPLY AUTHORITY");
             let derived = lineage.descendant_identity().is_some();
             let target = PublishedUse::Reply(port.published_address(), NonNull::from(wait).cast());
             // The Port lock pins the wait and serializes reply use with
@@ -497,11 +531,15 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
             // the reply use against every lineage barrier.
             unsafe {
                 frames.commit_ipc_transfers(
-                    held, transfers, (lineage, &wait.reply_use, target), publish,
+                    held,
+                    transfers,
+                    (lineage, &wait.reply_use, target),
+                    publish,
                 )?;
             }
             if derived {
-                wait.reply_lineage.set(authority.take().unwrap().into_retained());
+                wait.reply_lineage
+                    .set(authority.take().unwrap().into_retained());
             }
             Ok(())
         })
@@ -636,31 +674,35 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
         context: &mut KernelContext<'_>,
         token: u64,
         timing: &TimingFacilities,
-    ) -> Result<u64, StatusCode> {
-        self.state.with(context, |state, _| {
-            let caller = state.delivered.find(&token);
-            let wait = caller.get().ok_or(StatusCode::CALL_CANCELLED)?;
-            wait.check_reply_authority()?;
-            if wait.fault.get().is_some() {
-                return Err(StatusCode::REPLY_CLOSED);
-            }
-            if wait.deadline.get().check(timing)? {
-                return Err(StatusCode::CALL_CANCELLED);
-            }
-            Ok(wait.badge.get())
-        })
+    ) -> Result<u64, CallError> {
+        self.state
+            .try_with(context, |state, _| {
+                let caller = state.delivered.find(&token);
+                let wait = caller.get().ok_or(StatusCode::CALL_CANCELLED)?;
+                wait.check_reply_authority()?;
+                if wait.fault.get().is_some() {
+                    return Err(StatusCode::REPLY_CLOSED.into());
+                }
+                if wait.deadline.get().check(timing)? {
+                    return Err(StatusCode::CALL_CANCELLED.into());
+                }
+                Ok(wait.badge.get())
+            })
+            .ok_or(CallError::Contended)?
     }
 
     pub(super) fn inspect_fault(
         &self,
         context: &mut KernelContext<'_>,
         token: u64,
-    ) -> Result<Notice, StatusCode> {
-        self.state.with(context, |state, _| {
-            let caller = state.delivered.find(&token);
-            let wait = caller.get().ok_or(StatusCode::FAULT_CLOSED)?;
-            wait.fault_for_reply()
-        })
+    ) -> Result<Notice, CallError> {
+        self.state
+            .try_with(context, |state, _| {
+                let caller = state.delivered.find(&token);
+                let wait = caller.get().ok_or(StatusCode::FAULT_CLOSED)?;
+                Ok(wait.fault_for_reply()?)
+            })
+            .ok_or(CallError::Contended)?
     }
 
     pub(super) fn resolve_fault(
@@ -670,20 +712,24 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
         token: u64,
         action: u64,
         edits: [u64; 3],
-    ) -> Result<(), StatusCode> {
-        self.state.with(context, |state, held| {
-            let mut caller = state.delivered.find_mut(&token);
-            let wait = caller.get().ok_or(StatusCode::FAULT_CLOSED)?;
-            let resolution = frames.with_publication_barrier(held, || {
-                wait.fault_for_reply()?.resolve(action, edits)
-            })?;
-            wake(
-                held,
-                caller.remove().unwrap(),
-                Ok(Delivery::FaultReply(resolution)),
-            );
-            Ok(())
-        })
+    ) -> Result<(), CallError> {
+        self.state
+            .try_with(context, |state, held| {
+                let mut caller = state.delivered.find_mut(&token);
+                let wait = caller.get().ok_or(StatusCode::FAULT_CLOSED)?;
+                let resolution = frames
+                    .try_publication_barrier(held, || {
+                        wait.fault_for_reply()?.resolve(action, edits)
+                    })
+                    .ok_or(CallError::Contended)??;
+                wake(
+                    held,
+                    caller.remove().unwrap(),
+                    Ok(Delivery::FaultReply(resolution)),
+                );
+                Ok(())
+            })
+            .ok_or(CallError::Contended)?
     }
 
     pub(super) fn resolve_mapped_fault<const HELD: u8>(
@@ -693,25 +739,27 @@ impl<'a, 'ipl> Port<'a, 'ipl> {
         notice: Notice,
         leaf: LeafCommit<'_, 'a, 'ipl>,
         authorize: impl FnOnce() -> Result<(), StatusCode>,
-    ) -> Result<PublishedLeaf, StatusCode> {
-        self.state.with(context, |state, held| {
-            let mut caller = state.delivered.find_mut(&token);
-            let wait = caller.get().ok_or(StatusCode::FAULT_CLOSED)?;
-            if wait.fault.get() != Some(notice) {
-                return Err(StatusCode::FAULT_CLOSED);
-            }
-            let resolution = notice.resolve(affine_uf::fault::RETRY, [0; 3])?;
-            let published = leaf.publish_if(held, || {
-                wait.fault_for_reply()?;
-                authorize()
-            })?;
-            wake(
-                held,
-                caller.remove().unwrap(),
-                Ok(Delivery::FaultReply(resolution)),
-            );
-            Ok(published)
-        })
+    ) -> Result<PublishedLeaf, CallError> {
+        self.state
+            .try_with(context, |state, held| {
+                let mut caller = state.delivered.find_mut(&token);
+                let wait = caller.get().ok_or(StatusCode::FAULT_CLOSED)?;
+                if wait.fault.get() != Some(notice) {
+                    return Err(StatusCode::FAULT_CLOSED.into());
+                }
+                let resolution = notice.resolve(affine_uf::fault::RETRY, [0; 3])?;
+                let published = leaf.publish_if(held, || {
+                    wait.fault_for_reply()?;
+                    authorize().map_err(CallError::from)
+                })?;
+                wake(
+                    held,
+                    caller.remove().unwrap(),
+                    Ok(Delivery::FaultReply(resolution)),
+                );
+                Ok(published)
+            })
+            .ok_or(CallError::Contended)?
     }
 
     /// The owning CPU has verified the generation of this parked wait.

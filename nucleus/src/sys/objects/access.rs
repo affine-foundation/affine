@@ -2,9 +2,97 @@
 // Copyright (C) 2026 assembler-0
 
 use super::*;
-use crate::sys::task::Task;
+use crate::mm::dat::DatError;
+use crate::sys::{syscall::CallError, task::Task};
 
 impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
+    pub(crate) fn begin_space_edit(
+        &mut self,
+        context: &mut KernelContext<'_>,
+        space_handle: Handle,
+        edit: crate::hal::zarch::cpu::user::SpaceEdit,
+    ) -> Result<Option<SpaceQuiesce<'a, 'ipl>>, CallError> {
+        use crate::hal::zarch::cpu::user::SpaceEdit;
+
+        let (address, region, rights) = match edit {
+            SpaceEdit::Protect {
+                address,
+                region,
+                rights,
+            }
+            | SpaceEdit::Replace {
+                address,
+                region,
+                rights,
+                ..
+            } => (address, region, rights),
+        };
+        mapping_permissions(rights)?;
+        let ((space, _), _, _) = self.mapping_objects(space_handle, region, rights)?;
+        Ok(space.begin_edit_quiesce(context, address).transpose()?)
+    }
+
+    pub(crate) fn finish_space_edit(
+        &mut self,
+        context: &mut KernelContext<'_>,
+        space_handle: Handle,
+        edit: crate::hal::zarch::cpu::user::SpaceEdit,
+        pending: &mut SpaceQuiesce<'a, 'ipl>,
+    ) -> Result<Option<()>, SpaceEditError> {
+        use crate::hal::zarch::cpu::user::SpaceEdit;
+
+        match edit {
+            SpaceEdit::Protect {
+                address,
+                region,
+                rights,
+            } => {
+                let permissions = mapping_permissions(rights)
+                    .map_err(SpaceEditError::Rejected)?;
+                let ((space, _), owner, lineage) =
+                    self.mapping_objects(space_handle, region, rights)
+                        .map_err(SpaceEditError::Rejected)?;
+                space.finish_protect_quiesced(
+                    context,
+                    address,
+                    owner,
+                    lineage,
+                    permissions,
+                    pending,
+                )
+                .map_err(|error| match error {
+                    DatError::EditContended => SpaceEditError::Contended,
+                    error => SpaceEditError::Rejected(error.into()),
+                })
+            }
+            SpaceEdit::Replace {
+                address,
+                region,
+                expected,
+                rights,
+            } => {
+                let permissions = mapping_permissions(rights)
+                    .map_err(SpaceEditError::Rejected)?;
+                let ((space, _), owner, lineage) =
+                    self.mapping_objects(space_handle, region, rights)
+                        .map_err(SpaceEditError::Rejected)?;
+                space.finish_replace_quiesced(
+                    context,
+                    address,
+                    owner,
+                    lineage,
+                    expected,
+                    permissions,
+                    pending,
+                )
+                .map_err(|error| match error {
+                    DatError::EditContended => SpaceEditError::Contended,
+                    error => SpaceEditError::Rejected(error.into()),
+                })
+            }
+        }
+    }
+
     pub(in crate::sys) fn cspace_incarnation(&self) -> core::num::NonZeroU64 {
         self.slots.incarnation()
     }
@@ -22,6 +110,17 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         }
         devices.push(device.try_clone()?).ok().unwrap();
         Ok(())
+    }
+
+    pub(in crate::sys) fn untrack_device(
+        &self,
+        context: &mut KernelContext<'_>,
+        device: &DeviceRef<'a, 'ipl>,
+    ) {
+        let mut devices = self.slots.0.devices.borrow_mut();
+        if let Some(index) = devices.iter().position(|tracked| tracked.ptr_eq(device)) {
+            super::super::device::release(devices.swap_remove(index), context);
+        }
     }
 
     pub(crate) fn prepare_ipc_capability(
@@ -313,15 +412,15 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         context: &mut KernelContext<'_>,
         handle: Handle,
         words: [u64; 3],
-    ) -> Result<(), StatusCode> {
+    ) -> Result<(), CallError> {
         let cap = self.slots.get(handle)?;
         let Object::Reply(reply) = &cap.object else {
-            return Err(StatusCode::WRONG_TYPE);
+            return Err(StatusCode::WRONG_TYPE.into());
         };
         cap.require(Rights::WRITE)?;
         let timing = TimingFacilities::detect(&context.cpu().facilities);
         let result = reply.send(context, words, &timing);
-        if result == Ok(()) || result == Err(StatusCode::CALL_CANCELLED) {
+        if matches!(result, Ok(()) | Err(CallError::Rejected(StatusCode::CALL_CANCELLED))) {
             let Object::Reply(reply) = self.slots.remove(handle).unwrap().object else {
                 unreachable!("REPLY SLOT CHANGED WHILE EXCLUSIVELY OWNED");
             };
@@ -343,12 +442,8 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         let dat = self.dat;
         self.slots.insert_from(funding, index, |cap| {
             let pool = cap.pool(Rights::MANAGE)?;
-            let incarnation = pool.new_incarnation(context)?;
             let space = dat.new_space_owner(pool, context, Root::RegionFirst)?;
-            Ok(Capability::root(
-                Object::Space { space, incarnation },
-                rights,
-            ))
+            Ok(Capability::root(Object::Space(space), rights))
         })
     }
 
@@ -357,13 +452,12 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         context: &mut KernelContext<'_>,
         index: u32,
         space: SpaceOwner<'a, 'ipl>,
-        incarnation: u64,
     ) -> Result<Handle, StatusCode> {
-        let capability = Capability::root(Object::Space { space, incarnation }, MANAGE_QUERY);
+        let capability = Capability::root(Object::Space(space), MANAGE_QUERY);
         self.slots
             .insert(index, capability)
             .map_err(|(error, capability)| {
-                let Object::Space { space, .. } = capability.object else {
+                let Object::Space(space) = capability.object else {
                     unreachable!()
                 };
                 space.close(context);
@@ -378,39 +472,51 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         self.managed_space(handle)
     }
 
-    pub(in crate::sys) fn grow_boot_slots(
+    pub(in crate::sys) fn install_device_inventory(
         &mut self,
         context: &mut KernelContext<'_>,
-        count: u32,
-    ) -> Result<(), StatusCode> {
-        Ok(self.slots.grow(context, count)?)
+        pool: &Pool<'a, 'ipl>,
+        index: u32,
+    ) -> Result<Handle, StatusCode> {
+        let object = Object::DeviceInventory(pool.new_incarnation(context)?);
+        self.slots.insert(index, Capability::root(object, MANAGE_QUERY))
+            .map_err(|(error, _)| error.into())
     }
 
-    pub(in crate::sys) fn install_device(
+    pub(in crate::sys) fn require_device_inventory(
+        &self,
+        handle: Handle,
+        rights: Rights,
+    ) -> Result<(), StatusCode> {
+        let cap = self.slots.get(handle)?;
+        if !matches!(cap.object, Object::DeviceInventory(_)) {
+            return Err(StatusCode::WRONG_TYPE);
+        }
+        cap.require(rights)
+    }
+
+    pub(in crate::sys) fn acquire_css_device(
         &mut self,
         context: &mut KernelContext<'_>,
+        inventory: Handle,
+        funding: Handle,
         index: u32,
-        device: DeviceRef<'a, 'ipl>,
+        id: u32,
+        expected: u16,
     ) -> Result<Handle, StatusCode> {
+        self.require_device_inventory(inventory, Rights::MANAGE)?;
         let rights = Rights::QUERY
             | Rights::DUP
             | Rights::REVOKE
             | Rights::MANAGE
             | Rights::READ
             | Rights::WRITE;
-        let capability = Capability::root(
-            Object::Device {
-                device,
-                scope: DeviceScope::Whole,
-            },
-            rights,
-        );
-        self.slots
-            .insert(index, capability)
-            .map_err(|(error, capability)| {
-                retire_capability(context, capability);
-                error.into()
-            })
+        self.slots.insert_from(funding, index, |cap| {
+            let pool = cap.pool(Rights::MANAGE)?;
+            let (claim, info) = crate::hal::zarch::css::Claim::acquire(id, expected)?;
+            let device = crate::sys::device::Device::new_css(context, pool, claim, info)?;
+            Ok(Capability::root(Object::Device { device, scope: DeviceScope::Whole }, rights))
+        })
     }
 
     pub(in crate::sys) fn css_device_info(
@@ -647,7 +753,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         Ok(region)
     }
 
-    pub fn space_map(
+    pub(crate) fn space_map(
         &mut self,
         context: &mut KernelContext<'_>,
         space: Handle,
@@ -655,7 +761,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         region: Handle,
         offset: u64,
         rights: Rights,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<(), CallError> {
         let permissions = mapping_permissions(rights)?;
         let ((space, _), owner, lineage) = self.mapping_objects(space, region, rights)?;
         let physical = mapping_page(owner, offset)?;
@@ -670,15 +776,15 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         region: Handle,
         offset: u64,
         rights: Rights,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<(), CallError> {
         let port = reply.port.get();
         let notice = port.inspect_fault(context, reply.token)?;
-        let (asce, address) = notice.mapping(rights)?;
+        let (incarnation, address) = notice.mapping(rights)?;
         let permissions = mapping_permissions(rights)?;
         let ((space, space_lineage), owner, lineage) =
             self.mapping_objects(space, region, rights)?;
-        if space.asce_bits() != asce {
-            return Err(StatusCode::INVALID_ARGUMENT);
+        if space.incarnation() != incarnation {
+            return Err(StatusCode::INVALID_ARGUMENT.into());
         }
         let physical = mapping_page(owner, offset)?;
         space.map_fault_page(
@@ -692,20 +798,20 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         )
     }
 
-    pub fn space_protect(
+    pub(crate) fn space_protect(
         &mut self,
         context: &mut KernelContext<'_>,
         space: Handle,
         address: VirtAddr,
         region: Handle,
         rights: Rights,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<(), CallError> {
         let permissions = mapping_permissions(rights)?;
         let ((space, _), owner, lineage) = self.mapping_objects(space, region, rights)?;
         Ok(space.protect_region(context, address, owner, lineage, permissions)?)
     }
 
-    pub fn space_replace(
+    pub(crate) fn space_replace(
         &mut self,
         context: &mut KernelContext<'_>,
         space: Handle,
@@ -713,7 +819,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         region: Handle,
         expected: u64,
         rights: Rights,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<(), CallError> {
         let permissions = mapping_permissions(rights)?;
         let ((space, _), owner, lineage) = self.mapping_objects(space, region, rights)?;
         Ok(space.replace_region(context, address, owner, lineage, expected, permissions)?)
@@ -745,20 +851,18 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         Ok((space, owner, &region.lineage))
     }
 
-    pub fn space_query(
+    pub(crate) fn space_query(
         &self,
         context: &mut KernelContext<'_>,
         handle: Handle,
         address: VirtAddr,
-    ) -> Result<Mapping, StatusCode> {
-        let cap = self.slots.get(handle)?;
-        let Object::Space { space, .. } = &cap.object else {
-            return Err(StatusCode::WRONG_TYPE);
+    ) -> Result<Mapping, CallError> {
+        let cap = self.slots.get(handle).map_err(StatusCode::from)?;
+        let Object::Space(space) = &cap.object else {
+            return Err(StatusCode::WRONG_TYPE.into());
         };
         cap.require(Rights::QUERY)?;
-        space
-            .translate(context, address)
-            .ok_or(StatusCode::INVALID_ADDRESS)
+        Ok(space.query(context, address)?)
     }
 
     pub fn space_unmap(
@@ -892,7 +996,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
                 }
                 let space = self.slots.get(space)?;
                 space.require(Rights::MANAGE)?;
-                let Object::Space { space, .. } = &space.object else {
+                let Object::Space(space) = &space.object else {
                     return Err(StatusCode::WRONG_TYPE);
                 };
                 space.reference().try_clone()?
@@ -1150,46 +1254,136 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         })
     }
 
-    pub fn grow_cspace(
+    pub(in crate::sys) fn prepare_cspace(
+        &self,
+        context: &mut KernelContext<'_>,
+        create: CSpaceCreation,
+    ) -> Result<OwnedCSpace<'a, 'ipl>, StatusCode> {
+        if !MANAGE_QUERY.contains(create.rights) {
+            return Err(StatusCode::INVALID_ARGUMENT);
+        }
+        let pool = self.slots.get(create.funding)?.pool(Rights::MANAGE)?;
+        self.slots.check_vacant(create.slot)?;
+        if create.size.initial > create.size.maximum {
+            return Err(StatusCode::LIMIT_EXCEEDED);
+        }
+        OwnedCSpace::new(context, pool, CSpaceSize {
+            initial: 0,
+            maximum: create.size.maximum,
+        })
+    }
+
+    pub(in crate::sys) fn publish_cspace(
+        &mut self,
+        context: &mut KernelContext<'_>,
+        allocator: &FrameAllocator<'_>,
+        create: CSpaceCreation,
+        draft: &mut Option<OwnedCSpace<'a, 'ipl>>,
+        caller_open: impl FnOnce() -> bool,
+    ) -> Result<Handle, CallError> {
+        allocator.try_publication_barrier(context, || {
+            if !caller_open() {
+                return Err(StatusCode::CANCELLED.into());
+            }
+            self.slots.insert_from(create.funding, create.slot, |cap| {
+                cap.pool(Rights::MANAGE)?;
+                let cspace = draft.take().unwrap();
+                Ok::<_, CallError>(Capability::root(Object::CSpace(cspace), create.rights))
+            })
+        }).ok_or(CallError::Contended)?
+    }
+
+    pub(crate) fn grow_cspace(
         &mut self,
         context: &mut KernelContext<'_>,
         handle: Handle,
         count: u32,
-    ) -> Result<(), StatusCode> {
-        let mut slots = self.slots.get(handle)?.managed_cspace()?;
+    ) -> Result<(), CallError> {
+        let mut slots = self
+            .slots
+            .get(handle)?
+            .managed_cspace()?
+            .try_access()
+            .ok_or(CallError::Contended)?;
         Ok(slots.grow(context, count)?)
     }
 
-    pub fn move_cap(
+    pub(in crate::sys) fn reserve_cspace_growth(
+        &self,
+        handle: Handle,
+        count: u32,
+    ) -> Result<Option<CSpaceGrowth<'a, 'ipl>>, CallError> {
+        let slots = self.slots.get(handle)?.managed_cspace()?.try_access()
+            .ok_or(CallError::Contended)?;
+        Ok(slots.reserve_growth(count)?)
+    }
+
+    pub(in crate::sys) fn publish_cspace_growth(
+        &self,
+        context: &mut KernelContext<'_>,
+        allocator: &FrameAllocator<'_>,
+        handle: Handle,
+        growth: &mut CSpaceGrowth<'a, 'ipl>,
+        caller_open: impl FnOnce() -> bool,
+    ) -> Result<bool, CallError> {
+        let cap = self.slots.get(handle)?;
+        let mut slots = cap.managed_cspace()?.try_access().ok_or(CallError::Contended)?;
+        allocator.try_publication_barrier(context, || {
+            if !caller_open() {
+                return Err(StatusCode::CANCELLED.into());
+            }
+            cap.require(Rights::MANAGE)?;
+            Ok(slots.publish_growth(growth)?)
+        }).ok_or(CallError::Contended)?
+    }
+
+    pub(in crate::sys) fn with_cspace_growth(
+        &self,
+        handle: Handle,
+        growth: &mut CSpaceGrowth<'a, 'ipl>,
+        reserve: impl FnOnce(
+            &CSpace<'a, 'ipl, Capability<'a, 'ipl>>,
+            &mut CSpaceGrowth<'a, 'ipl>,
+        ) -> Result<bool, CallError>,
+    ) -> Result<Option<bool>, CallError> {
+        let slots = self.slots.get(handle)?.managed_cspace()?.try_access()
+            .ok_or(CallError::Contended)?;
+        if slots.growth_base(growth.target())? == growth.base() {
+            reserve(&slots, growth).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn move_cap(
         &mut self,
         context: &mut KernelContext<'_>,
         source: Handle,
         from: Option<Handle>,
         to: Option<Handle>,
         index: u32,
-    ) -> Result<Handle, StatusCode> {
+    ) -> Result<Handle, CallError> {
         if from.is_none() && to == Some(source) {
             self.slots.get(source)?;
-            return Err(StatusCode::INVALID_ARGUMENT);
+            return Err(StatusCode::INVALID_ARGUMENT.into());
         }
         if to.is_none() && from.is_some_and(|table| table.index() == index) {
-            return Err(StatusCode::BUSY);
+            return Err(StatusCode::BUSY.into());
         }
 
         let record = |table: Handle| -> Result<_, StatusCode> {
-            let cap = self.slots.get(table)?;
-            let Object::CSpace(cspace) = &cap.object else {
-                return Err(StatusCode::WRONG_TYPE);
-            };
-            cap.require(Rights::MANAGE)?;
-            Ok(cspace.0)
+            self.slots.get(table)?.managed_cspace().map(NonNull::from)
         };
         let source_table = from.map(record).transpose()?;
         let target_table = to.map(record).transpose()?;
 
         // The active table gate keeps both descriptors pinned and excludes
         // any concurrent move or close of their sole administration handles.
-        let mut source_access = source_table.map(|record| unsafe { record.as_ref() }.access());
+        let acquire = |table: Option<NonNull<CSpaceRecord<'a, 'ipl>>>| {
+            table.map(|record| unsafe { record.as_ref() }.try_access().ok_or(CallError::Contended))
+                .transpose()
+        };
+        let mut source_access = acquire(source_table)?;
         if source_table == target_table {
             let table = source_access.as_deref_mut().unwrap_or(&mut *self.slots);
             table.get(source)?.lineage.check_live()?;
@@ -1198,7 +1392,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
             cap.lineage.set_slot(context, Some(location));
             return Ok(moved);
         }
-        let mut target_access = target_table.map(|record| unsafe { record.as_ref() }.access());
+        let mut target_access = acquire(target_table)?;
         let (source_slots, target_slots) =
             match (source_access.as_deref_mut(), target_access.as_deref_mut()) {
                 (Some(from), Some(to)) => (from, to),
@@ -1223,12 +1417,13 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         let (kind, incarnation) = match &cap.object {
             Object::Pool(pool) => (ObjectType::Pool, pool.info(context)?.incarnation),
             Object::Region(region) => (ObjectType::Region, region.get().incarnation()),
-            Object::Space { incarnation, .. } => (ObjectType::Space, *incarnation),
+            Object::Space(space) => (ObjectType::Space, space.incarnation().get()),
             Object::CSpace(cspace) => (ObjectType::CSpace, cspace.incarnation()),
             Object::Budget(budget) => (ObjectType::Budget, budget.get().incarnation()),
             Object::Port { port, .. } => (ObjectType::Port, port.get().incarnation()),
             Object::Signal(signal) => (ObjectType::Signal, signal.incarnation()),
             Object::Device { device, .. } => (ObjectType::Device, device.get().incarnation),
+            Object::DeviceInventory(incarnation) => (ObjectType::DeviceInventory, *incarnation),
             Object::Reply(_) => return Err(StatusCode::MISSING_RIGHT),
             Object::Thread(thread) => (ObjectType::Thread, thread.get().incarnation),
             Object::Task(task) => (ObjectType::Task, task.get().incarnation),
@@ -1330,7 +1525,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
     ) -> Result<bool, StatusCode> {
         let mut nested;
         let slots = if let Some(table) = table {
-            nested = self.slots.get(table)?.managed_cspace()?;
+            nested = self.slots.get(table)?.managed_cspace()?.access();
             &mut *nested
         } else {
             &mut *self.slots

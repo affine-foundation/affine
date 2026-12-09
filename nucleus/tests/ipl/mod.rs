@@ -83,7 +83,10 @@ pub fn run(
     run_suite(Suite::Memory, memory::run);
     run_suite(Suite::Frames, || frames::run(context, frames, roots));
     run_suite(Suite::Pool, || pool::run(context, frames, dat));
-    run_suite(Suite::CSpace, || cspace::run(context, frames));
+    run_suite(Suite::CSpace, || {
+        cspace::run(context, frames);
+        crate::sys::objects::ipl_cspace::run(context, frames, dat);
+    });
     run_suite(Suite::QSpinLock, || qspinlock::run(context, frames, dat));
     run_suite(Suite::Interrupt, || interrupt::ipl_tests::run(context));
     run_suite(Suite::Css, || {
@@ -110,11 +113,11 @@ pub fn run(
         scheduler::run_retirement(context, frames, dat, roots)
     });
     run_suite(Suite::Restart, || {
-        scheduler::run_restart(context, frames, dat, roots);
         roots.with_test_page(|region| {
             let region = crate::sys::task::ipl_tests::run(context, frames, dat, region);
             (region, ())
         });
+        scheduler::run_restart(context, frames, dat, roots);
     });
     run_suite(Suite::ProgramCall, || {
         ipc_benchmark::run(context, frames, dat)

@@ -4,8 +4,8 @@ Overview
 Identity
 --------
 
-Affine is a capability microkernel for z/Architecture. The kernel enforces
-exactly these things:
+Affine is a capability microkernel for z/Architecture. Its core
+responsibilities are:
 
 * protection and capability rights,
 * object lifetime and revocation,
@@ -14,10 +14,19 @@ exactly these things:
 * IPC, interrupt delivery and timers,
 * safe device operations.
 
-The kernel contains **no** filesystem, nameserver, pager policy, loader,
-allocator policy, or driver policy. Names, paging, allocation and storage are
-conventions of the root task and the services it starts. If a feature needs a
-policy decision, it is outside the kernel.
+The root task and its services implement naming, filesystem semantics,
+paging decisions, and allocation policy for the Regions and Pools they
+receive. The nucleus validates and maps the initial root ELF and publishes
+its initial capabilities. It implements priority scheduling and Budget
+enforcement. Userspace assigns priorities, Budgets, and CPU placement
+within its capability limits.
+
+The current mediated CSS binding builds channel programs in the nucleus.
+Its trusted code includes class-specific command formats, operation
+allowlists, and delegated ECKD extent checks. Userspace chooses drivers
+and implements higher-level device protocols. This binding leaves
+device-specific code in the nucleus alongside interrupt routing, DMA
+confinement, and fencing. See :doc:`binding/z-io` and :doc:`devices`.
 
 The central idea
 ----------------
@@ -104,7 +113,8 @@ Principles
 1. **One mechanism per job.** Two objects that differ only in queue depth are
    one object.
 2. **The kernel owns its own bookkeeping.** Pool-charged slabs hold it.
-   Userspace owns data memory and all policy.
+   The root task controls the distribution of its memory grants and
+   defines the operating system built on top of the kernel.
 3. **Long operations are restartable.** They use a cursor, not a companion
    object.
 4. **A fast path changes cost, never meaning.** Every hardware fast path has a

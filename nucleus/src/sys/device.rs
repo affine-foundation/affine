@@ -9,7 +9,7 @@ pub(crate) use lifecycle::ipl::check_transfer_owner;
 
 use super::objects::ObjectAccess;
 use crate::{
-    hal::zarch::cpu::clock::TimingFacilities,
+    hal::zarch::{cpu::clock::TimingFacilities, css::Claim},
     libk::object_ref::ObjectRef,
     mm::{
         dat::AddressSpace,
@@ -170,6 +170,7 @@ impl<'a, 'ipl> Device<'a, 'ipl> {
     pub(super) fn new_css(
         context: &mut KernelContext<'_>,
         pool: &Pool<'a, 'ipl>,
+        claim: Claim,
         info: CssDeviceInfo,
     ) -> Result<DeviceRef<'a, 'ipl>, PoolError> {
         let incarnation = pool.new_incarnation(context)?;
@@ -177,7 +178,7 @@ impl<'a, 'ipl> Device<'a, 'ipl> {
         let device = Self {
             incarnation,
             pool: account,
-            backend: Backend::Css(css::Device::new(info)),
+            backend: Backend::Css(css::Device::new(claim, info)),
         };
         ObjectRef::new(context, pool, device).map_err(|(error, device)| {
             device.pool.close(context);

@@ -29,6 +29,14 @@ reduces the next window's allowance. Debt can span more than one window.
 BUD-2 requires a bound that covers deferred preemption and indivisible
 kernel work. Qualification and publication through ``machine_info`` are open.
 
+Each scheduled live-DAT purge continuation handles at most one recorded CPU
+per poll. A local history entry causes one local purge and returns. A remote
+entry queues or polls one ``TlbPurge`` acknowledgement and returns. The
+continuation can therefore yield to the scheduler between CPUs instead of
+scanning the full Space history mask in one dispatch. This bounds the
+kernel-side scan work. The remote CPU's acknowledgement latency remains a
+separate platform qualification input.
+
 **Z-TIME-4.** ``[PoP]`` states that the CPU timer may stop under extreme I/O
 interference on some models. A thread can be charged less than the wall
 time it used. The CPU-time guarantee must account for the documented

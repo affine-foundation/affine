@@ -7,7 +7,7 @@ use crate::{
         facility::Facility,
         interrupt,
         inventory::{CPUS, LogicalCpuId},
-        sigp, spin,
+        irq, sigp, spin,
         uaccess::{self, AccessFault, Direction},
     },
     mm::dat::SpaceRef,
@@ -16,6 +16,7 @@ use crate::{
 };
 use affine_uf::address::VirtAddr;
 use core::{
+    cell::Cell,
     num::NonZeroU16,
     ptr,
     sync::atomic::{
@@ -52,7 +53,7 @@ pub(super) enum Workload {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum PeerUse {
+pub(crate) enum PeerUse {
     Dispatch,
     TemporaryCopy,
     ReturnedDispatch,
@@ -98,13 +99,13 @@ struct EditRequest<'request, 'a, 'ipl> {
     done: AtomicBool,
 }
 
-pub(super) struct EditGate {
+pub(crate) struct EditGate {
     release: AtomicBool,
     released: AtomicBool,
 }
 
 impl EditGate {
-    pub(super) fn release(&self, context: &KernelContext<'_>) {
+    pub(crate) fn release(&self, context: &KernelContext<'_>) {
         self.release.store(true, Release);
         while !self.released.load(Acquire) {
             spin::yield_slice(context.cpu());
@@ -114,7 +115,103 @@ impl EditGate {
 
 static EDIT_REQUEST: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 
-pub(super) fn with_peer_edit<T>(
+#[derive(Clone, Copy)]
+pub(super) enum RemotePurge {
+    Close,
+    Unmap { active: bool },
+    Revoke { active: bool, successor: bool },
+}
+
+impl RemotePurge {
+    pub(super) const CASES: [Self; 6] = [
+        Self::Close,
+        Self::Unmap { active: false },
+        Self::Unmap { active: true },
+        Self::Revoke {
+            active: false,
+            successor: true,
+        },
+        Self::Revoke {
+            active: true,
+            successor: true,
+        },
+        Self::Revoke {
+            active: true,
+            successor: false,
+        },
+    ];
+
+    fn active(self) -> bool {
+        matches!(
+            self,
+            Self::Unmap { active: true } | Self::Revoke { active: true, .. }
+        )
+    }
+
+    fn removes_leaf(self) -> bool {
+        !matches!(self, Self::Close)
+    }
+}
+
+struct RetirementRequest<'a, 'ipl> {
+    space: Cell<Option<SpaceRef<'a, 'ipl>>>,
+    entry: VirtAddr,
+    operation: RemotePurge,
+    acquired: AtomicBool,
+    committed: AtomicBool,
+    checked: AtomicBool,
+    gate: EditGate,
+}
+
+static RETIREMENT_REQUEST: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
+
+pub(super) fn with_delayed_purge(
+    context: &mut KernelContext<'_>,
+    space: SpaceRef<'_, '_>,
+    entry: VirtAddr,
+    operation: RemotePurge,
+    check: impl FnOnce(&mut KernelContext<'_>, &EditGate),
+) {
+    let peer = CPUS
+        .online_cpus()
+        .find(|cpu| cpu.logical_id != CPUS.bsp_id())
+        .unwrap();
+    let request = RetirementRequest {
+        space: Cell::new(Some(space)),
+        entry,
+        operation,
+        acquired: AtomicBool::new(false),
+        committed: AtomicBool::new(false),
+        checked: AtomicBool::new(false),
+        gate: EditGate {
+            release: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+        },
+    };
+    RETIREMENT_REQUEST.store(ptr::from_ref(&request).cast_mut().cast(), Release);
+    unsafe {
+        sigp::issue_bounded(
+            peer.address,
+            sigp::Order::ExternalCall,
+            NonZeroU16::new(256).unwrap(),
+        )
+    }
+    .unwrap();
+    while !request.acquired.load(Acquire) {
+        spin::yield_slice(context.cpu());
+    }
+    check(context, &request.gate);
+    assert!(request.gate.released.load(Acquire));
+    if operation.removes_leaf() {
+        request.committed.store(true, Release);
+        crate::hal::zarch::cpu::ipi::signal(peer).unwrap();
+    }
+    while !request.checked.load(Acquire) {
+        spin::yield_slice(context.cpu());
+    }
+}
+
+pub(crate) fn with_peer_edit<T>(
     context: &mut KernelContext<'_>,
     space: &SpaceRef<'_, '_>,
     removed: &[VirtAddr],
@@ -145,8 +242,7 @@ pub(super) fn with_peer_edit<T>(
     while !request.acquired.load(Acquire) {
         spin::yield_slice(context.cpu());
     }
-    let gate = (!matches!(use_kind, PeerUse::ActiveDispatch)).then_some(&request.gate);
-    let result = run(context, gate);
+    let result = run(context, Some(&request.gate));
     request.finished.store(true, Release);
     while !request.done.load(Acquire) {
         spin::yield_slice(context.cpu());
@@ -162,7 +258,8 @@ pub(super) fn secondary(context: &mut KernelContext<'_>) {
     if context.cpu().logical_id != peer.logical_id {
         return;
     }
-    for _ in PeerUse::CASES {
+    // Also cover dispatch admission, revocation, and a pending pager reply.
+    for _ in 0..PeerUse::CASES.len() + 3 {
         interrupt::wait_for_ipl_test(|| !EDIT_REQUEST.load(Acquire).is_null());
         let request = EDIT_REQUEST.load(Acquire).cast::<EditRequest<'_, '_, '_>>();
         // The BSP keeps the request and Space borrow alive until done.
@@ -175,37 +272,100 @@ pub(super) fn secondary(context: &mut KernelContext<'_>) {
         EDIT_REQUEST.store(ptr::null_mut(), Release);
         request.done.store(true, Release);
     }
+    for _ in RemotePurge::CASES {
+        interrupt::wait_for_ipl_test(|| !RETIREMENT_REQUEST.load(Acquire).is_null());
+        let request = RETIREMENT_REQUEST
+            .swap(ptr::null_mut(), Relaxed)
+            .cast::<RetirementRequest<'_, '_>>();
+        // Only the AP takes the transferred Space. The BSP retains the
+        // request until the AP's final access publishes release.
+        let request = unsafe { request.as_ref() }.unwrap();
+        let space = request.space.take().unwrap();
+        let cpu = context.cpu();
+        let hold = || {
+            request.acquired.store(true, Release);
+            while !request.gate.release.load(Acquire) {
+                spin::yield_slice(cpu);
+            }
+        };
+        space
+            .get()
+            .with_dispatch_primary(context, None, |_, _| {
+                assert!(space.get().has_cpu_history(cpu.logical_id));
+                copy_primary(&mut 0, request.entry).unwrap();
+                if request.operation.active() {
+                    hold();
+                    copy_primary(&mut 0, request.entry).unwrap();
+                }
+            })
+            .unwrap()
+            .unwrap();
+        let space = if request.operation.removes_leaf() {
+            Some(space)
+        } else {
+            space.close(context);
+            None
+        };
+        if !request.operation.active() {
+            irq::with_disabled(hold);
+        }
+        unsafe { irq::with_async_enabled(|| {}) };
+        request.gate.released.store(true, Release);
+        if let Some(space) = space {
+            interrupt::wait_for_ipl_test(|| request.committed.load(Acquire));
+            space
+                .get()
+                .with_dispatch_primary(context, None, |_, _| {
+                    assert_eq!(
+                        copy_primary(&mut 0, request.entry),
+                        Err(AccessFault::Translation)
+                    );
+                })
+                .unwrap()
+                .unwrap();
+            space.close(context);
+        }
+        request.checked.store(true, Release);
+    }
 }
 
 fn check_active_peer(context: &mut KernelContext<'_>, request: &EditRequest<'_, '_, '_>) {
     let space = request.space.get();
     let mut byte = 0;
+    let cpu = context.cpu();
     space
-        .with_dispatch_primary(context, None, || {
+        .with_dispatch_primary(context, None, |_, _| {
             let mut read = |address| copy_primary(&mut byte, address);
             for &address in request.removed {
                 read(address).unwrap();
             }
             read(request.retained).unwrap();
             request.acquired.store(true, Release);
-            let mut remaining = request.removed;
-            while !request.finished.load(Acquire) {
-                if let Some((&address, tail)) = remaining.split_first() {
-                    match read(address) {
-                        Ok(()) => {}
-                        Err(AccessFault::Translation) => remaining = tail,
-                        Err(error) => panic!("UNEXPECTED PEER COPY FAULT: {error:?}"),
-                    }
-                }
-                read(request.retained).unwrap();
+            while !request.gate.release.load(Acquire) {
+                spin::yield_slice(cpu);
             }
-            // Check the same CR1 attachment after every invalidation
-            // completes, before the return path can purge its TLB.
             for &address in request.removed {
-                assert_eq!(read(address), Err(AccessFault::Translation));
+                read(address).unwrap();
             }
-            read(request.retained).unwrap();
         })
+        .unwrap()
+        .unwrap();
+    request.gate.released.store(true, Release);
+    while !request.finished.load(Acquire) {
+        unsafe { irq::with_async_enabled(|| spin::yield_slice(cpu)) };
+    }
+    for &address in request.removed {
+        assert_eq!(
+            space.copy_from_user(context, core::slice::from_mut(&mut byte), address),
+            Err(crate::mm::dat::UserCopyError::Fault {
+                address,
+                copied: 0,
+                cause: AccessFault::Translation,
+            }),
+        );
+    }
+    space
+        .copy_from_user(context, core::slice::from_mut(&mut byte), request.retained)
         .unwrap();
 }
 
@@ -232,12 +392,13 @@ fn check_peer_copy(context: &mut KernelContext<'_>, request: &EditRequest<'_, '_
     let addresses = request.removed.iter().copied().chain([request.retained]);
     if matches!(request.use_kind, PeerUse::ReturnedDispatch) {
         space
-            .with_dispatch_primary(context, None, || {
+            .with_dispatch_primary(context, None, |_, _| {
                 assert!(space.has_cpu_history(cpu));
                 for address in addresses {
                     copy_primary(&mut byte, address).unwrap();
                 }
             })
+            .unwrap()
             .unwrap();
     } else {
         if dispatch {

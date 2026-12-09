@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
-use super::{Deadline, Delivery, LentWindows, Port, PortRef, Request, Thread, Wait, WaitTarget};
+use super::{Admission, CallError, Deadline, Delivery, LentWindows, Port, PortRef, Request, Thread, Wait, WaitTarget};
 use crate::{
     hal::zarch::cpu::clock::TimingFacilities,
     mm::{dat::UserCopyError, lineage::Lineage},
@@ -32,12 +32,12 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
         length: u64,
         deadline_ns: u64,
         timing: &TimingFacilities,
-    ) -> Result<Option<Delivery>, StatusCode> {
+    ) -> Result<Option<Delivery>, CallError> {
         let deadline = Deadline::decode(deadline_ns)?;
         let generation = self.next_wait_generation()?;
         let length = usize::try_from(length).map_err(|_| StatusCode::INVALID_ARGUMENT)?;
         if !(MESSAGE_HEADER_BYTES..=MESSAGE_RECORD_MAX_BYTES).contains(&length) {
-            return Err(StatusCode::INVALID_ARGUMENT);
+            return Err(StatusCode::INVALID_ARGUMENT.into());
         }
         let mut bytes = [0; MESSAGE_RECORD_MAX_BYTES];
         Self::primary_space(&self.domain.resources().space, &self.art)
@@ -46,12 +46,13 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
         let message =
             MessageRecord::from_send_bytes(&bytes[..length]).ok_or(StatusCode::INVALID_ARGUMENT)?;
         let view = message.view().ok_or(StatusCode::INVALID_ARGUMENT)?;
+        let mut objects = self.domain.resources().objects.try_access()
+            .ok_or(CallError::Contended)?;
         let mut transfers: IpcTransfers<'a, 'ipl> = [const { None }; MESSAGE_TRANSFERS_MAX];
-        let mut objects = self.domain.resources().objects.access();
         let (port, badge, lineage) = objects.port_authority(handle, Rights::WRITE)?;
         let (port, lineage) = lineage.retain_with(context, || port.try_clone())?;
         let target = WaitTarget::Port(port, lineage);
-        let prepared = (|| {
+        let prepared: Result<(), StatusCode> = (|| {
             for (position, transfer) in view.transfers().enumerate() {
                 let transfer = transfer.ok_or(StatusCode::INVALID_ARGUMENT)?;
                 transfers[position] = Some(match transfer.mode {
@@ -69,23 +70,22 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
         if let Err(status) = prepared {
             release_ipc_transfers(context, transfers);
             target.release(context);
-            return Err(status);
+            return Err(status.into());
         }
 
         // Until the Port links the wait, a revoker can only mark it revoked.
         let node = unsafe { &*wait };
         node.message.set(Some(message));
-        node.revoked
-            .store(false, core::sync::atomic::Ordering::Release);
         let result = unsafe { target.register_transfers(context, wait, &transfers) };
         node.transfers.set(transfers);
-        let result = result.and_then(|()| unsafe {
+        let result = result.map_err(CallError::from).and_then(|()| unsafe {
             target.queue().submit(
                 context,
                 wait,
                 Request::CallRecord { badge },
                 deadline,
                 timing,
+                Admission::Synchronous,
             )
         });
         match result {
@@ -100,7 +100,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                 node.message.set(None);
                 release_ipc_transfers(context, transfers);
                 target.release(context);
-                result.and(Err(StatusCode::INTERNAL_FAILURE))
+                Err(result.err().unwrap_or(StatusCode::INTERNAL_FAILURE.into()))
             }
         }
     }
@@ -116,9 +116,9 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
         slots_address: u64,
         deadline_ns: u64,
         timing: &TimingFacilities,
-    ) -> Result<Option<Delivery>, StatusCode> {
+    ) -> Result<Option<Delivery>, CallError> {
         if self.reply.is_some() {
-            return Err(StatusCode::BUSY);
+            return Err(StatusCode::BUSY.into());
         }
         let generation = self.next_wait_generation()?;
         let deadline = Deadline::decode(deadline_ns)?;
@@ -135,7 +135,8 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                 .map_err(user_copy_status)?;
             bytes.map(|slot| Some(u32::from_be_bytes(slot)))
         };
-        let objects = self.domain.resources().objects.access();
+        let objects = self.domain.resources().objects.try_access()
+            .ok_or(CallError::Contended)?;
         let (port, _, lineage) = objects.port_authority(handle, Rights::READ)?;
         let (port, lineage) = lineage.retain_with(context, || port.try_clone())?;
         drop(objects);
@@ -150,7 +151,10 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
         let result = unsafe {
             target
                 .register(context, wait)
-                .and_then(|()| target.queue().receive(context, wait, deadline, timing))
+                .map_err(CallError::from)
+                .and_then(|()| target.queue().receive(
+                    context, wait, deadline, timing, Admission::Synchronous,
+                ))
         };
         match result {
             Ok(None) => {
@@ -166,6 +170,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                 self.wait_generation = generation;
                 self.receive_record_call(context, port, lineage, token, receive)
                     .map(Some)
+                    .map_err(Into::into)
             }
             result => self.finish_receive(
                 context,

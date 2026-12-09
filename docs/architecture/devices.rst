@@ -23,8 +23,10 @@ identity and path information.
 interrupts and completions as Signals on a Port (SIG-1). A device has at most
 one binding per Port.
 
-**DEV-2.** A Device capability discovered at boot or hot-plug is delivered to
-the root task. Which driver gets it is a root-task decision.
+**DEV-2.** The root task receives DeviceInventory at IPL. It enumerates
+guest-visible endpoints, funds the Device capabilities it acquires, and
+decides which driver receives each capability. Acquired endpoints have
+one owner in the kernel, with claims retained through I/O fencing.
 
 Select the backend from the endpoint named by the Device capability.
 CSS subchannels can run storage and tape, channel-to-channel networking,

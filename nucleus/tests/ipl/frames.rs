@@ -72,6 +72,16 @@ pub fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>, roots: 
             PhysRange::from_start_len(PhysAddr::new(u64::from(cpu.prefix)), 8192).unwrap();
         assert!(!range.overlaps(lowcore));
     }
+    // The ceiling hides any higher free frames. Find a page below the
+    // occupied 65-page run, then verify that freeing it updates the summary.
+    let one = NonZeroUsize::MIN;
+    let free = frames.allocate(context, one, one, range.end()).unwrap();
+    let expected = free.physical();
+    assert!(expected.end() <= range.start());
+    unsafe { free.release(context) };
+    let free = frames.allocate(context, one, one, range.end()).unwrap();
+    assert_eq!(free.physical(), expected);
+    unsafe { free.release(context) };
     let second = frames.allocate(context, pages, alignment, ceiling).unwrap();
     assert!(!range.overlaps(second.physical()));
     assert_eq!(frames.root_usage(context).charged_bytes, 130 * PAGE_SIZE);

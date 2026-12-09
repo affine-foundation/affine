@@ -3,6 +3,7 @@
 
 use super::{
     boot::{BootAllocError, BootMemory, PAGE_SIZE},
+    dat::RetirementQueue,
     lineage::{
         self, CapabilitySlot, FirstDerivation, IndexedUse, Lineage, LineageIndex, LineageKey,
         LineageRecords, LiveUse, MappingUse, MappingUsePage, Page as LineagePage, PublishedUse,
@@ -31,12 +32,13 @@ use core::{
     slice,
     sync::atomic::{AtomicBool, Ordering},
 };
-use intrusive_collections::UnsafeRef;
+use intrusive_collections::{LinkedList, LinkedListAtomicLink, UnsafeRef, intrusive_adapter};
 
 use {crate::sys::signal::SignalRef, lineage::UseOwner};
 
 pub(crate) const FRAME_RANK: u8 = 3;
 const USE_INDEX_RANK: u8 = 5;
+pub(crate) const POOL_REAP_BATCH: usize = 16;
 
 pub struct FrameAllocator<'ipl> {
     ranges: &'ipl [PhysRange],
@@ -45,8 +47,10 @@ pub struct FrameAllocator<'ipl> {
     state: QSpinLock<FrameState<'ipl>, FRAME_RANK>,
     live_uses: QSpinLock<Uses, USE_INDEX_RANK>,
     lineage_pending: AtomicBool,
+    pools_pending: AtomicBool,
     revocation_pending: AtomicBool,
     revocation_started: AtomicBool,
+    pub(super) space_retirements: RetirementQueue,
     pub(crate) task_closes: crate::sys::task::CloseQueue,
 }
 
@@ -56,6 +60,7 @@ struct FrameState<'ipl> {
     root: Account,
     last_incarnation: u64,
     retired_lineage: RetiredRecords,
+    retired_pools: LinkedList<RetiredPool>,
     orphaned_revocations: RetiredRecords,
     lineage_index: LineageIndex,
 }
@@ -72,12 +77,16 @@ impl FrameState<'_> {
 }
 
 struct ChildPool {
+    retired: LinkedListAtomicLink,
+    address: PhysAddr,
     account: Account,
     parent: PoolId,
     references: usize,
     bitmap_index: usize,
     reaping: bool,
 }
+
+intrusive_adapter!(RetiredPool = UnsafeRef<ChildPool>: ChildPool { retired => LinkedListAtomicLink });
 
 const _: () = assert!(size_of::<ChildPool>() <= PAGE_SIZE as usize);
 
@@ -109,13 +118,16 @@ impl<'ipl> FrameAllocator<'ipl> {
                 root: Account::new(pages.get() as u64 * PAGE_SIZE, 1),
                 last_incarnation: 1,
                 retired_lineage: RetiredRecords::new(RetiredRecord::NEW),
+                retired_pools: LinkedList::new(RetiredPool::NEW),
                 orphaned_revocations: RetiredRecords::new(RetiredRecord::NEW),
                 lineage_index: LineageIndex::new(LineageRecords::NEW),
             }),
             live_uses: QSpinLock::new(Uses::new(IndexedUse::NEW)),
             lineage_pending: AtomicBool::new(false),
+            pools_pending: AtomicBool::new(false),
             revocation_pending: AtomicBool::new(false),
             task_closes: crate::sys::task::CloseQueue::new(),
+            space_retirements: RetirementQueue::new(),
             revocation_started: AtomicBool::new(false),
         };
         // finish_with_pool consumed the ledger and removed every extent
@@ -304,6 +316,8 @@ impl<'ipl> FrameAllocator<'ipl> {
             let address = run.physical.start();
             unsafe {
                 self.child(address).write(ChildPool {
+                    retired: LinkedListAtomicLink::new(),
+                    address,
                     account: Account::new(quota, incarnation),
                     parent,
                     references: 1,
@@ -375,13 +389,10 @@ impl<'ipl> FrameAllocator<'ipl> {
         let PoolId::Child(address) = pool else {
             return;
         };
-        let reap = self.state.with(context, |state, held| {
+        let reap = self.state.with(context, |_, _| {
             let child = unsafe { &mut *self.child(address) };
             child.references -= 1;
             if child.references == 0 && child.account.life != Life::Dead {
-                child.account.detach_thresholds(|signal, authority| {
-                    self.retire_pool_source(state, held, signal, authority)
-                });
                 child.account.life = Life::Closing;
             }
             self.claim_reap(pool)
@@ -389,14 +400,17 @@ impl<'ipl> FrameAllocator<'ipl> {
         self.reap_pools(context, reap);
     }
 
-    // Claim only while holding the allocator lock. The returned address stays
-    // reserved for this caller until it returns the quota and frees the page.
+    // Claim under the allocator lock. The address stays reserved while the
+    // caller or retirement queue owns the claim.
     fn claim_reap(&self, pool: PoolId) -> Option<PhysAddr> {
         let PoolId::Child(address) = pool else {
             return None;
         };
         let child = unsafe { &mut *self.child(address) };
-        if child.references != 0 || !child.account.idle() || child.reaping {
+        if child.references != 0
+            || child.reaping
+            || (!child.account.has_thresholds() && !child.account.idle())
+        {
             return None;
         }
         child.reaping = true;
@@ -408,26 +422,84 @@ impl<'ipl> FrameAllocator<'ipl> {
         context: &mut KernelContext<'_, HELD>,
         mut reap: Option<PhysAddr>,
     ) {
-        while let Some(address) = reap {
-            reap = self.state.with(context, |state, _| {
-                let child = unsafe { &*self.child(address) };
-                let parent = child.parent;
-                let index = child.bitmap_index;
-                let quota = if child.account.life == Life::Dead {
-                    0
-                } else {
-                    child.account.usage.total_bytes
-                };
-                // The child's descriptor charge pins the parent through
-                // this update, even if an earlier merge returned its quota.
-                let usage = &mut self.account(state, parent).usage;
-                usage.delegated_bytes -= quota;
-                usage.charged_bytes -= PAGE_SIZE;
-                state.bitmap.fill(index..index + 1, false);
-                state.allocated_pages -= 1;
-                self.claim_reap(parent)
-            });
+        for _ in 0..POOL_REAP_BATCH {
+            let Some(address) = reap else {
+                return;
+            };
+            reap = self
+                .state
+                .with(context, |state, held| self.reap_pool(state, held, address));
         }
+        if let Some(address) = reap {
+            self.state
+                .with(context, |state, _| self.defer_pool_reap(state, address));
+        }
+    }
+
+    /// The caller holds the allocator lock and owns the claim made by
+    /// claim_reap. The parent stays pinned by the descriptor charge.
+    fn reap_pool(
+        &self,
+        state: &mut FrameState<'_>,
+        held: &mut KernelContext<'_, FRAME_RANK>,
+        address: PhysAddr,
+    ) -> Option<PhysAddr> {
+        let child = unsafe { &mut *self.child(address) };
+        if child.account.detach_one_threshold(|signal, authority| {
+            self.retire_pool_source(state, held, signal, authority)
+        }) {
+            return Some(address);
+        }
+        if !child.account.idle() {
+            // An outstanding charge is now responsible for requesting reap again.
+            child.reaping = false;
+            return None;
+        }
+        let parent = child.parent;
+        let index = child.bitmap_index;
+        let quota = if child.account.life == Life::Dead {
+            0
+        } else {
+            child.account.usage.total_bytes
+        };
+        let usage = &mut self.account(state, parent).usage;
+        usage.delegated_bytes -= quota;
+        usage.charged_bytes -= PAGE_SIZE;
+        state.bitmap.fill(index..index + 1, false);
+        state.allocated_pages -= 1;
+        self.claim_reap(parent)
+    }
+
+    fn defer_pool_reap(&self, state: &mut FrameState<'_>, address: PhysAddr) {
+        // The claim excludes other reapers and the frame remains reserved.
+        let child = self.child(address);
+        state
+            .retired_pools
+            .push_back(unsafe { UnsafeRef::from_raw(child) });
+        self.pools_pending.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn reclaim_pool_batch(&self, context: &mut KernelContext<'_>) -> bool {
+        for _ in 0..POOL_REAP_BATCH {
+            if !self.pools_pending.load(Ordering::Acquire) {
+                return false;
+            }
+            let acquired = self.state.try_with(context, |state, held| {
+                if let Some(child) = state.retired_pools.pop_front() {
+                    let child = UnsafeRef::into_raw(child);
+                    let address = unsafe { (*child).address };
+                    if let Some(next) = self.reap_pool(state, held, address) {
+                        self.defer_pool_reap(state, next);
+                    }
+                }
+                self.pools_pending
+                    .store(!state.retired_pools.is_empty(), Ordering::Release);
+            });
+            if acquired.is_none() {
+                break;
+            }
+        }
+        self.pools_pending.load(Ordering::Acquire)
     }
 
     #[cfg(feature = "ipl-tests")]
@@ -462,6 +534,41 @@ impl<'ipl> FrameAllocator<'ipl> {
         ceiling: PhysAddr,
     ) -> Result<FrameRun<'_, 'ipl>, PoolError> {
         self.allocate_charged(context, pool, pages, alignment_pages, ceiling)
+    }
+
+    /// The live root charge pins the Pool. Reserve the whole copied path
+    /// before charging it so a failed reservation publishes no threshold crossing.
+    pub(super) fn try_allocate_dat_path<'a, const N: usize>(
+        &'a self,
+        context: &mut KernelContext<'_, 1>,
+        pool: PoolId,
+        requests: &[(NonZeroUsize, NonZeroUsize)],
+    ) -> Option<heapless::Vec<FrameRun<'a, 'ipl>, N>> {
+        let bytes = requests.iter().map(|(pages, _)| pages.get() as u64 * PAGE_SIZE).sum();
+        self.state.try_with(context, |state, held| {
+            self.account(state, pool).check_charge(bytes).ok()?;
+            let mut runs = heapless::Vec::new();
+            for &(pages, alignment) in requests {
+                match self.reserve_run(
+                    state,
+                    pool,
+                    pages,
+                    pages.get() as u64 * PAGE_SIZE,
+                    alignment.get() as u64 * PAGE_SIZE,
+                    PhysAddr::new(self.hhdm.physical_coverage_end()),
+                ) {
+                    Ok(run) => assert!(runs.push(run).is_ok()),
+                    Err(_) => {
+                        for run in runs {
+                            run.return_frames(state);
+                        }
+                        return None;
+                    }
+                }
+            }
+            self.account(state, pool).commit_charge(held, bytes, 0);
+            Some(runs)
+        }).flatten()
     }
 
     fn allocate_charged<const HELD: u8>(
@@ -671,7 +778,7 @@ impl<'ipl> FrameAllocator<'ipl> {
             return Ok(None);
         };
         let mut retained = Some(authority.admit()?);
-        let result = self.state.with(context, |state, held| {
+        let result = self.state.try_with(context, |state, held| {
             if authority.check_live().is_err() {
                 return Err(DatError::Revoked);
             }
@@ -708,7 +815,7 @@ impl<'ipl> FrameAllocator<'ipl> {
                 entry.as_ref().entry.register(index, identity, target);
             });
             Ok(Some(entry))
-        });
+        }).unwrap_or(Err(DatError::EditContended));
         if let Some(authority) = retained {
             authority.release(context);
         }
@@ -773,6 +880,14 @@ impl<'ipl> FrameAllocator<'ipl> {
         self.live_uses.with(context, |_, _| operation())
     }
 
+    pub(crate) fn try_publication_barrier<const HELD: u8, T>(
+        &self,
+        context: &mut KernelContext<'_, HELD>,
+        operation: impl FnOnce() -> T,
+    ) -> Option<T> {
+        self.live_uses.try_with(context, |_, _| operation())
+    }
+
     /// Commit the checked COPY slots and the reply use under the same
     /// barrier lock used to start revocation.
     ///
@@ -825,11 +940,11 @@ impl<'ipl> FrameAllocator<'ipl> {
         epoch: u64,
     ) -> Option<(UseOwner<'a, 'ipl>, NonZeroU64)> {
         use intrusive_collections::Bound;
-        self.state.with(context, |_, held| {
+        self.state.try_with(context, |_, held| {
             // The caller owns the branch. The allocator lock keeps the
             // cursor stable and the use index protects the owner record.
             let descendant = unsafe { branch.as_ref() }.swept_descendant(epoch)?;
-            self.live_uses.with(held, |index, _| {
+            self.live_uses.try_with(held, |index, _| {
                 let cursor = index.lower_bound(Bound::Included(&(descendant, 0)));
                 let entry = cursor.get()?;
                 let address = ptr::from_ref(entry).addr();
@@ -868,8 +983,8 @@ impl<'ipl> FrameAllocator<'ipl> {
                     PublishedUse::Window(thread) => UseOwner::Window(unsafe { thread.retain() }?),
                 };
                 Some((owner, descendant))
-            })
-        })
+            }).flatten()
+        }).flatten()
     }
 
     pub(super) fn set_lineage_slot(
@@ -898,13 +1013,16 @@ impl<'ipl> FrameAllocator<'ipl> {
         context: &mut KernelContext<'_>,
         record: NonNull<LineageRecord>,
     ) -> Result<u64, StatusCode> {
-        self.state.with(context, |state, held| {
-            self.live_uses.with(held, |_, _| {
-                self.revocation_started.store(true, Ordering::Release);
-                // The calling capability owns this record throughout the call.
-                unsafe { record.as_ref().begin_revocation(state.last_incarnation) }
+        self.state
+            .try_with(context, |state, held| {
+                self.live_uses.try_with(held, |_, _| {
+                    self.revocation_started.store(true, Ordering::Release);
+                    // The calling capability owns this record throughout the call.
+                    unsafe { record.as_ref().begin_revocation(state.last_incarnation) }
+                })
             })
-        })
+            .flatten()
+            .unwrap_or(Err(StatusCode::BUSY))
     }
 
     pub(super) fn sweep_lineage(
@@ -913,9 +1031,9 @@ impl<'ipl> FrameAllocator<'ipl> {
         record: NonNull<LineageRecord>,
         epoch: u64,
     ) -> Result<lineage::SweepStep, StatusCode> {
-        self.state.with(context, |state, _| unsafe {
+        self.state.try_with(context, |state, _| unsafe {
             record.as_ref().sweep(&state.lineage_index, epoch)
-        })
+        }).unwrap_or(Err(StatusCode::BUSY))
     }
 
     pub(super) fn complete_revocation(
@@ -924,10 +1042,10 @@ impl<'ipl> FrameAllocator<'ipl> {
         record: NonNull<LineageRecord>,
         epoch: u64,
     ) -> Result<(), StatusCode> {
-        self.state.with(context, |_, _| {
+        self.state.try_with(context, |_, _| {
             // The calling capability owns this record throughout the call.
             unsafe { record.as_ref().complete_revocation(epoch) }
-        })
+        }).unwrap_or(Err(StatusCode::BUSY))
     }
 
     pub(super) fn take_revoked_slot<'a>(
@@ -936,7 +1054,7 @@ impl<'ipl> FrameAllocator<'ipl> {
         branch: NonNull<LineageRecord>,
         epoch: u64,
     ) -> Option<crate::sys::objects::Capability<'a, 'ipl>> {
-        self.state.with(context, |state, held| {
+        self.state.try_with(context, |state, held| {
             let (slot, record) =
                 unsafe { branch.as_ref() }.descendant_slot(&state.lineage_index, epoch)?;
             let record = unsafe { record.as_ref() };
@@ -953,7 +1071,7 @@ impl<'ipl> FrameAllocator<'ipl> {
             }?;
             unsafe { record.set_slot(None) };
             Some(capability)
-        })
+        }).flatten()
     }
 
     fn drain_revoked_pool(
@@ -985,13 +1103,27 @@ impl<'ipl> FrameAllocator<'ipl> {
         context: &mut KernelContext<'_>,
         key: LineageKey,
     ) -> Result<Option<Lineage<'_, 'ipl>>, PoolError> {
-        self.state.with(context, |state, _| {
-            let cursor = state.lineage_index.find(&key);
-            let Some(record) = cursor.get() else {
-                return Ok(None);
-            };
-            unsafe { Lineage::pin_indexed(self, NonNull::from(record)) }
-        })
+        self.state.with(context, |state, _| self.pin_lineage(state, key))
+    }
+
+    pub(super) fn try_pin_revocation(
+        &self,
+        context: &mut KernelContext<'_>,
+        key: LineageKey,
+    ) -> Option<Result<Option<Lineage<'_, 'ipl>>, PoolError>> {
+        self.state.try_with(context, |state, _| self.pin_lineage(state, key))
+    }
+
+    fn pin_lineage(
+        &self,
+        state: &FrameState<'_>,
+        key: LineageKey,
+    ) -> Result<Option<Lineage<'_, 'ipl>>, PoolError> {
+        let cursor = state.lineage_index.find(&key);
+        let Some(record) = cursor.get() else {
+            return Ok(None);
+        };
+        unsafe { Lineage::pin_indexed(self, NonNull::from(record)) }
     }
 
     pub(super) fn queue_revocation(
@@ -1015,8 +1147,9 @@ impl<'ipl> FrameAllocator<'ipl> {
     }
 
     pub fn service_revocation(&self, context: &mut KernelContext<'_>) -> bool {
+        RetirementQueue::service(self, context);
         if !self.revocation_pending.load(Ordering::Acquire) {
-            return false;
+            return self.space_retirements.pending();
         }
         let work = self.state.with(context, |state, _| {
             let next = state.orphaned_revocations.pop_front();
@@ -1027,7 +1160,7 @@ impl<'ipl> FrameAllocator<'ipl> {
             Some((NonNull::new(UnsafeRef::into_raw(record)).unwrap(), epoch))
         });
         let Some((record, epoch)) = work else {
-            return false;
+            return self.space_retirements.pending();
         };
         let work = lineage::Revocation::from_record(self, unsafe { record.as_ref() }, epoch);
         let branch = unsafe { Lineage::from_queued(self, record) };
@@ -1037,7 +1170,8 @@ impl<'ipl> FrameAllocator<'ipl> {
                 lineage::RevocationStep::Pending => break,
                 lineage::RevocationStep::Complete => {
                     branch.release(context);
-                    return self.revocation_pending.load(Ordering::Acquire);
+                    return self.space_retirements.pending()
+                        || self.revocation_pending.load(Ordering::Acquire);
                 }
             }
         }
@@ -1224,6 +1358,13 @@ impl<'ipl> FrameAllocator<'ipl> {
             let base = range.start().get();
             offset -= pages_in(*range);
             let mut limit = range.end().get().min(ceiling.get()) & !(PAGE_SIZE - 1);
+            if bytes == PAGE_SIZE && alignment == PAGE_SIZE {
+                let end = offset + (limit.saturating_sub(base) / PAGE_SIZE) as usize;
+                let Some(free) = state.bitmap.last_clear(offset..end) else {
+                    continue;
+                };
+                limit = base + (free - offset + 1) as u64 * PAGE_SIZE;
+            }
             while let Some(start) = limit.checked_sub(bytes) {
                 let start = start & !(alignment - 1);
                 if start < base {
@@ -1360,15 +1501,17 @@ impl<'allocator, 'ipl> FrameRun<'allocator, 'ipl> {
 
     pub unsafe fn release<const HELD: u8>(self, context: &mut KernelContext<'_, HELD>) {
         let reap = self.allocator.state.with(context, |state, _| {
-            state
-                .bitmap
-                .fill(self.first..self.first + self.pages, false);
-            state.allocated_pages -= self.pages;
+            self.return_frames(state);
             let account = self.allocator.account(state, self.pool);
             account.usage.charged_bytes -= self.physical.byte_len();
             self.allocator.claim_reap(self.pool)
         });
         self.allocator.reap_pools(context, reap);
+    }
+
+    fn return_frames(&self, state: &mut FrameState<'_>) {
+        state.bitmap.fill(self.first..self.first + self.pages, false);
+        state.allocated_pages -= self.pages;
     }
 }
 

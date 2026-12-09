@@ -52,7 +52,9 @@ aligned, increasing and entirely within one known CPU stack. Return
 addresses must lie within the linked kernel text. An assembly entry frame
 can end the chain. Inlined and tail-called functions may be absent.
 Machine-check capture obeys the MCIC validity bits for the old PSW and
-GPRs and skips stack walking. Release ELFs retain source line tables.
+GPRs and skips stack walking. For system damage the record retains the
+raw MCIC and marks saved context unavailable. Release ELFs retain source
+line tables.
 With the matching nucleus ELF, pass the saved PSW address or adjusted
 return addresses to ``llvm-symbolizer --obj=affine``. Subtract one from
 each return address to resolve the preceding call instruction.
@@ -107,6 +109,12 @@ CPU. All operands are hexadecimal. This mode overrides the interruption
 masks so a test can exercise Affine's terminal handling in other contexts.
 It models interruption delivery and the saved evidence. With
 ``OSTAILOR AFFINE``, inspect the crash at the resulting disabled wait.
+
+The CSS stress suite exercises channel-report recovery with active I/O.
+It also boots separate guests for terminal cases involving incomplete
+saved state, a channel report outside the allowed checkpoints, and
+system damage on a secondary CPU. It checks the CPU address, MCIC,
+saved-context flags and crash wait in the Hyperion decode.
 
 Hardware debugging
 ------------------

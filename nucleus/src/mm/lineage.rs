@@ -620,11 +620,11 @@ impl<'a, 'ipl> Revocation<'a, 'ipl> {
     }
 
     pub fn step(&self, context: &mut KernelContext<'_>) -> RevocationStep {
-        let lineage = match self.allocator.pin_revocation(context, self.branch) {
-            Ok(Some(lineage)) => lineage,
+        let lineage = match self.allocator.try_pin_revocation(context, self.branch) {
+            Some(Ok(Some(lineage))) => lineage,
             // A retired branch has no live descendants. Its incarnation is never reused.
-            Ok(None) => return RevocationStep::Complete,
-            Err(_) => return RevocationStep::Pending,
+            Some(Ok(None)) => return RevocationStep::Complete,
+            Some(Err(_)) | None => return RevocationStep::Pending,
         };
         let step = self.step_pinned(context, &lineage);
         lineage.release(context);
@@ -650,6 +650,7 @@ impl<'a, 'ipl> Revocation<'a, 'ipl> {
                     RevocationStep::Complete
                 };
             }
+            Err(StatusCode::BUSY) => return RevocationStep::Pending,
             // A concurrent continuation already closed this epoch.
             Err(_) => return RevocationStep::Complete,
         };
@@ -985,7 +986,7 @@ impl<'a, 'ipl> Lineage<'a, 'ipl> {
             }
             UseOwner::Mapping(space, address) => {
                 let detached = space.revoke_mapping(context, address, descendant);
-                space.close(context);
+                space.retire_after_revocation(context);
                 detached
             }
             UseOwner::Reply(port, entry) => {

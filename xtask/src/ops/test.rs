@@ -1,5 +1,6 @@
 mod css;
 mod ctc;
+mod machine_check;
 pub(crate) mod media;
 mod root;
 
@@ -117,6 +118,9 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
         }),
     )?;
     stage_dasd_fixture(&cfg, &test_dir, true)?;
+    if args.css_stress {
+        css::stage_large_inventory(&test_dir)?;
+    }
     let mut ctc = ctc::Pair::stage(&test_dir)?;
     let mut stress = args.css_stress.then(css::Stress::default);
     run_ipl(&cfg, &test_dir, timeout, |console, input| {
@@ -141,6 +145,9 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
         args.cpus,
         test_dir.join("hercules.log").display()
     );
+    if args.css_stress {
+        machine_check::terminal_cases(&fixture, &test_dir.join("machine-check"), &nucleus)?;
+    }
     Ok(())
 }
 
@@ -377,11 +384,7 @@ fn wait_for_result(
         if complete.contains("AFNSYFE001X") {
             ensure!(
                 expected_abend.is_some_and(|diagnostic| {
-                    complete.lines().any(|line| {
-                        line.split_once(" C000 ").is_some_and(|(_, record)| {
-                            record.split_ascii_whitespace().next() == Some(diagnostic)
-                        })
-                    })
+                    complete.lines().any(|line| terminal_diagnostic(line, diagnostic))
                 }),
                 "nucleus failed during IPL",
             );
@@ -397,4 +400,21 @@ fn wait_for_result(
         }
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn terminal_diagnostic(line: &str, diagnostic: &str) -> bool {
+    let mut fields = line.split_ascii_whitespace();
+    if fields.next() == Some("Q") {
+        return fields.nth(2).is_some_and(|cpu| cpu.starts_with('C'))
+            && fields.next() == Some(diagnostic);
+    }
+    // The lowcore record also survives loss of the emergency console.
+    line.starts_with("HHC00832I ")
+        && line
+            .split_once(": AFNSYFE001X ")
+            .is_some_and(|(_, record)| {
+                record.split(" | ").any(|part| {
+                    part.split_ascii_whitespace().next() == Some(diagnostic)
+                })
+            })
 }

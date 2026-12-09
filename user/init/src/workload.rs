@@ -56,6 +56,7 @@ pub const DASD_READ: u64 = 33;
 pub const DASD_SERVER_GONE: u64 = 34;
 pub const ECHO_REPLY_RECEIVE: u64 = 35;
 pub const HOLD_TASK_REPLY: u64 = 36;
+pub const SECONDARY_PAGE_FAULT: u64 = 37;
 pub const TASK_REPLY_HELD: u64 = 0xAFC1;
 pub const DASD_RECORD_BYTES: u16 = 80;
 pub const DASD_LABEL: [u8; 10] = [0xE5, 0xD6, 0xD3, 0xF1, 0xC1, 0xC6, 0xD5, 0xC4, 0xD4, 0xC1];

@@ -7,7 +7,7 @@ use crate::hal::zarch::cpu::{
     program_fault::ProgramFault,
     user::{Event, UserEntry},
 };
-use crate::sys::panic::terminate_with;
+use crate::sys::{panic::terminate_with, syscall};
 use affine_messages::ids;
 use core::ptr;
 
@@ -22,6 +22,7 @@ pub(super) extern "C" fn program(frame: &mut InterruptFrame) {
             frame.psw.address,
             &frame.access_regs,
             &cpu.facilities,
+            |asce| unsafe { syscall::fault_space_incarnation(cpu, asce) },
         );
         user.finish(frame, Event::Fault(fault));
         return;

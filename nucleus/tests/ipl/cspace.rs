@@ -2,6 +2,7 @@
 // Copyright (C) 2026 assembler-0
 
 use crate::{
+    libk::paged_array::{GrowError, PagedArray},
     mm::{
         boot::PAGE_SIZE,
         frames::FrameAllocator,
@@ -15,6 +16,7 @@ use affine_uf::{object::Handle, status::StatusCode};
 pub fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>) {
     let root = frames.root_pool();
     let baseline = root.usage(context).unwrap();
+    check_growth_boundary(context, &root);
     let storage = root.split(context, 8 * PAGE_SIZE).unwrap();
     let target_storage = root.split(context, 4 * PAGE_SIZE).unwrap();
     let initial = storage.usage(context).unwrap();
@@ -128,6 +130,45 @@ pub fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>) {
     check_directory_boundary(context, frames);
     check_move_model(context, frames);
     check_slot_reservation(context, frames);
+}
+
+#[inline(never)]
+fn check_growth_boundary(context: &mut KernelContext<'_>, root: &Pool<'_, '_>) {
+    let slots_per_page = PagedArray::<u64>::elements_per_page();
+    let initial = 254 * slots_per_page;
+    let maximum = 258 * slots_per_page;
+    // 258 leaves, the root and its two directories.
+    let quota = 261 * PAGE_SIZE;
+    for (bytes, expected) in [(quota, Ok(())), (quota - PAGE_SIZE, Err(PoolError::OutOfPool))] {
+        let pool = root.split(context, bytes).unwrap();
+        let mut table = PagedArray::<u64>::new(context, &pool, initial, maximum).unwrap();
+        *table.get_mut(initial - 1).unwrap() = 42;
+        let before = pool.usage(context).unwrap();
+        let mut growth = table.reserve_growth(maximum).unwrap().unwrap();
+        let result = loop {
+            assert_eq!(table.len(), initial);
+            match table.reserve_growth_page(context, &mut growth) {
+                Ok(false) => {}
+                Ok(true) => break Ok(()),
+                Err(GrowError::Allocation(error)) => break Err(error),
+                Err(error) => panic!("UNEXPECTED CSPACE GROWTH ERROR {error:?}"),
+            }
+        };
+        assert_eq!(result, expected);
+        if result.is_ok() {
+            table.publish_growth(&mut growth);
+            assert_eq!(pool.usage(context).unwrap().charged_bytes, quota);
+            assert_eq!(table.get(maximum - 1), Some(&0));
+        } else {
+            while !growth.discard(context) {}
+            assert_eq!(pool.usage(context).unwrap(), before);
+            assert_eq!(table.len(), initial);
+        }
+        assert_eq!(table.get(initial - 1), Some(&42));
+        table.destroy(context, |_, _| {});
+        assert_eq!(pool.usage(context).unwrap().charged_bytes, 0);
+        pool.close(context);
+    }
 }
 
 fn check_slot_reservation(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>) {

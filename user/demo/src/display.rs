@@ -159,6 +159,10 @@ fn execute(
                 terminal.wait_events()?;
             }
         }
+        #[cfg(feature = "recovery-test")]
+        Action::CrashConsole => unsafe {
+            core::arch::asm!(".short 0", "0: j 0b", options(noreturn, nostack))
+        },
         _ => return Err(StatusCode::INTERNAL_FAILURE),
     }
     Ok(false)

@@ -38,10 +38,28 @@ impl<T> RetiredRef<'_, '_, T> {
         self.0.get()
     }
 
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        // The final decrement acquired the prior owners' releases. A
+        // published lookup can still read the count, but cannot borrow T.
+        let ObjectRef(record) = &self.0;
+        unsafe { &mut *ptr::addr_of_mut!((*record.as_ptr()).value) }
+    }
+
     pub(crate) fn finish<const RANK: u8>(self, context: &mut KernelContext<'_, RANK>) {
         let Record { backing, value, .. } = unsafe { self.0.take_record() };
         drop(value);
         unsafe { backing.release(context) };
+    }
+}
+
+impl<'a, 'ipl, T> RetiredRef<'a, 'ipl, T> {
+    pub(crate) fn into_raw(self) -> *const T {
+        self.0.into_raw()
+    }
+
+    /// The pointer carries the unique retired reference transferred by `into_raw`.
+    pub(crate) unsafe fn from_raw(value: *const T) -> Self {
+        Self(unsafe { ObjectRef::from_raw(value) })
     }
 }
 
@@ -145,8 +163,7 @@ impl<'a, 'ipl, T> ObjectRef<'a, 'ipl, T> {
     /// the value or freeing the page.
     pub(crate) unsafe fn retain_published(address: NonNull<()>) -> Option<Self> {
         let record = address.cast::<Record<'a, 'ipl, T>>();
-        unsafe { record.as_ref() }
-            .references
+        unsafe { &*ptr::addr_of!((*record.as_ptr()).references) }
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 if count == 0 {
                     None

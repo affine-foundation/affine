@@ -650,10 +650,10 @@ pub fn check_shared_region(
     let before_retirement = frames.root_usage(context);
     let mut retirement = space.retire().unwrap();
     assert_eq!(frames.root_usage(context), before_retirement);
-    assert_eq!(retirement.step(context), SpaceRetirementStep::Invalidated);
+    assert_eq!(retirement.step(context, false), SpaceRetirementStep::Invalidated);
     assert_eq!(frames.root_usage(context), before_retirement);
     assert!(!dat.boot_mapping(context, alias).unwrap().writable);
-    while retirement.step(context) != SpaceRetirementStep::Complete {}
+    while retirement.step(context, false) != SpaceRetirementStep::Complete {}
     retirement.finish(context);
 
     assert_eq!(dat.boot_mapping(context, alias), Some(initial_alias));

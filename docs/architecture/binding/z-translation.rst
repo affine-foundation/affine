@@ -59,23 +59,45 @@ Scoping (INV-5, INV-6)
    * - More than one CPU
      - IPTE or IDTE without LC (hardware broadcast). Still no kernel IPI.
    * - Whole Space torn down
-     - IDTE with clearing-by-ASCE (LC if the mask allows).
-   * - Live entry replacement
-     - Use CSPG with the TLB bit for direct-map edits and as a fallback
-       where selective invalidation is unavailable. Reserve these edits
-       for operations that can afford a configuration-wide TLB purge.
+     - Scheduler retirement uses acknowledged local PTLB on each CPU in
+       the mask once the last Space reference is gone. Synchronous destruction
+       uses IDTE with clearing-by-ASCE (LC if the mask allows).
+   * - Scheduled unmap, protection, replacement, and in-place revocation
+     - Close dispatch admission and wait for acknowledged local PTLB before
+       editing user tables. Direct-map permission changes still use CSPG
+       with the TLB bit.
+   * - Mapping revocation with a successor root
+     - Publish a private root and copied path for the changed leaf. Existing
+       attachments finish on the old root. Reclaim the old path after the
+       old root's recorded CPUs complete their local purges.
 
-The kernel's own IPIs are needed only for the window protocol
-(:doc:`z-windows`), not for page-table invalidation.
+Scheduler retirement can run other Threads while a CPU has yet to acknowledge
+PTLB. The retired Space retains its tables and mapping pins through the last
+acknowledgement. This uses the same external-call interrupt as the separate
+window purge protocol (:doc:`z-windows`).
 
 For capability-managed Spaces, the first CPU attachment records its history
 bit under the Space edit lock before installing the root. Subsequent
-attachments on the same CPU already have a recorded history bit. Unmap
-and mapping revocation choose their invalidation scope under that lock.
-Holding an additional Space reference alone does not require a broadcast.
+attachments to that root on the same CPU already have a recorded history bit.
+Successor publication under the same lock admits new attachments to the new
+root. The old path keeps distinct table origins at each changed level. A TLB
+entry for the changed leaf matches the old page-table origin, while entries
+for unchanged subtrees remain valid for either root (PoP, pp. 3-66–3-68).
+Mapping edits wait until the old root is retired so shared subtrees and their
+backing stay live. Holding an additional Space reference alone does not
+require a broadcast.
+
+Dispatch snapshots the attached user ASCEs before installing CR1.
+SVC resolves the effective Space using CR1 and that dispatch snapshot.
+The program-interruption handler associates a page translation fault with
+the attached Space using CR1 or CR7, as indicated by the translation
+exception and access registers. It records the Space incarnation before
+the dispatch restores the control registers. CR13 designates the home
+Space and its tables have their own invalidation path.
 
 A kernel copy on a CPU with no recorded attachment marks that CPU before
-loading CR1. With local clearing available, it restores CR1 and purges the
+loading CR1. The copy reuses the attachment's ASCE for every chunk. With
+local clearing available, it restores CR1 and purges the
 executing CPU's TLB with PTLB before removing the mark, including when the
 copy faults. The mark remains if that CPU already had a recorded attachment.
 
@@ -85,8 +107,9 @@ userspace and purges that CPU's TLB after restoring the supervisor registers.
 The purge covers both the primary and any PC-ss callee Space before either
 temporary mark is removed. This limits broadcasts caused by idle peers and
 preserves reuse of translations on the first CPU. A live edit still covers
-CPUs with an active dispatch or copy. With facility 51 disabled, edits
-use the configuration-wide path and dispatches keep their history.
+CPUs with an active dispatch or copy. With facility 51 disabled,
+dispatches keep their history and synchronous edits use configuration-wide
+invalidation.
 
 Ranges
 ------
@@ -98,29 +121,18 @@ The kernel splits ranges at 1 MiB boundaries. The instruction is
 interruptible and updates ``R2`` and ``R3`` so that re-execution resumes
 (``[PoP]``). The kernel simply re-executes it.
 
-Range unmap groups up to four adjacent Region mappings in a single page
-table when facilities 13 and 51 permit local range invalidation and the
-dispatch slice has time left. A configuration-wide edit can detach a page
-table in one instruction when every live entry belongs to the range and
-there are at most eight non-executable Region mappings to release. Other
-configuration-wide leaf edits use single-page IPTE. Each step completes
-invalidation before releasing backing, then checks the dispatch timer.
-Range unmap stops the batch after a configuration-wide edit. An unmap
-continuation that finds the Space edit lock held yields before editing
-the table or changing its cursor. Once it acquires the lock, hardware
-invalidation still completes synchronously. If removing
-leaves empties a page table, the single-mapping and range syscall paths
-revisit its address on a later dispatch. They recheck the current table
-under the Space edit lock before detaching it. A whole-branch removal
-already covers its descendant translations in one instruction.
+Scheduled range unmap groups up to four adjacent Region mappings once
+the recorded CPUs have purged. Each group releases its backing and
+checks the dispatch timer. A contended continuation yields before
+changing the table or cursor. If a batch empties a page table, a later
+dispatch rechecks the table under the edit lock before detaching it.
 
 Empty-table reclamation detaches the highest parent entry whose subtree
-can be discarded. IDTE invalidates that entry and drains all descendant
-translations before any table is released. Facilities 4 and 5 affect
-selectivity. Facility 3 supplies the instruction. Region-first detachment
-uses CSPG because Hyperion 4.9 decodes a different region-first index mask
-from the PoP. That fallback purges the configuration even for a Space used
-on one CPU.
+can be discarded. Synchronous reclamation uses IDTE to invalidate that
+entry and drain its descendant translations. Facilities 4 and 5 affect
+selectivity. Facility 3 supplies the instruction. Synchronous region-first
+detachment uses CSPG because Hyperion 4.9 decodes a different region-first
+index mask from the PoP.
 
 Invalid to valid (INV-3)
 ------------------------
@@ -148,9 +160,11 @@ the executing CPU's prefix.
 Reuse (INV-4)
 -------------
 
-**Z-INV-5.** A frame is returned to its owner only after the IPTE, IDTE or
-CSPG that covered it has returned (Z-INV-1) and, if windows reference it,
-after the window protocol for the thread set has completed (:doc:`z-windows`).
+**Z-INV-5.** A frame is returned to its owner after the invalidation covering
+it completes. Synchronous edits wait for IPTE, IDTE or CSPG (Z-INV-1).
+Scheduled edits and retirement wait for acknowledgement from every
+CPU that might cache the Space. When windows reference the frame,
+the window protocol for the thread set must also complete (:doc:`z-windows`).
 
 Execute protection (MEM-7)
 --------------------------

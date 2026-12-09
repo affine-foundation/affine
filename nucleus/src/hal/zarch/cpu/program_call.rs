@@ -10,7 +10,7 @@ use super::{
 use crate::{
     mm::{
         boot::PAGE_SIZE,
-        dat::{AddressSpace, SpaceRef},
+        dat::{AddressSpace, LinkageRoot, SpaceRef},
         frames::FrameRun,
         hhdm::KERNEL_VIRTUAL_OFFSET,
         pool::Pool,
@@ -211,7 +211,8 @@ struct Storage<'a, 'ipl> {
     first: FrameRun<'a, 'ipl>,
     second: FrameRun<'a, 'ipl>,
     tables: FrameRun<'a, 'ipl>,
-    callee: SpaceRef<'a, 'ipl>,
+    caller: LinkageRoot<'a, 'ipl>,
+    callee: LinkageRoot<'a, 'ipl>,
     registers: Registers,
 }
 
@@ -235,7 +236,7 @@ impl<'a, 'ipl> ProgramCall<'a, 'ipl> {
     pub fn allocate(
         context: &mut KernelContext<'_>,
         pool: &Pool<'a, 'ipl>,
-        caller: &AddressSpace<'a, 'ipl>,
+        caller: &SpaceRef<'a, 'ipl>,
         callee: &SpaceRef<'a, 'ipl>,
         entry: VirtAddr,
     ) -> Result<Self, StatusCode> {
@@ -246,7 +247,7 @@ impl<'a, 'ipl> ProgramCall<'a, 'ipl> {
     pub(crate) fn allocate_basic(
         context: &mut KernelContext<'_>,
         pool: &Pool<'a, 'ipl>,
-        caller: &AddressSpace<'a, 'ipl>,
+        caller: &SpaceRef<'a, 'ipl>,
         callee: &SpaceRef<'a, 'ipl>,
         entry: VirtAddr,
     ) -> Result<Self, StatusCode> {
@@ -256,7 +257,7 @@ impl<'a, 'ipl> ProgramCall<'a, 'ipl> {
     fn allocate_for(
         context: &mut KernelContext<'_>,
         pool: &Pool<'a, 'ipl>,
-        caller: &AddressSpace<'a, 'ipl>,
+        caller: &SpaceRef<'a, 'ipl>,
         callee: &SpaceRef<'a, 'ipl>,
         entry: VirtAddr,
         call: CallType,
@@ -264,9 +265,7 @@ impl<'a, 'ipl> ProgramCall<'a, 'ipl> {
         if !context.cpu().facilities.has(Facility::AsnLxReuse) {
             return Err(StatusCode::UNSUPPORTED);
         }
-        let caller_asce = caller.asce();
-        let callee_asce = callee.get().asce();
-        if caller_asce == callee_asce {
+        if ptr::eq(caller.get(), callee.get()) {
             return Err(StatusCode::INVALID_ARGUMENT);
         }
         if entry.get() >= KERNEL_VIRTUAL_OFFSET
@@ -297,8 +296,18 @@ impl<'a, 'ipl> ProgramCall<'a, 'ipl> {
                 return Err(error.into());
             }
         };
-        let callee = match callee.try_clone() {
-            Ok(callee) => callee,
+        let roots = (|| {
+            let caller = caller.pin_linkage(context)?;
+            match callee.pin_linkage(context) {
+                Ok(callee) => Ok((caller, callee)),
+                Err(error) => {
+                    caller.release(context);
+                    Err(error)
+                }
+            }
+        })();
+        let (caller, callee) = match roots {
+            Ok(roots) => roots,
             Err(error) => {
                 unsafe {
                     tables.release(context);
@@ -308,6 +317,8 @@ impl<'a, 'ipl> ProgramCall<'a, 'ipl> {
                 return Err(error.into());
             }
         };
+        let caller_asce = caller.get().asce();
+        let callee_asce = callee.get().asce();
         let real = tables.physical().start().get() as u32;
         let addr = |offset: usize| real + offset as u32;
         let second_origin = second.physical().start().get() as u32;
@@ -428,6 +439,7 @@ impl<'a, 'ipl> ProgramCall<'a, 'ipl> {
             (&raw mut (*storage).first).write(first);
             (&raw mut (*storage).second).write(second);
             (&raw mut (*storage).tables).write(tables);
+            (&raw mut (*storage).caller).write(caller);
             (&raw mut (*storage).callee).write(callee);
             (&raw mut (*storage).registers).write(registers);
             Ok(Self(NonNull::new_unchecked(storage)))
@@ -485,11 +497,13 @@ impl<'a, 'ipl> ProgramCall<'a, 'ipl> {
             let first = (&raw const (*storage).first).read();
             let second = (&raw const (*storage).second).read();
             let tables = (&raw const (*storage).tables).read();
+            let caller = (&raw const (*storage).caller).read();
             let callee = (&raw const (*storage).callee).read();
             first.release(context);
             second.release(context);
             tables.release(context);
-            callee.close(context);
+            callee.release(context);
+            caller.release(context);
         }
     }
 }

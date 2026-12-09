@@ -87,6 +87,7 @@ fn probe<'a, 'ipl>(
             Context::run_raw(&raw mut registers, timer, art, None)
         })
         .map_err(|error| error.record())?
+        .expect("UNCONTENDED IPL TEST SPACE")
         .map_err(|error| error.record())
     })
     .map_err(|error| error.record())?;

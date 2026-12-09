@@ -114,10 +114,10 @@ pub(super) fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>, 
     for gate in [Gate::Stacking, Gate::Basic] {
         let linkage = match gate {
             Gate::Stacking => {
-                ProgramCall::allocate(context, &pool, caller.get(), &callee, CALLEE_CODE)
+                ProgramCall::allocate(context, &pool, &caller, &callee, CALLEE_CODE)
             }
             Gate::Basic => {
-                ProgramCall::allocate_basic(context, &pool, caller.get(), &callee, basic)
+                ProgramCall::allocate_basic(context, &pool, &caller, &callee, basic)
             }
             Gate::Scheduled => unreachable!(),
         }

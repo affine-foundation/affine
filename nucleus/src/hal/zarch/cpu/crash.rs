@@ -31,13 +31,18 @@ pub(super) fn program(frame: &InterruptFrame, interruption: u32) -> CrashRecord 
 }
 
 pub(super) fn machine_check(mcic: u64) -> CrashRecord {
-    // PoP Chapter 11 divides the old PSW validity across four MCIC bits.
+    // PoP Chapter 11. System damage makes the saved context and its
+    // validity bits meaningless.
+    const SYSTEM_DAMAGE: u64 = 1 << 63;
     const PSW_ADDRESS: u64 = 1 << (63 - 23);
     const PSW_MASK: u64 = (1 << (63 - 20)) | (1 << (63 - 21)) | (1 << (63 - 22)) | PSW_ADDRESS;
     const GENERAL_REGISTERS: u64 = 1 << (63 - 28);
 
     let mut report = CrashRecord::new(Cause::MachineCheck);
     report.interruption = mcic;
+    if mcic & SYSTEM_DAMAGE != 0 {
+        return report;
+    }
     let lc = lowcore::current();
     if mcic & PSW_MASK == PSW_MASK {
         report.psw_mask =

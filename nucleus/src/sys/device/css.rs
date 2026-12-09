@@ -9,7 +9,7 @@ mod engine;
 
 use super::{DeviceRef, Reply, Scope, lifecycle::TransferState};
 use crate::{
-    hal::zarch::css::{DmaBuffer, Input, Quarantined, QuarantinedConfiguration, Transfer},
+    hal::zarch::css::{Claim, DmaBuffer, Input, Quarantined, QuarantinedConfiguration, Transfer},
     mm::lineage::{Lineage, LiveUse},
     sync::{KernelContext, QSpinLock},
 };
@@ -35,16 +35,18 @@ pub(super) struct Device<'a, 'ipl> {
     listen_use: LiveUse,
     dma_uses: [LiveUse; 2],
     runtime: QSpinLock<Runtime<'a, 'ipl>, 1>,
+    _claim: Claim,
 }
 
 impl Device<'_, '_> {
-    pub(super) fn new(info: CssDeviceInfo) -> Self {
+    pub(super) fn new(claim: Claim, info: CssDeviceInfo) -> Self {
         Self {
             info,
             live_use: LiveUse::new(),
             listen_use: LiveUse::new(),
             dma_uses: [const { LiveUse::new() }; 2],
             runtime: QSpinLock::new(Runtime::default()),
+            _claim: claim,
         }
     }
 

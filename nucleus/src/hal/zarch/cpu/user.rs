@@ -33,6 +33,11 @@ use core::{
 pub enum Event {
     Interrupted,
     SliceExpired,
+    RetryContended,
+    ObjectCall {
+        call: crate::sys::syscall::Call,
+        contended: bool,
+    },
     Yield,
     Exit(u64),
     ThreadControl {
@@ -56,6 +61,15 @@ pub enum Event {
         handle: Handle,
         target: UnmapTarget,
     },
+    SpaceEdit {
+        handle: Handle,
+        edit: SpaceEdit,
+    },
+    CSpaceGrow {
+        handle: Handle,
+        slots: u32,
+    },
+    CSpaceCreate(crate::sys::objects::CSpaceCreation),
     Capability {
         handle: Handle,
         close: bool,
@@ -67,6 +81,21 @@ pub enum Event {
 pub enum UnmapTarget {
     Single(VirtAddr),
     Range(VirtRange),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpaceEdit {
+    Protect {
+        address: VirtAddr,
+        region: Handle,
+        rights: Rights,
+    },
+    Replace {
+        address: VirtAddr,
+        region: Handle,
+        expected: u64,
+        rights: Rights,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

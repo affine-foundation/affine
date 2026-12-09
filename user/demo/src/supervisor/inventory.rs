@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use super::slots::Slots;
 use affine_uf::{
     bootstrap::Manifest,
+    css,
     device::CssDeviceInfo,
     object::{Handle, ObjectType},
     status::StatusCode,
-    syscall::DEVICE_CSS_INFO,
 };
-use affine_uf::syscall;
 
 const PROFILE: &[u8; 4] =
     include_bytes!(env!("AFFINE_DEMO_DEVICES", "Build with cargo xtask demo"));
 
-pub(super) struct Inventory<'a> {
-    manifest: &'a Manifest<'a>,
+pub(super) struct Inventory {
+    authority: Handle,
     pub console: Handle,
     pub disk: Handle,
     console_number: u16,
@@ -21,27 +21,46 @@ pub(super) struct Inventory<'a> {
     count: usize,
 }
 
-impl<'a> Inventory<'a> {
-    pub fn discover(manifest: &'a Manifest<'a>) -> Result<Self, StatusCode> {
+impl Inventory {
+    pub fn discover(
+        manifest: &Manifest<'_>,
+        pool: Handle,
+        slots: &mut Slots,
+    ) -> Result<Self, StatusCode> {
+        let authority = manifest
+            .grants()
+            .find(|grant| grant.kind() == Some(ObjectType::DeviceInventory))
+            .ok_or(StatusCode::INVALID_HANDLE)?
+            .handle;
         let &[c0, c1, d0, d1] = PROFILE;
         let console_number = u16::from_be_bytes([c0, c1]);
         let disk_number = u16::from_be_bytes([d0, d1]);
         let mut console = None;
         let mut disk = None;
         let mut count = 0;
-        for handle in devices(manifest) {
-            let info = info(handle)?;
+        let mut cursor = 0;
+        while let Some(info) = css::next_device(authority, &mut cursor)? {
             count += 1;
             match (info.set, info.device_number) {
-                (0, number) if number == console_number => console = Some(handle),
-                (0, number) if number == disk_number => disk = Some(handle),
+                (0, number) if number == console_number => console = Some(info),
+                (0, number) if number == disk_number => disk = Some(info),
                 _ => {}
             }
         }
         Ok(Self {
-            manifest,
-            console: console.ok_or(StatusCode::HANDLER_UNAVAILABLE)?,
-            disk: disk.ok_or(StatusCode::HANDLER_UNAVAILABLE)?,
+            authority,
+            console: css::acquire(
+                authority,
+                pool,
+                slots.take()?,
+                console.ok_or(StatusCode::HANDLER_UNAVAILABLE)?,
+            )?,
+            disk: css::acquire(
+                authority,
+                pool,
+                slots.take()?,
+                disk.ok_or(StatusCode::HANDLER_UNAVAILABLE)?,
+            )?,
             console_number,
             disk_number,
             count,
@@ -57,23 +76,13 @@ impl<'a> Inventory<'a> {
     }
 
     pub fn entry(&self, index: u64) -> Result<CssDeviceInfo, StatusCode> {
-        let index = usize::try_from(index).map_err(|_| StatusCode::INVALID_ARGUMENT)?;
-        info(
-            devices(self.manifest)
-                .nth(index)
-                .ok_or(StatusCode::INVALID_ARGUMENT)?,
-        )
+        if index >= self.count as u64 {
+            return Err(StatusCode::INVALID_ARGUMENT);
+        }
+        let mut cursor = 0;
+        for _ in 0..index {
+            css::next_device(self.authority, &mut cursor)?.ok_or(StatusCode::VALUE_CHANGED)?;
+        }
+        css::next_device(self.authority, &mut cursor)?.ok_or(StatusCode::VALUE_CHANGED)
     }
-}
-
-fn devices<'a>(manifest: &'a Manifest<'_>) -> impl Iterator<Item = Handle> + 'a {
-    manifest
-        .grants()
-        .filter(|grant| grant.kind() == Some(ObjectType::Device))
-        .map(|grant| grant.handle)
-}
-
-fn info(handle: Handle) -> Result<CssDeviceInfo, StatusCode> {
-    CssDeviceInfo::from_words(syscall::call(DEVICE_CSS_INFO, handle, [0; 4])?)
-        .ok_or(StatusCode::INTERNAL_FAILURE)
 }

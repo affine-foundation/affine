@@ -6,13 +6,13 @@ use super::{
     device,
     fault::{Binding, Notice, Resolution},
     futex,
-    objects::{ObjectAccess, ObjectRetirement, ObjectSpace, PreparedThread, ThreadRecord, ThreadRef},
+    objects::{ObjectAccess, ObjectRetirement, PreparedThread, ThreadRecord, ThreadRef},
     port::{
-        Deadline, Delivery, LendEnd, LendWake, Message, Port, PortRef, Reply, Request, ResultWords,
-        Wait,
+        Admission, Deadline, Delivery, LendEnd, LendWake, Message, Port, PortRef, Reply, Request,
+        ResultWords, Wait,
     },
     signal::SignalRef,
-    syscall::UserDispatchError,
+    syscall::{CallError, UserDispatchError},
     task::{CloseMembers, ThreadDomain},
     wake,
 };
@@ -31,7 +31,7 @@ use crate::{
     },
     mm::{
         boot::PAGE_SIZE,
-        dat::{AddressSpace, SpaceRef, UnmapCursor},
+        dat::{AddressSpace, SpaceQuiesce, SpaceRef, UnmapCursor},
         frames::{FrameAllocator, FrameRun},
         lineage::{Lineage, LiveUse, PublishedUse, Revocation},
         pool::PoolError,
@@ -43,10 +43,10 @@ use crate::{
 use crate::{
     hal::zarch::cpu::{art::ArtError, program_call::ProgramCall},
     mm::pool::Pool,
-    sys::task::Task,
+    sys::{objects::ObjectSpace, task::Task},
 };
 use affine_uf::{
-    address::VirtAddr,
+    address::{VirtAddr, VirtRange},
     fault::REPLY_TOKEN_BIT,
     object::{Handle, Rights},
     status::StatusCode,
@@ -67,6 +67,9 @@ use intrusive_collections::{
 };
 
 mod capability;
+mod address_space;
+mod calls;
+mod cspace;
 mod dispatch;
 mod port_record;
 mod retirement;
@@ -136,24 +139,41 @@ enum WaitTarget<'a, 'ipl> {
     Signal(SignalRef<'a, 'ipl>, Lineage<'a, 'ipl>),
 }
 
-struct PendingUnmap {
+struct PendingUnmap<'a, 'ipl> {
     handle: Handle,
     work: UnmapWork,
+    pending: Option<SpaceQuiesce<'a, 'ipl>>,
 }
+
 
 enum UnmapWork {
     Single(VirtAddr),
+    BeginRange(VirtRange),
     Range(UnmapCursor),
-    Prune(VirtAddr),
 }
 
 enum Continuation<'a, 'ipl> {
-    Unmap(PendingUnmap),
+    Unmap(PendingUnmap<'a, 'ipl>),
+    SpaceEdit(address_space::PendingEdit<'a, 'ipl>),
+    CSpaceGrowth(cspace::PendingGrowth<'a, 'ipl>),
+    CSpaceCreate(cspace::PendingCreate<'a, 'ipl>),
+    Call(PendingCall),
+    Capability { handle: Handle, close: bool },
+    CloseHandle(Handle),
     Revoke {
         work: Revocation<'a, 'ipl>,
         close: Option<Handle>,
     },
-    Close(ObjectRetirement<'a, 'ipl>),
+    Close(ObjectRetirement<'a, 'ipl>, StatusCode),
+}
+
+#[derive(Clone, Copy)]
+enum PendingCall {
+    Object(super::syscall::Call),
+    ThreadControl { handle: Handle, operation: ThreadOperation },
+    Port { handle: Handle, operation: PortOperation },
+    FutexWait { handle: Handle, offset: u64, expected: u64 },
+    Device { handle: Handle, operation: device::Operation },
 }
 
 impl<'a, 'ipl> WaitTarget<'a, 'ipl> {
@@ -177,6 +197,8 @@ impl<'a, 'ipl> WaitTarget<'a, 'ipl> {
         context: &mut KernelContext<'_>,
         wait: *mut Wait<'a, 'ipl>,
     ) -> Result<(), StatusCode> {
+        let node = unsafe { &*wait };
+        node.revoked.store(false, Ordering::Relaxed);
         let target = match self {
             Self::Port(port, _) => PublishedUse::PortWait(port.published_address(), unsafe {
                 NonNull::new_unchecked(wait.cast())
@@ -185,10 +207,7 @@ impl<'a, 'ipl> WaitTarget<'a, 'ipl> {
                 NonNull::new_unchecked(wait.cast())
             }),
         };
-        unsafe {
-            self.lineage()
-                .register_use(context, &(*wait).revocation, target)
-        }
+        unsafe { self.lineage().register_use(context, &node.revocation, target) }
     }
 
     fn release(self, context: &mut KernelContext<'_>) {
@@ -219,6 +238,7 @@ pub(super) struct Thread<'a, 'ipl> {
     priority: u8,
     budget: BoundBudget<'a, 'ipl>,
     turn: u64,
+    retry_at: Cell<u64>,
     continuation: Option<Continuation<'a, 'ipl>>,
     port_wait: Option<WaitTarget<'a, 'ipl>>,
     kill_requests: LinkedList<ControlRequests<'a, 'ipl>>,
@@ -236,6 +256,10 @@ pub(super) struct Thread<'a, 'ipl> {
 }
 
 impl<'a, 'ipl> Thread<'a, 'ipl> {
+    fn eligible_at(&self) -> u64 {
+        self.budget.eligible_at().max(self.retry_at.get())
+    }
+
     fn primary_space<'thread>(
         space: &'thread SpaceRef<'a, 'ipl>,
         art: &'thread ArtContext<'a, 'ipl>,
@@ -265,7 +289,7 @@ impl<'key, 'a, 'ipl> KeyAdapter<'key> for Replenishments<'a, 'ipl> {
     type Key = u64;
 
     fn get_key(&self, thread: &'key Thread<'a, 'ipl>) -> u64 {
-        thread.budget.eligible_at()
+        thread.eligible_at()
     }
 }
 
@@ -389,6 +413,14 @@ impl InboxWork<'_, '_> {
             task_kills: LinkedList::new(CloseMembers::NEW),
         }
     }
+
+    fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+            && self.controls.is_empty()
+            && self.replies.is_empty()
+            && self.windows.is_empty()
+            && self.task_kills.is_empty()
+    }
 }
 
 struct Incoming<'a, 'ipl> {
@@ -445,11 +477,12 @@ impl<'a, 'ipl> Inbox<'a, 'ipl> {
     }
 
     fn drain(&self, context: &mut KernelContext<'_>) -> Option<InboxWork<'a, 'ipl>> {
-        self.pending.load(Ordering::Acquire).then(|| {
-            self.incoming.with(context, |incoming, _| {
-                self.pending.store(false, Ordering::Release);
-                core::mem::replace(&mut incoming.work, InboxWork::new())
-            })
+        if !self.pending.load(Ordering::Acquire) {
+            return None;
+        }
+        self.incoming.try_with(context, |incoming, _| {
+            self.pending.store(false, Ordering::Release);
+            core::mem::replace(&mut incoming.work, InboxWork::new())
         })
     }
 
@@ -633,6 +666,7 @@ pub struct Scheduler<'a, 'ipl> {
     resources: DispatchResources<'a, 'ipl>,
     local_inbox: Option<&'a Inbox<'a, 'ipl>>,
     locate_inbox: LocateInbox<'a, 'ipl>,
+    inbox_work: InboxWork<'a, 'ipl>,
     ready: [LinkedList<Threads<'a, 'ipl>>; PRIORITIES],
     priorities: [u64; PRIORITIES / 64],
     waiting: RBTree<Replenishments<'a, 'ipl>>,
@@ -686,6 +720,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             resources,
             local_inbox: CPUS.online(cpu).and_then(locate_inbox),
             locate_inbox,
+            inbox_work: InboxWork::new(),
             ready: core::array::from_fn(|_| LinkedList::new(Threads::new())),
             priorities: [0; PRIORITIES / 64],
             waiting: RBTree::new(Replenishments::new()),
@@ -774,7 +809,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         };
 
         if let Some((callee, entry)) = program_call {
-            match ProgramCall::allocate(context, pool, task.space.get(), callee, entry) {
+            match ProgramCall::allocate(context, pool, &task.space, callee, entry) {
                 Ok(call) => art.install_program_call(call),
                 Err(error) => {
                     unsafe {
@@ -843,6 +878,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                     priority,
                     budget,
                     turn: QUANTUM.0,
+                    retry_at: Cell::new(0),
                     continuation: None,
                     #[cfg(feature = "ipl-tests")]
                     last_fault: None,
@@ -919,15 +955,29 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             .is_some_and(|inbox| inbox.pending.load(Ordering::Acquire))
     }
 
-    fn service_inbox(&mut self, context: &mut KernelContext<'_>, timing: &TimingFacilities) {
-        let Some(mut work) = self.local_inbox.and_then(|inbox| inbox.drain(context)) else {
-            return;
-        };
-        while let Some(thread) = work.starts.pop_front() {
+    fn service_inbox(&mut self, context: &mut KernelContext<'_>, timing: &TimingFacilities) -> bool {
+        if self.inbox_work.is_empty() {
+            let Some(work) = self.local_inbox.and_then(|inbox| inbox.drain(context)) else {
+                return false;
+            };
+            self.inbox_work = work;
+        }
+        for _ in 0..RETIREMENT_BATCH {
+            let Some(thread) = self.inbox_work.starts.pop_front() else {
+                break;
+            };
             self.accept(context, thread);
         }
-        self.task_kills.cursor_mut().splice_before(work.task_kills);
-        while let Some(request) = work.controls.pop_front() {
+        // A close or control in this snapshot may name one of its starts.
+        if !self.inbox_work.starts.is_empty() {
+            return true;
+        }
+        let kills = core::mem::replace(&mut self.inbox_work.task_kills, LinkedList::new(CloseMembers::NEW));
+        self.task_kills.cursor_mut().splice_before(kills);
+        for _ in 0..RETIREMENT_BATCH {
+            let Some(request) = self.inbox_work.controls.pop_front() else {
+                break;
+            };
             let (target, operation) = request.state.with(context, |state, _| {
                 let ControlPhase::Queued {
                     sender,
@@ -962,10 +1012,16 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 self.answer_control(context, reply, status);
             }
         }
-        while let Some(reply) = work.replies.pop_front() {
+        for _ in 0..RETIREMENT_BATCH {
+            let Some(reply) = self.inbox_work.replies.pop_front() else {
+                break;
+            };
             self.finish_control(context, reply);
         }
-        while let Some(record) = work.windows.pop_front() {
+        for _ in 0..RETIREMENT_BATCH {
+            let Some(record) = self.inbox_work.windows.pop_front() else {
+                break;
+            };
             let retained = record
                 .window_request
                 .with(context, |request, _| request.take());
@@ -980,6 +1036,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 super::objects::close_thread(context, retained);
             }
         }
+        !self.inbox_work.is_empty() || self.incoming()
     }
 
     fn answer_control(
@@ -1074,7 +1131,10 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
     }
 
     fn finish_waits(&mut self, context: &mut KernelContext<'_>) {
-        while let Some(entry) = context.cpu().wakes.pop(context) {
+        for _ in 0..RETIREMENT_BATCH {
+            let Some(entry) = context.cpu().wakes.pop(context) else {
+                break;
+            };
             // The wake entry pins the Thread until this CPU finishes its wait.
             unsafe {
                 match (*entry).kind() {
@@ -1281,7 +1341,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
     fn control(
         &mut self,
         context: &mut KernelContext<'_>,
-        objects: &ObjectSpace<'a, 'ipl>,
+        access: &mut ObjectAccess<'_, 'a, 'ipl>,
         caller: *mut Thread<'a, 'ipl>,
         handle: Handle,
         operation: ThreadOperation,
@@ -1295,7 +1355,6 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         } else {
             Rights::MANAGE
         };
-        let mut access = objects.access();
         let reference = access.thread_authority(handle, rights)?;
         let record = reference.get();
         if operation == ThreadOperation::ReadWait {
@@ -1310,11 +1369,11 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                     if !target.facilities.has(Facility::Vector) {
                         return Err(StatusCode::UNSUPPORTED);
                     }
-                    inbox.start(context, target, self.resources, &mut access, handle)?;
+                    inbox.start(context, target, self.resources, access, handle)?;
                 }
                 ThreadOperation::ReadRegisters => return inbox.inspect(context, record).map(Some),
                 _ if record.configured(context) => {
-                    return self.control_inactive(context, &mut access, caller, handle, operation);
+                    return self.control_inactive(context, access, caller, handle, operation);
                 }
                 _ => {
                     inbox.inspect(context, record)?;
@@ -1343,7 +1402,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 {
                     return Ok(Some(snapshot));
                 }
-                return self.control_inactive(context, &mut access, caller, handle, operation);
+                return self.control_inactive(context, access, caller, handle, operation);
             }
             if target == caller {
                 return Err(StatusCode::BUSY);
@@ -1419,7 +1478,10 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             } else {
                 match queue {
                     Queue::Ready => ThreadState::Runnable,
-                    Queue::Deferred => ThreadState::BudgetDeferred,
+                    Queue::Deferred if unsafe { (*target).budget.available() } == 0 => {
+                        ThreadState::BudgetDeferred
+                    }
+                    Queue::Deferred => ThreadState::Runnable,
                     Queue::Stopped
                     | Queue::StoppedForControl
                     | Queue::StoppedForPort
@@ -1504,7 +1566,9 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         }
         match operation {
             ThreadOperation::Stop => {
-                if let Some(Continuation::Revoke { work, .. }) = &owner.continuation {
+                let target = unsafe { &mut *target };
+                target.pause_address_space_work();
+                if let Some(Continuation::Revoke { work, .. }) = &target.continuation {
                     work.orphan(context);
                 }
                 owner.queue.set(Queue::Stopped);
@@ -1512,6 +1576,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 self.stopped.push_back(owner);
             }
             ThreadOperation::Resume => {
+                owner.retry_at.set(0);
                 owner.publish_snapshot(context, ThreadState::Runnable);
                 self.enqueue(owner, false);
             }
@@ -1638,7 +1703,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
     }
 
     fn defer(&mut self, thread: ThreadOwner<'a, 'ipl>) {
-        // Budget state stays fixed while it supplies the tree key.
+        // Budget and retry timing stay fixed while they supply the tree key.
         thread.queue.set(Queue::Deferred);
         self.waiting.insert(thread);
     }
@@ -1659,7 +1724,10 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 self.release(context, thread, ThreadExit::Killed);
             }
         }
-        while self.service_retirements(context) {}
+        while self.retirement_pending() {
+            self.service_retirements(context);
+            unsafe { irq::with_async_enabled(|| {}) };
+        }
     }
 
     #[cfg(feature = "ipl-tests")]
@@ -1709,12 +1777,13 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
         handle: Handle,
         operation: PortOperation,
         timing: &TimingFacilities,
-    ) -> Result<Option<Delivery>, StatusCode> {
+    ) -> Result<Option<Delivery>, CallError> {
         match operation {
             PortOperation::Call { deadline, .. } | PortOperation::Send { deadline, .. } => {
                 let deadline = Deadline::decode(deadline)?;
                 let generation = self.next_wait_generation()?;
-                let objects = self.domain.resources().objects.access();
+                let objects = self.domain.resources().objects.try_access()
+                    .ok_or(CallError::Contended)?;
                 let (port, badge, lineage) = objects.port_authority(handle, Rights::WRITE)?;
                 let (port, lineage) = lineage.retain_with(context, || port.try_clone())?;
                 drop(objects);
@@ -1726,10 +1795,10 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                 let target = WaitTarget::Port(port, lineage);
                 let entry = unsafe { &(*wait).revocation };
                 let result = unsafe {
-                    target.register(context, wait).and_then(|()| {
+                    target.register(context, wait).map_err(CallError::from).and_then(|()| {
                         target
                             .queue()
-                            .submit(context, wait, request, deadline, timing)
+                            .submit(context, wait, request, deadline, timing, Admission::Scheduled)
                     })
                 };
                 if result == Ok(true) {
@@ -1750,11 +1819,12 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
             },
             PortOperation::Receive { deadline } => {
                 if self.reply.is_some() {
-                    return Err(StatusCode::BUSY);
+                    return Err(StatusCode::BUSY.into());
                 }
                 let generation = self.next_wait_generation()?;
                 let deadline = Deadline::decode(deadline)?;
-                let objects = self.domain.resources().objects.access();
+                let objects = self.domain.resources().objects.try_access()
+                    .ok_or(CallError::Contended)?;
                 let (port, _, lineage) = objects.port_authority(handle, Rights::READ)?;
                 let (port, lineage) = lineage.retain_with(context, || port.try_clone())?;
                 drop(objects);
@@ -1763,7 +1833,10 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                 let result = unsafe {
                     target
                         .register(context, wait)
-                        .and_then(|()| target.queue().receive(context, wait, deadline, timing))
+                        .map_err(CallError::from)
+                        .and_then(|()| target.queue().receive(
+                            context, wait, deadline, timing, Admission::Scheduled,
+                        ))
                 };
                 self.finish_receive(context, target, entry, generation, deadline, result)
             }
@@ -1778,15 +1851,16 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                 )
             },
             PortOperation::ReplyReceive { words, port } => {
-                self.revoke_lent_windows(context);
                 let generation = self.next_wait_generation()?;
                 let reply = self.regular_reply(handle)?;
                 let token = reply.token;
                 let port_address = reply.port.published_address();
-                let objects = self.domain.resources().objects.access();
+                let objects = self.domain.resources().objects.try_access()
+                    .ok_or(CallError::Contended)?;
+                self.revoke_lent_windows(context);
                 let (receive_port, _, lineage) = objects.port_authority(port, Rights::READ)?;
                 if receive_port.published_address() != port_address {
-                    return Err(StatusCode::INVALID_ARGUMENT);
+                    return Err(StatusCode::INVALID_ARGUMENT.into());
                 }
                 let (receive_port, lineage) =
                     lineage.retain_with(context, || receive_port.try_clone())?;
@@ -1794,13 +1868,13 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                 let target = WaitTarget::Port(receive_port, lineage);
                 let entry = unsafe { &(*wait).revocation };
                 let result = unsafe {
-                    target.register(context, wait).and_then(|()| {
+                    target.register(context, wait).map_err(CallError::from).and_then(|()| {
                         target
                             .queue()
                             .reply_receive(context, wait, token, words, timing)
                     })
                 };
-                if result.is_ok() || result == Err(StatusCode::CALL_CANCELLED) {
+                if result.is_ok() || result == Err(CallError::Rejected(StatusCode::CALL_CANCELLED)) {
                     self.reply.take().unwrap().release(context);
                 }
                 self.finish_receive(
@@ -1815,11 +1889,14 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
             PortOperation::SignalWait { deadline } => {
                 let deadline = Deadline::decode(deadline)?;
                 let generation = self.next_wait_generation()?;
-                let objects = self.domain.resources().objects.access();
+                let objects = self.domain.resources().objects.try_access()
+                    .ok_or(CallError::Contended)?;
                 let (signal, lineage) = objects.signal_authority(handle, Rights::READ)?;
                 let (signal, lineage) = lineage.retain_with(context, || signal.try_clone())?;
                 drop(objects);
-                let entry = unsafe { &(*wait).revocation };
+                let node = unsafe { &*wait };
+                node.revoked.store(false, Ordering::Relaxed);
+                let entry = &node.revocation;
                 let result = unsafe {
                     lineage
                         .register_use(
@@ -1841,7 +1918,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                         unsafe { lineage.unregister_use(context, entry) };
                         signal.close(context);
                         lineage.release(context);
-                        result.map(|delivery| delivery.map(signal_words))
+                        result.map(|delivery| delivery.map(signal_words)).map_err(Into::into)
                     }
                 }
             }
@@ -1856,7 +1933,8 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                 let result = reply.send(context, words, timing);
                 if !matches!(
                     result,
-                    Err(StatusCode::INTERNAL_FAILURE | StatusCode::CAP_REVOKED)
+                    Err(CallError::Contended
+                        | CallError::Rejected(StatusCode::INTERNAL_FAILURE | StatusCode::CAP_REVOKED))
                 ) {
                     self.reply.take().unwrap().release(context);
                 }
@@ -1865,17 +1943,19 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
             PortOperation::DetachReply(slot) => {
                 let reply = self.regular_reply(handle)?;
                 if self.lent.is_some() {
-                    return Err(StatusCode::BUSY);
+                    return Err(StatusCode::BUSY.into());
                 }
                 // The resulting handle can race with cancellation just as a
                 // thread-local token can. The sender validates it again.
                 reply.port.get().call_badge(context, reply.token, timing)?;
+                let mut objects = self.domain.resources().objects.try_access()
+                    .ok_or(CallError::Contended)?;
                 let reply = self.reply.take().unwrap();
-                match self.domain.resources().objects.access().install_reply(slot, reply) {
+                match objects.install_reply(slot, reply) {
                     Ok(handle) => Ok(Some(Delivery::Reply([handle.raw(), 0, 0]))),
                     Err((status, reply)) => {
                         self.reply = Some(reply);
-                        Err(status)
+                        Err(status.into())
                     }
                 }
             }
@@ -1883,7 +1963,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
             | PortOperation::FaultReply { .. }
             | PortOperation::FaultMapRetry { .. } => {
                 if handle.raw() & REPLY_TOKEN_BIT == 0 || handle.raw() != self.reply_generation {
-                    return Err(StatusCode::FAULT_CLOSED);
+                    return Err(StatusCode::FAULT_CLOSED.into());
                 }
                 let reply = self.reply.as_ref().ok_or(StatusCode::FAULT_CLOSED)?;
                 let result = match operation {
@@ -1896,7 +1976,8 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                         .domain
                         .resources()
                         .objects
-                        .access()
+                        .try_access()
+                        .ok_or(CallError::Contended)?
                         .fault_map_retry(context, reply, space, region, offset, rights)
                         .map(|()| [0; 3]),
                     PortOperation::FaultReply { action, edits } => reply
@@ -1906,7 +1987,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                         .map(|()| [0; 3]),
                     _ => unreachable!(),
                 };
-                if result == Err(StatusCode::FAULT_CLOSED)
+                if matches!(result, Err(CallError::Rejected(StatusCode::FAULT_CLOSED)))
                     || (result.is_ok() && operation != PortOperation::FaultInfo)
                 {
                     self.reply.take().unwrap().release(context);
@@ -1940,8 +2021,8 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
         entry: &LiveUse,
         generation: u64,
         deadline: Deadline,
-        result: Result<Option<Delivery>, StatusCode>,
-    ) -> Result<Option<Delivery>, StatusCode> {
+        result: Result<Option<Delivery>, CallError>,
+    ) -> Result<Option<Delivery>, CallError> {
         match result {
             Ok(Some(delivery @ (Delivery::Call { .. } | Delivery::Fault { .. }))) => {
                 unsafe { target.lineage().unregister_use(context, entry) };
@@ -1951,6 +2032,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                 self.wait_generation = generation;
                 self.receive_call(context, port, lineage, delivery)
                     .map(Some)
+                    .map_err(CallError::from)
             }
             Ok(Some(Delivery::CallRecord { token })) => {
                 unsafe { target.lineage().unregister_use(context, entry) };
@@ -1959,6 +2041,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                 };
                 self.reject_record_call(context, port, lineage, token)
                     .map(Some)
+                    .map_err(CallError::from)
             }
             Ok(None) => {
                 self.park_wait(target, generation, deadline);
@@ -1980,8 +2063,9 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
         handle: Handle,
         offset: u64,
         expected: u64,
-    ) -> Result<(), StatusCode> {
-        let objects = self.domain.resources().objects.access();
+    ) -> Result<(), CallError> {
+        let objects = self.domain.resources().objects.try_access()
+            .ok_or(CallError::Contended)?;
         let (region, address, lineage) = objects.futex_region(handle, offset, Rights::READ)?;
         let (region, lineage) = lineage.retain_with(context, || region.try_clone())?;
         drop(objects);
@@ -2006,7 +2090,7 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
             unsafe { lineage.unregister_use(context, entry) };
             region.release(context, |_, _| {});
             lineage.release(context);
-            return Err(status);
+            return Err(status.into());
         }
         self.futex_region = Some((region, lineage));
         Ok(())
@@ -2109,7 +2193,9 @@ impl<'a, 'ipl> Thread<'a, 'ipl> {
                     },
                     Deadline::Infinite,
                     timing,
+                    Admission::Synchronous,
                 )
+                .map_err(StatusCode::from)
             })
         };
         match result {

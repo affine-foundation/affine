@@ -2,14 +2,15 @@
 // Copyright (C) 2026 assembler-0
 
 use super::{
-    ENTRY, map_program, scheduler_revoked_wait_end, scheduler_revoked_wait_start,
-    scheduler_unmap_end, scheduler_unmap_start,
+    ENTRY, budget_timing, map_program, scheduler_revoked_wait_end, scheduler_revoked_wait_start,
+    scheduler_stop_resume_end, scheduler_stop_resume_start, scheduler_unmap_end,
+    scheduler_unmap_start,
 };
 use crate::{
     hal::zarch::cpu::{clock::TimingFacilities, user::Event},
     mm::{
         boot::PAGE_SIZE,
-        dat::{Dat, Permissions, SpaceRef, UNMAP_BATCH_STEPS},
+        dat::{Dat, PRIVATE_PAGE_TABLE_CHARGE, Permissions, SpaceRef, UNMAP_BATCH_STEPS},
         frames::FrameAllocator,
         lineage::{REVOCATION_BATCH, Revocation, RevocationStep},
         region::{RegionRef, RootRegions},
@@ -24,8 +25,8 @@ use affine_uf::{
     address::VirtAddr,
     object::{CSpaceSize, Handle, Rights},
     status::StatusCode,
-    syscall::{CAP_REVOKE, OBJ_INFO, THREAD_KILL},
-    thread::{InitialRegisters, ThreadExit},
+    syscall::{CAP_REVOKE, OBJ_CLOSE, OBJ_INFO, SPACE_UNMAP, THREAD_KILL, THREAD_YIELD},
+    thread::{InitialRegisters, ThreadExit, ThreadState},
 };
 
 const CONTROL_ENTRY: VirtAddr = VirtAddr::new(ENTRY.get() + PAGE_SIZE);
@@ -39,6 +40,9 @@ const CONTROL_PROGRAM: [*const u8; 2] = [
 ];
 
 mod close;
+mod growth;
+
+use budget_timing::RemotePurge;
 
 #[inline(never)]
 pub(in crate::ipl_tests) fn run<'a, 'ipl>(
@@ -59,7 +63,429 @@ pub(in crate::ipl_tests) fn run<'a, 'ipl>(
     }
     check_orphaned_epoch(context, frames, dat);
     assert_eq!(frames.root_usage(context), baseline);
+    for operation in RemotePurge::CASES {
+        roots.with_test_page(|mut region| {
+            dat.initialize_region_page(&mut region, &[]).unwrap();
+            let backing = region.share(context, &frames.root_pool()).ok().unwrap();
+            check_remote_space_edit(context, frames, dat, &backing, operation);
+            (backing.try_unwrap(context).ok().unwrap(), ())
+        });
+        assert_eq!(frames.root_usage(context), baseline);
+    }
     close::run(context, frames, dat);
+    growth::run(context, frames, dat);
+}
+
+#[inline(never)]
+fn check_remote_space_edit<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    dat: &'a Dat,
+    backing: &RegionRef<'a, 'ipl>,
+    operation: RemotePurge,
+) {
+    let cpu = context.cpu().logical_id;
+    let timing = TimingFacilities::detect(&context.cpu().facilities);
+    let (manager, funding) =
+        ObjectSpace::bootstrap(context, frames.root_pool(), dat, 14, 14).unwrap();
+    let mut access = manager.access();
+    let successor = matches!(
+        operation,
+        RemotePurge::Revoke {
+            successor: true,
+            ..
+        }
+    );
+    let target_pool = if matches!(
+        operation,
+        RemotePurge::Revoke {
+            successor: false,
+            ..
+        }
+    ) {
+        // Space object, four upper tables, one private page table and
+        // the mapping-use slab consume the entire Pool.
+        let quota = (1 + 4 * 4 + 1) * PAGE_SIZE + PRIVATE_PAGE_TABLE_CHARGE;
+        access
+            .pool_split(context, funding, quota, 1, MANAGE_QUERY)
+            .unwrap()
+    } else {
+        funding
+    };
+    let target_slot = if target_pool == funding { 1 } else { 10 };
+    let target = access
+        .create_space(context, target_pool, target_slot, MANAGE_QUERY)
+        .unwrap();
+    let code = access
+        .create_space(context, funding, 2, MANAGE_QUERY)
+        .unwrap();
+    map_program(
+        context,
+        frames,
+        dat,
+        access.managed_space(code).unwrap().exclusive().unwrap(),
+        ENTRY,
+        CONTROL_PROGRAM,
+    );
+    let stop_unmap = matches!(operation, RemotePurge::Unmap { active: true });
+    let kill_revoker = matches!(
+        operation,
+        RemotePurge::Revoke {
+            active: true,
+            successor: true
+        }
+    );
+    let adjacent = VirtAddr::new(BASE + PAGE_SIZE);
+    if stop_unmap {
+        map_program(
+            context,
+            frames,
+            dat,
+            access.managed_space(code).unwrap().exclusive().unwrap(),
+            CONTROL_ENTRY,
+            [
+                &raw const scheduler_stop_resume_start,
+                &raw const scheduler_stop_resume_end,
+            ],
+        );
+    }
+    let edit_address = VirtAddr::new(BASE);
+    let mut write_probe = None;
+    let (selector, argument, authority, address) = match operation {
+        RemotePurge::Close => {
+            let space = access.managed_space(target).unwrap().exclusive().unwrap();
+            map_program(context, frames, dat, space, ENTRY, CONTROL_PROGRAM);
+            (OBJ_CLOSE, 0, target, ENTRY)
+        }
+        RemotePurge::Unmap { .. } => {
+            access
+                .managed_space(target)
+                .unwrap()
+                .map_region(context, edit_address, backing, Permissions::ReadOnly)
+                .unwrap();
+            (SPACE_UNMAP, BASE, target, edit_address)
+        }
+        RemotePurge::Revoke { .. } => {
+            if successor {
+                let space = access.managed_space(target).unwrap().exclusive().unwrap();
+                map_program(context, frames, dat, space, ENTRY, CONTROL_PROGRAM);
+            }
+            let region = access
+                .install_region(
+                    12,
+                    backing.try_clone().unwrap(),
+                    EXECUTE | Rights::DUP | Rights::REVOKE,
+                )
+                .ok()
+                .unwrap();
+            let derived = access
+                .derive_cap(context, region, 13, EXECUTE, None)
+                .unwrap();
+            access
+                .space_map(context, target, edit_address, derived, 0, EXECUTE)
+                .unwrap();
+            access.close(context, derived).unwrap();
+            if kill_revoker {
+                access
+                    .managed_space(target)
+                    .unwrap()
+                    .map_region(context, adjacent, backing, Permissions::ReadOnly)
+                    .unwrap();
+            }
+            write_probe = Some(
+                dat.new_space_owner(&frames.root_pool(), context, crate::mm::dat::Root::Segment)
+                    .unwrap(),
+            );
+            (CAP_REVOKE, 0, region, edit_address)
+        }
+    };
+    let peer = access
+        .managed_space(target)
+        .unwrap()
+        .reference()
+        .try_clone()
+        .unwrap();
+    let old_asce = peer.get().asce();
+    let observed = (!matches!(operation, RemotePurge::Close)).then(|| peer.try_clone().unwrap());
+    let table = access
+        .create_cspace(
+            context,
+            funding,
+            3,
+            MANAGE_QUERY,
+            CSpaceSize {
+                initial: 1,
+                maximum: 1,
+            },
+        )
+        .unwrap();
+    let authority = access
+        .move_cap(context, authority, None, Some(table), 0)
+        .unwrap();
+    let task = access
+        .create_task(context, funding, code, table, 4, MANAGE_QUERY)
+        .unwrap();
+    let runner_target = if successor {
+        let cspace = access
+            .create_cspace(
+                context,
+                funding,
+                13,
+                MANAGE_QUERY,
+                CSpaceSize {
+                    initial: 1,
+                    maximum: 1,
+                },
+            )
+            .unwrap();
+        ThreadTarget::Private {
+            space: target,
+            cspace,
+        }
+    } else {
+        ThreadTarget::Shared(task)
+    };
+    let mut budget = |slot, priority| {
+        let budget = access
+            .create_budget(context, funding, slot, MANAGE_QUERY)
+            .unwrap();
+        access
+            .configure_budget(context, budget, cpu, 1_000_000_000, 1_000_000_000, priority)
+            .unwrap();
+        budget
+    };
+    let closer_budget = budget(5, 3);
+    let runner_budget = budget(6, 2);
+    let controller_budget = (stop_unmap || kill_revoker).then(|| budget(9, 4));
+    drop(access);
+    let mut scheduler = Scheduler::new(cpu, frames);
+    let closer = start(
+        context,
+        &manager,
+        &mut scheduler,
+        funding,
+        7,
+        ThreadTarget::Shared(task),
+        closer_budget,
+        registers(ENTRY, 3, [authority.raw(), selector, argument, 0, 0]),
+    );
+    let runner = start(
+        context,
+        &manager,
+        &mut scheduler,
+        funding,
+        8,
+        runner_target,
+        runner_budget,
+        registers(ENTRY, 2, [0, THREAD_YIELD, 0, 0, 0]),
+    );
+    budget_timing::with_delayed_purge(context, peer, address, operation, |context, gate| {
+        let charged = frames.root_usage(context);
+        let mut waiting = false;
+        loop {
+            let dispatch = scheduler.step(context, &timing).unwrap().unwrap();
+            if dispatch.thread == runner.incarnation {
+                assert!(waiting);
+                if dispatch.event == Event::Yield {
+                    break;
+                }
+                assert!(matches!(
+                    dispatch.event,
+                    Event::Interrupted | Event::SliceExpired
+                ));
+            } else {
+                assert_eq!(dispatch.thread, closer.incarnation);
+                assert!(matches!(
+                    dispatch.event,
+                    Event::Interrupted | Event::Yield | Event::SliceExpired | Event::RetryContended
+                ));
+                waiting |= dispatch.event == Event::RetryContended;
+            }
+        }
+        let pending_charge = frames.root_usage(context);
+        let copied_bytes = if successor {
+            4 * 4 * PAGE_SIZE
+                + if kill_revoker {
+                    PRIVATE_PAGE_TABLE_CHARGE
+                } else {
+                    0
+                }
+        } else {
+            0
+        };
+        assert_eq!(
+            pending_charge.charged_bytes,
+            charged.charged_bytes + copied_bytes
+        );
+        assert_eq!(
+            closer.reference.get().exit_info(context),
+            Err(StatusCode::WOULD_BLOCK)
+        );
+        if let Some(space) = &observed {
+            assert_eq!(space.get().mapping(context, address).is_none(), successor);
+            let attached = space
+                .get()
+                .with_dispatch_primary(context, None, |asce, _| asce)
+                .unwrap();
+            if successor {
+                assert_ne!(attached.unwrap(), old_asce);
+                assert!(space.get().copy_from_user(context, &mut [0], ENTRY).is_ok());
+            } else {
+                assert_eq!(attached, None);
+                assert_eq!(space.get().asce(), old_asce);
+            }
+            assert_eq!(
+                space
+                    .get()
+                    .copy_from_user(context, &mut [0], address)
+                    .is_err(),
+                successor
+            );
+            if kill_revoker {
+                assert!(
+                    space
+                        .get()
+                        .copy_from_user(context, &mut [0], adjacent)
+                        .is_ok()
+                );
+            }
+        }
+        if let Some(probe) = &mut write_probe {
+            assert_eq!(
+                probe.map_region(context, address, backing, Permissions::ReadWrite),
+                Err(crate::mm::dat::DatError::MappingPermissions),
+            );
+            assert_eq!(frames.root_usage(context), pending_charge);
+        }
+        let controller = controller_budget.map(|budget| {
+            let mut access = manager.access();
+            let table = access
+                .create_cspace(
+                    context,
+                    funding,
+                    10,
+                    MANAGE_QUERY,
+                    CSpaceSize {
+                        initial: 1,
+                        maximum: 1,
+                    },
+                )
+                .unwrap();
+            let thread = access
+                .move_cap(context, closer.handle, None, Some(table), 0)
+                .unwrap();
+            drop(access);
+            let (entry, arguments) = if kill_revoker {
+                (ENTRY, [thread.raw(), THREAD_KILL, 0, 0, 0])
+            } else {
+                (CONTROL_ENTRY, [thread.raw(), 0, 0, 0, 0])
+            };
+            start(
+                context,
+                &manager,
+                &mut scheduler,
+                funding,
+                11,
+                ThreadTarget::Private {
+                    space: code,
+                    cspace: table,
+                },
+                budget,
+                registers(entry, 4, arguments),
+            )
+        });
+        if let Some(controller) = &controller {
+            loop {
+                let dispatch = scheduler.step(context, &timing).unwrap().unwrap();
+                assert_eq!(dispatch.thread, controller.incarnation);
+                let state = closer.reference.get().read_snapshot(context);
+                let stopped =
+                    matches!(state, Ok([state, ..]) if state == ThreadState::Stopped as u64);
+                let closing =
+                    matches!(state, Ok([state, ..]) if state == ThreadState::Closing as u64);
+                if (stop_unmap && stopped && dispatch.event == Event::Yield)
+                    || (kill_revoker
+                        && (closing
+                            || closer.reference.get().exit_info(context)
+                                == Ok(ThreadExit::Killed.words())))
+                {
+                    break;
+                }
+                assert!(
+                    matches!(
+                        dispatch.event,
+                        Event::Interrupted | Event::SliceExpired | Event::RetryContended
+                    ),
+                    "controller returned {:?}",
+                    dispatch.event
+                );
+            }
+            let space = observed.as_ref().unwrap();
+            assert_eq!(
+                space
+                    .get()
+                    .with_dispatch_primary(context, None, |_, _| ())
+                    .unwrap()
+                    .is_some(),
+                stop_unmap || successor,
+            );
+            assert_eq!(
+                space
+                    .get()
+                    .copy_from_user(context, &mut [0], address)
+                    .is_err(),
+                successor
+            );
+        }
+        gate.release(context);
+        let mut completed = 0;
+        while completed != 2 + usize::from(stop_unmap) {
+            let dispatch = scheduler.step(context, &timing).unwrap().unwrap();
+            if let Event::Exit(value) = dispatch.event {
+                assert_eq!(value, 0);
+                completed += 1;
+            }
+        }
+        if let Some(controller) = controller {
+            close_thread(context, controller.reference);
+        }
+        if kill_revoker {
+            assert!(scheduler.step(context, &timing).unwrap().is_none());
+            assert_eq!(
+                closer.reference.get().exit_info(context),
+                Ok(ThreadExit::Killed.words()),
+            );
+        }
+    });
+    if let Some(space) = observed {
+        assert!(space.get().mapping(context, address).is_none());
+        assert!(
+            space
+                .get()
+                .copy_from_user(context, &mut [0], address)
+                .is_err()
+        );
+        if kill_revoker {
+            assert!(
+                space
+                    .get()
+                    .copy_from_user(context, &mut [0], adjacent)
+                    .is_ok()
+            );
+        }
+        space.close(context);
+    }
+    if let Some(mut probe) = write_probe {
+        probe
+            .map_region(context, address, backing, Permissions::ReadWrite)
+            .unwrap();
+        probe.close(context);
+    }
+    close_thread(context, closer.reference);
+    close_thread(context, runner.reference);
+    manager.destroy(context);
+    assert!(scheduler.step(context, &timing).unwrap().is_none());
+    scheduler.destroy(context);
 }
 
 fn check_orphaned_epoch(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>, dat: &Dat) {
@@ -117,6 +543,8 @@ fn check_orphaned_epoch(context: &mut KernelContext<'_>, frames: &FrameAllocator
     objects.destroy(context);
 }
 
+// Keep this fixture's Scheduler off the parent frame used by close and growth.
+#[inline(never)]
 fn check_interrupted_operation<'a, 'ipl>(
     context: &mut KernelContext<'_>,
     frames: &'a FrameAllocator<'ipl>,
@@ -254,6 +682,27 @@ fn check_interrupted_operation<'a, 'ipl>(
     if let (Some(branch), Some(descendant)) = (&branch, &descendant) {
         assert!(branch.active_revocation().is_some());
         assert_eq!(descendant.check_live(), Err(StatusCode::CAP_REVOKED));
+        budget_timing::with_peer_edit(
+            context,
+            &observed,
+            &[],
+            VirtAddr::new(BASE),
+            budget_timing::PeerUse::TemporaryCopy,
+            |context, gate| {
+                loop {
+                    let dispatch = scheduler.step(context, &timing).unwrap().unwrap();
+                    assert_eq!(dispatch.thread, member.incarnation);
+                    if dispatch.event == Event::RetryContended {
+                        assert!(dispatch.continuation_charge.is_some());
+                        break;
+                    }
+                    assert!(matches!(dispatch.event, Event::Yield | Event::SliceExpired));
+                }
+                assert!(branch.active_revocation().is_some());
+                gate.unwrap().release(context);
+            },
+        );
+        assert_eq!(mapped(context, &observed), PAGES);
     }
     let first_batch = scheduler.step(context, &timing).unwrap().unwrap();
     assert_eq!(first_batch.thread, started.thread);

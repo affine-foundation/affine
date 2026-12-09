@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use std::{io::Write, process::ChildStdin};
+use std::{fs::OpenOptions, io::Write, path::Path, process::ChildStdin};
 
 const BENCH_READY: &str = "/ROOT TASK CSS BENCH READY";
 const TIMEOUT_READY: &str = "/ROOT TASK CSS TIMEOUT READY ";
@@ -19,6 +19,14 @@ const RESTART_VERIFIED: &str = "/ROOT TASK DASD DRIVER RESTART VERIFIED";
 const CLEAR: &str = "0:0110 CHAN: clear subchannel";
 const CLEAR_COMPLETE: &str = "0:0110 CHAN: clear completed";
 const IO_DELAY_US: u32 = 1_250_000;
+
+pub(super) fn stage_large_inventory(test_dir: &Path) -> Result<()> {
+    let mut config = OpenOptions::new().append(true).open(test_dir.join("hercules.cnf"))?;
+    // The CTC harness removes the config's IPL command and issues it
+    // once both peers connect, after these printers have been attached.
+    writeln!(config, "\n0200-02FF 1403 /dev/null")?;
+    Ok(())
+}
 
 #[derive(Default, Eq, PartialEq)]
 pub(super) enum Stress {

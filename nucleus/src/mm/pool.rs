@@ -364,6 +364,10 @@ impl Account {
         }
     }
 
+    pub(super) fn has_thresholds(&self) -> bool {
+        !self.thresholds.is_empty()
+    }
+
     pub fn check_charge(&self, bytes: u64) -> Result<(), PoolError> {
         self.check_live()?;
         if bytes > self.uncommitted() {

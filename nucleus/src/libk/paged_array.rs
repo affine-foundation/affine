@@ -37,6 +37,84 @@ pub struct PagedArray<'a, 'ipl, T> {
     maximum: u32,
 }
 
+/// Owns the disjoint subtrees of one uncommitted suffix. Each page is part of
+/// the final array if growth succeeds.
+#[must_use]
+pub(crate) struct ArrayGrowth<'a, 'ipl, T> {
+    head: Option<Subtree<'a, 'ipl>>,
+    values: PhantomData<T>,
+    base: u32,
+    target: u32,
+    next_page: u32,
+}
+
+impl<'a, 'ipl, T: Default> ArrayGrowth<'a, 'ipl, T> {
+    pub(crate) fn base(&self) -> u32 {
+        self.base
+    }
+
+    pub(crate) fn target(&self) -> u32 {
+        self.target
+    }
+
+    pub(crate) fn discard(&mut self, context: &mut KernelContext<'_>) -> bool {
+        if let Some(subtree) = &mut self.head {
+            let first = subtree.first;
+            self.next_page -= 1;
+            if subtree.height != 0 {
+                let level = subtree.height - 1;
+                subtree.with_branch::<T, _>(|branch| {
+                    branch.as_mut_slice()[0].remove_page(context, level, self.next_page);
+                });
+            }
+            if self.next_page == first {
+                let subtree = self.pop().unwrap();
+                if subtree.height == 0 {
+                    subtree.into_leaf::<T>().release(context, |_, _| {});
+                } else {
+                    subtree.into_branch::<T>().release(context, |_, _| {});
+                }
+            }
+        }
+        self.head.is_none()
+    }
+
+    fn pop(&mut self) -> Option<Subtree<'a, 'ipl>> {
+        let mut subtree = self.head.take()?;
+        // The continuation exclusively owns all detached pages.
+        self.head = unsafe { subtree.header.as_mut() }.previous.take();
+        Some(subtree)
+    }
+}
+
+/// One maximal subtree absent from the published prefix. Its first page
+/// and height identify the existing directory entry that will receive it.
+struct Subtree<'a, 'ipl> {
+    header: NonNull<PageHeader<'a, 'ipl>>,
+    first: u32,
+    height: u32,
+}
+
+// Detached pages are only accessed by their owning continuation.
+unsafe impl<T: Send> Send for ArrayGrowth<'_, '_, T> {}
+
+impl<'a, 'ipl> Subtree<'a, 'ipl> {
+    fn into_leaf<T>(self) -> Page<'a, 'ipl, T> {
+        assert_eq!(self.height, 0);
+        Page { header: self.header, values: PhantomData }
+    }
+
+    fn into_branch<T>(self) -> Page<'a, 'ipl, Directory<'a, 'ipl, T>> {
+        assert_ne!(self.height, 0);
+        Page { header: self.header, values: PhantomData }
+    }
+
+    fn with_branch<T, R>(&mut self, f: impl FnOnce(&mut Page<'a, 'ipl, Directory<'a, 'ipl, T>>) -> R) -> R {
+        assert_ne!(self.height, 0);
+        f(&mut Page { header: self.header, values: PhantomData })
+    }
+}
+
 impl<'a, 'ipl, T: Default> PagedArray<'a, 'ipl, T> {
     const PAGE_ITEMS: u32 = Page::<T>::CAPACITY as u32;
 
@@ -92,12 +170,7 @@ impl<'a, 'ipl, T: Default> PagedArray<'a, 'ipl, T> {
     }
 
     pub fn grow(&mut self, context: &mut KernelContext<'_>, len: u32) -> Result<(), GrowError> {
-        if len < self.len {
-            return Err(GrowError::Shrink);
-        }
-        if len > self.maximum {
-            return Err(GrowError::Limit);
-        }
+        self.check_growth(len)?;
         let first_new = self.len.div_ceil(Self::PAGE_ITEMS);
         let limit = len.div_ceil(Self::PAGE_ITEMS);
         for page in first_new..limit {
@@ -111,6 +184,93 @@ impl<'a, 'ipl, T: Default> PagedArray<'a, 'ipl, T> {
         }
         self.len = len;
         Ok(())
+    }
+
+    pub(crate) fn grow_one_page(
+        &mut self,
+        context: &mut KernelContext<'_>,
+        target: u32,
+    ) -> Result<bool, GrowError> {
+        let next = (self.len / Self::PAGE_ITEMS)
+            .saturating_add(1)
+            .saturating_mul(Self::PAGE_ITEMS);
+        self.grow(context, target.min(next))?;
+        Ok(self.len == target)
+    }
+
+    fn check_growth(&self, len: u32) -> Result<(), GrowError> {
+        if len < self.len {
+            return Err(GrowError::Shrink);
+        }
+        if len > self.maximum {
+            return Err(GrowError::Limit);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_growth(
+        &self,
+        target: u32,
+    ) -> Result<Option<ArrayGrowth<'a, 'ipl, T>>, GrowError> {
+        self.check_growth(target)?;
+        if target == self.len {
+            return Ok(None);
+        }
+        Ok(Some(ArrayGrowth {
+            head: None,
+            values: PhantomData,
+            base: self.len,
+            target,
+            next_page: self.len.div_ceil(Self::PAGE_ITEMS),
+        }))
+    }
+
+    pub(crate) fn reserve_growth_page(
+        &self,
+        context: &mut KernelContext<'_>,
+        growth: &mut ArrayGrowth<'a, 'ipl, T>,
+    ) -> Result<bool, GrowError> {
+        assert_eq!(self.len, growth.base);
+        let page = growth.next_page;
+        let limit = growth.target.div_ceil(Self::PAGE_ITEMS);
+        if page == limit {
+            return Ok(true);
+        }
+        if growth.head.as_ref().is_none_or(|head| {
+            page >> (head.height * RADIX_BITS) != head.first >> (head.height * RADIX_BITS)
+        }) {
+            let height = (page.trailing_zeros() / RADIX_BITS).min(self.levels - 1);
+            let frame = self.root.storage().allocate_page(context).map_err(GrowError::Allocation)?;
+            let mut header = if height == 0 {
+                Page::new(frame, Page::<T>::CAPACITY, T::default).header
+            } else {
+                Directory::<T>::new(frame, height - 1).header
+            };
+            // This new page carries the rollback link to earlier subtrees.
+            unsafe { header.as_mut() }.previous = growth.head.take();
+            growth.head = Some(Subtree { header, first: page, height });
+        }
+        // Rollback includes any directories installed on a failed path.
+        growth.next_page += 1;
+        let head = growth.head.as_mut().unwrap();
+        if head.height != 0 {
+            let level = head.height - 1;
+            head.with_branch::<T, _>(|branch| Directory::append(branch, context, level, page))
+                .map_err(GrowError::Allocation)?;
+        }
+        Ok(growth.next_page == limit)
+    }
+
+    pub(crate) fn publish_growth(&mut self, growth: &mut ArrayGrowth<'a, 'ipl, T>) {
+        assert_eq!(self.len, growth.base);
+        assert_eq!(growth.next_page, growth.target.div_ceil(Self::PAGE_ITEMS));
+        let root = &mut self.root.as_mut_slice()[0];
+        // A contiguous suffix needs at most ENTRIES - 1 detached subtrees
+        // per level, plus a possible final partial subtree.
+        while let Some(subtree) = growth.pop() {
+            root.attach(self.levels - 1, subtree);
+        }
+        self.len = growth.target;
     }
 
     pub fn get(&self, index: u32) -> Option<&T> {
@@ -226,6 +386,25 @@ impl<'a, 'ipl, T: Default> Directory<'a, 'ipl, T> {
 
     fn index(page: u32, level: u32) -> usize {
         ((page >> (level * RADIX_BITS)) & (ENTRIES - 1) as u32) as usize
+    }
+
+    fn attach(&mut self, level: u32, subtree: Subtree<'a, 'ipl>) {
+        let index = Self::index(subtree.first, level);
+        match &mut self.children {
+            Children::Leaves(children) => {
+                assert!(children[index].is_none());
+                children[index] = Some(subtree.into_leaf());
+            }
+            Children::Directories(children) if level == subtree.height => {
+                assert!(children[index].is_none());
+                children[index] = Some(subtree.into_branch());
+            }
+            Children::Directories(children) => {
+                children[index].as_mut().unwrap().as_mut_slice()[0].attach(level - 1, subtree);
+                return;
+            }
+        }
+        self.populated += 1;
     }
 
     fn leaf(&self, level: u32, page: u32) -> Option<&Page<'a, 'ipl, T>> {
@@ -366,6 +545,7 @@ impl<'a, 'ipl, T: Default> Directory<'a, 'ipl, T> {
 struct PageHeader<'a, 'ipl> {
     frame: FrameRun<'a, 'ipl>,
     len: usize,
+    previous: Option<Subtree<'a, 'ipl>>,
 }
 
 /// Owns one frame, with its lease and element count stored before its data.
@@ -398,7 +578,7 @@ impl<'a, 'ipl, T> Page<'a, 'ipl, T> {
         // This exclusive direct-mapped frame accommodates the aligned
         // header and all elements. Neither region is accessed before init.
         unsafe {
-            addr.write(PageHeader { frame, len });
+            addr.write(PageHeader { frame, len, previous: None });
             let page = Self {
                 header: NonNull::new_unchecked(addr),
                 values: PhantomData,
@@ -425,6 +605,10 @@ impl<'a, 'ipl, T> Page<'a, 'ipl, T> {
 
     fn as_mut_slice(&mut self) -> &mut [T] {
         self.parts_mut().1
+    }
+
+    fn storage(&self) -> &FrameRun<'a, 'ipl> {
+        unsafe { &self.header.as_ref().frame }
     }
 
     fn parts_mut(&mut self) -> (&FrameRun<'a, 'ipl>, &mut [T]) {

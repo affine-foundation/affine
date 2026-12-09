@@ -87,9 +87,27 @@ it produces.
 Command-mode CSS ABI
 --------------------
 
-The IPL manifest supplies Device capabilities for the I/O subchannels
-discovered by STORE SUBCHANNEL. Command-mode CSS accepts requests from
-the IPL CPU. One request per Device may be in flight or awaiting result
+The IPL manifest supplies one DeviceInventory with QUERY and MANAGE.
+Each ``device_css_scan`` call examines up to 64 subchannel IDs, starting
+at the inclusive cursor ``set << 16 | subchannel``. QUERY suffices.
+With a device present, R3 contains its ID, R4 contains the device number
+with bit 16 set counting from the least significant bit, and R5 contains
+the path masks used by ``device_css_info``. Continue from the returned ID
+plus one. If the batch contains no device, R3 and R4 are zero and R5
+contains the next cursor. Three zeroes mark the end. Enumeration samples
+the current configuration and can observe changes between calls.
+
+``device_css_acquire`` requires MANAGE on DeviceInventory. R3 names a Pool
+with MANAGE, R4 a vacant slot, R5 the requested CSS ID, and R6 the expected
+device number. The kernel rechecks the ID and device number with STORE
+SUBCHANNEL. A mismatch returns ``value_changed``. An existing claim
+returns ``busy``. On success R3 returns a Device handle. The Device owns
+the claim through final reference release, including any listeners,
+in-flight transfers, or quarantine. A driver can fence the endpoint and
+close its grants to allow reacquisition after these references drain.
+
+Command-mode CSS accepts requests from the IPL CPU. One request per Device
+may be in flight or awaiting result
 collection. The kernel stages the channel program in a private frame
 below 2 GiB. Console, terminal and FCTC payloads use the staging frame.
 3390 reads use format-2 IDAWs to reach the DMA binding.
@@ -100,7 +118,7 @@ supported devices, checks any ECKD extent grant, and resolves DMA offsets
 against the bound Region. Device capability storage and revocation use the
 same object and lineage rules as other kernel capabilities.
 
-R2 names a Device capability in all calls. Zero all unused arguments.
+R2 names a Device capability in the calls below. Zero all unused arguments.
 
 .. list-table::
    :header-rows: 1
@@ -288,7 +306,7 @@ before this operation is admitted.
    * - 22
      - 16 reserved zero bits
 
-At discovery a Device grants whole-device authority. A derived ECKD
+Acquisition grants whole-device authority. A derived ECKD
 extent counts conventional tracks from zero as ``cylinder * 15 + head``.
 Its length must be positive and its exclusive end may be at most 491,520.
 The range attaches to the capability and survives ordinary copy and move.

@@ -125,13 +125,21 @@ The BOOT-3 manifest occupies a read-only, non-executable base page. Its
 as big-endian 64-bit words, followed by the first vacant CSpace index
 and the number of consecutive vacant slots as big-endian 32-bit words.
 Each 16-byte grant contains the object type and installed handle as
-big-endian 64-bit words. Version 1 publishes Pool, Region, Space, and discovered CSS Device grants. The
-manifest describes the initial CSpace and does not track later mutations.
+big-endian 64-bit words. Version 1 publishes Pool, Region, Space, and
+DeviceInventory grants. That page holds at most 254 grants across all
+object types. The bootstrap includes one DeviceInventory regardless of
+the number of CSS subchannels. The manifest describes the initial CSpace
+and does not track later mutations.
 
-The Rust root workload under ``user/init`` runs with the release
-nucleus. It configures its children using the load segments of the
-independently linked Rust child ELF. ``cargo xtask test`` also runs the
-nucleus tests in their own IPL.
+The root image is supplied at packaging time with
+``cargo xtask package --release --root-image ELF``. It implements the
+Affine entry and syscall ABI. The current binding accepts big-endian
+s390x ELF64 executables of type ``ET_EXEC`` with static load segments.
+The root loader rejects interpreter, dynamic, and TLS program headers.
+See the boot signature rules below for packaging an authenticated root.
+The ``user/init`` workload is one root image and configures its own child
+images through the syscall ABI. ``cargo xtask test`` also runs the nucleus
+tests in their own IPL.
 
 **Z-BOOT-2.** Stage 2 discovers storage through SCLP, with DIAG 260 and TPROT
 fallbacks. It discovers CPUs with SIGP and obtains topology from STSI.

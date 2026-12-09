@@ -3,7 +3,6 @@
 
 use super::{
     budget::Budget,
-    device::Device,
     logging::log,
     machine,
     objects::{ObjectSpace, PreparedThread},
@@ -136,26 +135,35 @@ pub(crate) unsafe fn start(ipl: IplState<'static>) -> ! {
             };
             state::finish_initialization();
             if let Some(image) = root_image.filter(|_| dispatch_root) {
-                let mut scheduler =
-                    Scheduler::on_cpu(bsp.logical_id, DispatchResources { frames });
-                let thread = start_initial_thread(
-                    context,
-                    frames,
-                    dat,
-                    root_regions,
-                    &mut scheduler,
-                    |context, space| image.map(context, dat, frames, space),
-                )
-                .unwrap_or_else(|record| terminate(Some(record)));
-                if development {
-                    log!(AFNSYEX019W);
-                }
-                log!(AFNSYEX015I, thread);
-                dispatch(context, scheduler);
+                dispatch_root_thread(context, frames, dat, root_regions, image, development);
             }
         });
     }
     interrupt::wait_for_external_call()
+}
+
+// The IPL suites have their own schedulers. Allocate the runtime scheduler
+// only after those calls have returned and released their stack storage.
+#[inline(never)]
+fn dispatch_root_thread(
+    context: &mut KernelContext<'_>,
+    frames: &'static FrameAllocator<'static>,
+    dat: &'static Dat,
+    root_regions: RootRegions<'static>,
+    image: root_image::LoadedRootImage,
+    development: bool,
+) -> ! {
+    let mut scheduler = Scheduler::on_cpu(context.cpu().logical_id, DispatchResources { frames });
+    let thread = start_initial_thread(
+        context, frames, dat, root_regions, &mut scheduler,
+        |context, space| image.map(context, dat, frames, space),
+    )
+    .unwrap_or_else(|record| terminate(Some(record)));
+    if development {
+        log!(AFNSYEX019W);
+    }
+    log!(AFNSYEX015I, thread);
+    dispatch(context, scheduler)
 }
 
 pub(crate) fn secondary(cpu: &'static PerCpu) -> ! {
@@ -206,7 +214,7 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
     const QUOTA_NS: u64 = 8_000_000;
     const PERIOD_NS: u64 = 10_000_000;
     const VACANT_SLOTS: u32 = 64;
-    const _: () = assert!(MAX_EXTENTS + 2 <= MAX_GRANTS && MANIFEST_BYTES as u64 == PAGE_SIZE);
+    const _: () = assert!(MAX_EXTENTS + 3 <= MAX_GRANTS && MANIFEST_BYTES as u64 == PAGE_SIZE);
     let cpu = context.cpu().logical_id;
     let pool = frames.root_pool();
     let mut owner = Some(
@@ -224,13 +232,13 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
         // Put the Space authority after the existing free slots so older
         // root images can keep allocating immediately after the Regions.
         let root_space_slot = count + 1 + VACANT_SLOTS;
-        let first_device_slot = root_space_slot + 2;
-        let slots = MAX_GRANTS as u32 + VACANT_SLOTS + 1;
+        let device_inventory_slot = root_space_slot + 2;
+        let slots = device_inventory_slot + 1;
         let (cspace, funding) = ObjectSpace::bootstrap(
             context,
             frames.root_pool(),
             dat,
-            first_device_slot,
+            slots,
             slots,
         )
         .map_err(|status| ids::AFNSYEX013E(status.raw()))?;
@@ -271,51 +279,24 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
                 .push(Grant::new(ObjectType::Region, handle))
                 .map_err(|_| ids::AFNSYEX021E)?;
         }
-        let incarnation = pool
-            .new_incarnation(context)
-            .map_err(|error| error.record())?;
         let root_space = cspace
             .access()
             .install_boot_space(
                 context,
                 root_space_slot,
                 owner.take().ok_or(ids::AFNSYEX008E)?,
-                incarnation,
             )
             .map_err(|status| ids::AFNSYEX013E(status.raw()))?;
         grants
             .push(Grant::new(ObjectType::Space, root_space))
             .map_err(|_| ids::AFNSYEX021E)?;
         let mut access = cspace.access();
-        let mut devices = 0;
-        let mut install_error = None;
-        css::discover(context, |context, info| {
-            let result = (|| {
-                if grants.is_full() {
-                    return Err(ids::AFNHLIO003E);
-                }
-                let index = first_device_slot + devices;
-                access.grow_boot_slots(context, index + 1)
-                    .map_err(|status| ids::AFNSYEX013E(status.raw()))?;
-                let device = Device::new_css(context, &pool, info)
-                    .map_err(|error| error.record())?;
-                let handle = access.install_device(context, index, device)
-                    .map_err(|status| ids::AFNSYEX013E(status.raw()))?;
-                grants.push(Grant::new(ObjectType::Device, handle))
-                    .map_err(|_| ids::AFNHLIO003E)?;
-                devices += 1;
-                Ok(())
-            })();
-            install_error = result.err();
-            install_error.is_none()
-        })
-        .map_err(|error| {
-            ids::AFNHLIO002E(error.set.into(), error.number, error.condition.into())
-        })?;
-        if let Some(error) = install_error {
-            return Err(error);
-        }
-        log!(AFNHLIO001I, devices);
+        let inventory = access
+            .install_device_inventory(context, &pool, device_inventory_slot)
+            .map_err(|status| ids::AFNSYEX013E(status.raw()))?;
+        grants
+            .push(Grant::new(ObjectType::DeviceInventory, inventory))
+            .map_err(|_| ids::AFNSYEX021E)?;
         let owner = access
             .boot_space(root_space)
             .map_err(|status| ids::AFNSYEX013E(status.raw()))?;

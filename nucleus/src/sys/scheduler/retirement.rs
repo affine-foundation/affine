@@ -10,7 +10,7 @@ use crate::{
     mm::frames::FrameRun,
     sync::KernelContext,
     sys::{
-        objects::{ObjectRetirement, RetirementProgress, ThreadRef, UnstartedRetirement},
+        objects::{CSpaceGrowth, ObjectRetirement, RetirementProgress, ThreadRef, UnstartedRetirement},
         task::TaskMember,
     },
 };
@@ -26,6 +26,7 @@ pub(in crate::sys) const RETIREMENT_BATCH: u64 = 16;
 pub(super) struct Retirement<'a, 'ipl> {
     link: LinkedListLink,
     close: Option<ObjectRetirement<'a, 'ipl>>,
+    growth: Option<CSpaceGrowth<'a, 'ipl>>,
     work: ObjectRetirement<'a, 'ipl>,
     control: FrameRun<'a, 'ipl>,
     request: Option<*mut ControlRequest<'a, 'ipl>>,
@@ -83,13 +84,26 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             kill_requests,
             ..
         } = unsafe { thread.read() };
+        let mut growth = None;
         let close = match continuation {
-            Some(Continuation::Close(work)) => Some(work),
+            Some(Continuation::Close(work, _)) => Some(work),
             Some(Continuation::Revoke { work, .. }) => {
                 work.orphan(context);
                 None
             }
-            Some(Continuation::Unmap(_)) | None => None,
+            Some(Continuation::CSpaceGrowth(pending)) => {
+                growth = pending.into_reservation();
+                None
+            }
+            Some(Continuation::CSpaceCreate(pending)) => pending.into_retirement(),
+            Some(Continuation::Unmap(pending)) => pending.into_retirement(),
+            Some(Continuation::SpaceEdit(pending)) => pending.into_retirement(),
+            Some(
+                Continuation::Call(_)
+                | Continuation::Capability { .. }
+                | Continuation::CloseHandle(_),
+            )
+            | None => None,
         };
         if let Some((region, lineage)) = futex_region {
             unsafe {
@@ -124,6 +138,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         self.enqueue_retirement(Retirement {
             link: LinkedListLink::new(),
             close,
+            growth,
             work,
             control,
             request: Some(request),
@@ -157,6 +172,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         self.enqueue_retirement(Retirement {
             link: LinkedListLink::new(),
             close: None,
+            growth: None,
             work,
             control,
             request: None,
@@ -204,10 +220,21 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         let record = unsafe { UnsafeRef::into_raw(Pin::into_inner_unchecked(owner)) };
         // The local scheduler owns the record for the complete batch.
         let retirement = unsafe { &mut *record };
+        let mut waiting = false;
         for _ in 0..RETIREMENT_BATCH {
+            if let Some(growth) = &mut retirement.growth {
+                if growth.discard(context) {
+                    retirement.growth = None;
+                }
+                continue;
+            }
             if let Some(close) = &mut retirement.close {
                 match close.step(context) {
                     RetirementProgress::Pending => {}
+                    RetirementProgress::Contended => {
+                        waiting = true;
+                        break;
+                    }
                     RetirementProgress::Invalidated => break,
                     RetirementProgress::Complete => retirement.close = None,
                 }
@@ -215,6 +242,10 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             }
             match retirement.work.step(context) {
                 RetirementProgress::Pending => {}
+                RetirementProgress::Contended => {
+                    waiting = true;
+                    break;
+                }
                 RetirementProgress::Invalidated => break,
                 RetirementProgress::Complete => {
                     self.finish_retirement(context, unsafe { record.read() });
@@ -224,7 +255,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         }
         self.retirements
             .push_back(unsafe { Pin::new_unchecked(UnsafeRef::from_raw(record)) });
-        true
+        !waiting
     }
 
     fn finish_retirement(

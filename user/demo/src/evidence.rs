@@ -20,6 +20,7 @@ pub const CHAIN_TIMING: u64 = 22;
 pub const DENY: u64 = 23;
 pub const DEVICES: u64 = 24;
 pub const DEVICE: u64 = 25;
+pub const CONSOLE_FAULT: u64 = 26;
 
 pub const RANGE_LIMITED: u64 = 1 << 0;
 pub const OUTSIDE_DENIED: u64 = 1 << 1;

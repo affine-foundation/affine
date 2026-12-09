@@ -120,6 +120,20 @@ the driver's relative transfer timeout. See :doc:`../binding/z-io`.
 ``cargo xtask demo --test --cpus 256`` passed input, reconnect, driver restart
 both while idle and with I/O outstanding, and clean exit over TN3270.
 
+Application fault recovery on Hercules
+--------------------------------------
+
+``cargo xtask demo --test`` passed on 4 and 256 CPUs with an additional
+TN3270 operation-exception case. The supervisor reads the pending fault and
+the stopped Thread's saved registers, consumes the fault reply, retires the
+Thread, and fences the device. It checks that the Pool has returned to its
+pre-service charge before starting the replacement. Generation 4 displays
+operation exception ``0001``, the faulting instruction address, the saved
+PSW instruction address two bytes later, and the saved stack pointer. The
+replacement serves the same terminal, reads a record through the existing
+DASD service and exits cleanly. The DASD service generation and read count
+verify that the supervisor preserved the peer service and its state.
+
 Budget overshoot samples on Hercules
 ------------------------------------
 
@@ -168,8 +182,8 @@ revocation cases driven by ``cap_drop`` and ``obj_close``.
 Each row is one IPL, with all measured Threads on the boot CPU. The
 continuation charge includes the steps completed during a single dispatch.
 The overshoot uses the quota left at dispatch, which can be smaller than
-the configured quota. BUD-2 qualification still requires worst-case
-analysis of kernel paths and measurements on IBM Z.
+the configured quota. BUD-2 qualification requires a worst-case analysis of
+the kernel paths and timing guarantees of the platform being qualified.
 
 Continuation phase samples on Hercules
 --------------------------------------
@@ -276,6 +290,13 @@ the read's late ending interruption. The test checks that the Region
 cannot split both before and after late status. Reset matches clear
 completion, releases the pin, and a fresh binding can read again.
 
+On both CPU counts, separate IPLs inject a channel report with invalid saved
+state, a report with valid saved state outside a restart checkpoint, and
+system damage on a secondary CPU. Each enters disabled wait. Hyperion
+reports the interrupted CPU, raw MCIC and saved-context flags. The system
+damage case includes validity bits in the injected MCIC and advertises no
+saved context.
+
 FICON CTC on Hercules
 ---------------------
 
@@ -312,6 +333,18 @@ and 353.5 microseconds for the cross-CPU workload. Range broadcasts were
 also evaluated, but had a larger observed maximum indivisible cost and
 are excluded from this continuation. These are individual emulator samples.
 The cross-CPU synchronization cost still needs a BUD-2 bound.
+
+Bounded live-DAT purge polling
+------------------------------
+
+The live-DAT purge continuation now handles one recorded CPU per scheduler
+poll. A local entry performs one local purge and returns. A remote entry
+queues or polls one ``TlbPurge`` acknowledgement and returns. This prevents
+the continuation from scanning the complete Space history mask in one
+dispatch. The release IPL and root suites passed on 4 and 256 system
+Hercules CPUs after this change. The 256-CPU CSS-stress run also passed its
+machine-check terminal cases. Remote acknowledgement latency and the final
+BUD-2 platform bound remain open.
 
 The IPL mapping test exercises a range crossing a page-table boundary
 and verifies that an adjacent mapping outside the requested range remains
@@ -460,3 +493,140 @@ The final IPL and root-task suites passed on 4 and 256 CPUs. Separate
 with the 256-CPU CSS stress and TN3270 demo. The final 256-CPU active-peer
 fixture observed Budget overshoots of 346.5 microseconds in the standard
 IPL and 423.5 microseconds in the IPL preceding CSS stress.
+
+Scheduler contention and retired Space acknowledgement
+------------------------------------------------------
+
+An IPL test holds the Space edit lock on a peer CPU. First attachment of a
+higher-priority Thread defers, and a lower-priority Thread runs while the
+lock is held. After release, the original Thread enters problem state. The
+revocation restart test holds the same lock during an attempt to detach a
+revoked mapping. The continuation leaves the mappings in place during
+contention. After release, the test kills the revoker following a partial
+batch and verifies that the orphaned epoch drains and the old authority
+remains invalid.
+
+A retired Space test leaves a translation cached on a remote CPU and masks
+external interrupts there. Retirement waits across multiple passes, with
+its tables and mappings still charged to the Pool. After the CPU handles
+the external call and acknowledges PTLB, retirement drains the tables and
+restores the original Pool charge. These cases passed on 4 and 256 Hercules
+CPUs, alongside the Rust root workload and 256-CPU CSS stress suite.
+
+The frame allocator check occupies a 65-page aligned run, allocates a
+single page below it using a real-address ceiling, then verifies reuse of
+that page after return. The original test also checks exact Pool accounting
+and contiguous allocation. The new single-page path uses the bitmap summary
+to skip full words. During verification, a larger IPL stack frame exposed
+an overlap between the root scheduler's storage and the IPL test stack.
+Root scheduler construction now starts after the IPL suites have returned.
+
+The active-peer unmap workload still pays for synchronous invalidation of
+live DAT entries. On one final run, its maximum observed overshoot was
+154.5 microseconds on 4 CPUs and 1,043.5 microseconds on 256. These samples
+are per-dispatch CPU-timer observations. BUD-2 remains open. Hyperion's
+configuration-wide invalidation waits for active host CPU threads to reach
+their synchronization points and supplies no maximum wait time.
+
+Mapping, reply, and CSpace contention
+-------------------------------------
+
+The pager fixture holds the Space edit lock on a peer while a fault reply
+is pending. The map attempt defers without consuming the reply or changing
+Pool usage. The fixture then closes the Task before retry, verifies
+``FAULT_CLOSED`` and an absent leaf, and checks that the failed commit
+returns the reserved tables. The CSpace fixture holds a destination gate
+while move and grow contend. It checks that the source handle remains valid,
+the destination remains empty, and Pool usage stays constant. After release,
+growth and move succeed, the old handle is stale, and teardown returns the
+original Pool charge. The pager fixture also runs Port receive with an
+expired dispatch timer, then receives the original fault with a fresh slice.
+
+The nucleus and root conformance workloads passed on 4 and 256 system
+Hercules CPUs. The 4-CPU IPL also passed with local TLB clearing disabled.
+The 256-CPU run included CSS stress, machine-check termination, and the
+existing 3270 regression. In these standard IPL runs the active-peer unmap
+overshoot peaked at 131 microseconds on 4 CPUs and 393.5 microseconds on 256.
+
+External root image
+-------------------
+
+The normal release packager staged a separately assembled s390x ELF at
+entry address ``0x12340000``. The program read the version and grant count
+from the bootstrap manifest, used ``OBJ_INFO`` on its Pool, checked
+``MACHINE_INFO``, and called ``THREAD_EXIT`` with ``0x600D``.
+On four Hercules CPUs the release nucleus authenticated the root ELF and
+logged the status from its root Thread. The nucleus was built without
+the IPL test feature. This exercises the packaging, root entry and ABI
+with an image built outside the source tree.
+
+Pool retirement and pager Space identity
+----------------------------------------
+
+IPL exercises retirement of a 34-level Pool ancestry and a closing Pool
+with 17 threshold sources. Beyond the first 16 steps, the remaining work
+keeps its charges and resumes through the allocator retirement queue.
+The tests observe quota retained between batches, rebinding of a Signal
+once its threshold source is detached, and exact return of the charges.
+
+The pager reply now identifies the faulting Space by incarnation. The
+root conformance workload checks rejection of another Space's authority
+before retrying with the correct Space. The IPL suite also checks that
+Task close rejects an outstanding reply and leaves the mapping absent.
+IPL and root conformance passed on 4 and 256 Hercules CPUs. The 256-CPU CSS
+stress, machine-check checks and 3270 regression also passed.
+
+Restartable CSpace allocation and device acquisition
+----------------------------------------------------
+
+The IPL scheduler suite checks that a peer cannot use a staged high CSpace
+slot before publication. It interleaves growth with a second growth and
+with a move of the management handle. It also checks out-of-Pool rollback
+and caller death. A radix directory boundary test checks success with
+exactly enough quota and rollback with one page less. Root conformance
+creates a 4,096-slot CSpace through SVC and checks quota return after
+failed creation and after close.
+
+In the restart suite, the BSP closes a Space through ``OBJ_CLOSE`` while
+an AP masks external interruptions after using that Space. The closer
+reaches the retirement wait, a lower-priority Thread runs, and the
+frames remain charged. The close and frame return complete after the AP
+services the purge. This verifies retirement of the last Space reference.
+Live shared mappings still have configuration-wide invalidation paths.
+
+The 256-CPU CSS stress profile adds 256 printer endpoints to the existing
+IPL, console, terminal, DASD and CTC devices. The root workload verifies
+that enumeration exceeds the old 254-grant limit. It checks duplicate
+and mismatched acquisition, stale handles, fencing, reacquisition and
+Pool return. Both the four-CPU and 256-CPU IPL and root suites passed
+using system Hercules. The 256-CPU machine-check and 3270 regressions
+passed with the same local SDK and loader configuration.
+
+Delayed mapping revocation and successor roots
+----------------------------------------------
+
+The IPL restart suite drives ``CAP_REVOKE`` against a Region with an
+executable mapping. It delays a peer with a cached translation and a
+peer with the Space still installed in CR1. In both cases an unrelated
+Thread is dispatched into the successor while the peer retains the old
+ASCE. The tests check that the revoked mapping is absent, an adjacent
+mapping still works, a writable alias remains rejected, and both old and
+new table paths remain charged while acknowledgment is pending. In the
+active-peer case the suite kills the revoker before releasing the peer.
+The orphan worker completes withdrawal and releases the old path after
+the peer returns. The writable alias then succeeds and Pool usage returns
+to baseline after teardown. A fully charged Space Pool exercises the
+admission-closure fallback when it cannot fund a copied path.
+
+The scheduled PC-ss fixture faults on an unmapped page in the callee
+using primary translation and ALET 1 secondary translation. Both faults
+report the callee's Space incarnation. The Rust root pager workload
+also receives an ALET 1 page fault, rejects a mapping reply for the wrong
+Space, then maps the missing page in the faulting Space and observes the
+child exit after the retried load.
+
+The release nucleus built successfully. The IPL and Rust root workloads
+passed on 4 and 256 system Hercules CPUs. The 256-CPU run included CSS
+stress and passed all three machine-check terminal cases. Other shared-Space
+edits, direct-map permission changes, and the BUD-2 execution-time bound
+remain open.

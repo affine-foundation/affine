@@ -196,11 +196,12 @@ lists the selectors exposed by the nucleus.
      - ``signal_raise``, ``signal_wait``, ``signal_clear``, ``signal_bind``,
        ``signal_arm``, ``signal_source``, ``futex_wait``, ``futex_wake``
    * - 0x180--0x1BF
-     - Device
+     - Device, DeviceInventory
      - ``device_query``, ``device_css_info``, ``device_bind``, ``device_map_dma``, ``device_submit``,
        ``transfer_query``, ``transfer_cancel``, ``device_fence``,
        ``device_unmap_dma``, ``device_reset``, ``device_derive_extent``,
-       ``device_listen``, ``device_events``, ``device_submit_timed``
+       ``device_listen``, ``device_events``, ``device_submit_timed``,
+       ``device_css_scan``, ``device_css_acquire``
    * - 0x1C0--0x1FF
      - Machine
      - ``machine_info``, ``time_now``, ``cpu_summary``, ``cpu_topology``
@@ -224,6 +225,13 @@ With R3 equal to 3 and R2 and R4 through R6 zero, ``machine_info``
 returns the maximum steps per object retirement batch in R3, including
 batches run for ``obj_close``, ``cap_drop`` and Thread or Task teardown.
 R4 and R5 return zero.
+
+With R3 equal to 4 and R2 and R4 through R6 zero, ``machine_info``
+returns the limit on incomplete DAT purge polls in one uninterrupted
+Space edit attempt in R3. R4 and R5 return zero. Reaching the limit returns
+``unsupported`` before the pending edit publishes. Committed revocations
+and closing Spaces retain their resources and resume on later scheduler
+passes until the purge completes.
 
 ``time_now`` uses selector ``0x1C2``. It takes no handle or arguments and
 returns monotonic nanoseconds in R3 on success.

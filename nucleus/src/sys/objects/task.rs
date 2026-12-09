@@ -26,7 +26,7 @@ impl<'a, 'ipl> ObjectAccess<'_, 'a, 'ipl> {
         let pool = self.slots.get(funding)?.pool(Rights::MANAGE)?;
         let space = self.slots.get(space)?;
         space.require(Rights::MANAGE)?;
-        let Object::Space { space, .. } = &space.object else {
+        let Object::Space(space) = &space.object else {
             return Err(StatusCode::WRONG_TYPE);
         };
         let space = space.reference().try_clone()?;

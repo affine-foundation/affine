@@ -43,6 +43,23 @@ extern "C" fn child_entry(mode: u64, port: u64, deadline: u64, control: u64) -> 
         }
         syscall::exit(CHILD_EXIT);
     }
+    if mode == SECONDARY_PAGE_FAULT {
+        unsafe {
+            core::arch::asm!(
+                "lghi %r0,1",
+                "sar %a1,%r0",
+                "sacf 256",
+                "lg %r0,0(%r1)",
+                "sacf 0",
+                "lghi %r0,0",
+                "sar %a1,%r0",
+                in("r1") FAULT_PAGE,
+                out("r0") _,
+                options(nostack, readonly),
+            );
+        }
+        syscall::exit(CHILD_EXIT);
+    }
     if mode == PROTECTION_FAULT {
         let value = PRIVATE_VALUE;
         unsafe {
@@ -360,6 +377,11 @@ extern "C" fn child_entry(mode: u64, port: u64, deadline: u64, control: u64) -> 
         syscall::exit(CHILD_EXIT);
     }
     if mode == SPIN {
+        if port != 0
+            && syscall::call_registers(PORT_SEND, port, [deadline, control, 0, 0]).is_err()
+        {
+            syscall::exit(0xBAE0);
+        }
         loop {
             core::hint::spin_loop();
         }

@@ -11,20 +11,22 @@ use crate::{
     mm::pool::Pool,
     sync::KernelContext,
 };
-use affine_uf::device::CssDeviceInfo;
+use affine_uf::device::{CssDeviceInfo, CssScan};
 
 const TIMEOUT: TodTicks = TodTicks::from_ns_ceil(500_000_000).unwrap();
 
 pub(crate) fn run(context: &mut KernelContext<'_>, pool: &Pool<'_, '_>) {
-    let mut console = None;
-    super::super::discover(context, |_, device| {
-        if device.device_number == 0x0009 {
-            console = Some(device);
+    let mut cursor = 0;
+    let console = loop {
+        match super::super::scan(cursor).unwrap() {
+            CssScan::Device(device) if device.set == 0 && device.device_number == 0x0009 => {
+                break device;
+            }
+            CssScan::Device(device) => cursor = device.id() + 1,
+            CssScan::Continue(next) => cursor = next,
+            CssScan::End => panic!("MISSING CSS TEST CONSOLE"),
         }
-        console.is_none()
-    })
-    .unwrap();
-    let console = console.expect("MISSING CSS TEST CONSOLE");
+    };
     let timing = TimingFacilities::detect(&context.cpu().facilities);
     let await_status = |context: &mut KernelContext<'_>, transfer: &Transfer<'_, '_>| {
         let start = timing.read_tod().unwrap().value.0;

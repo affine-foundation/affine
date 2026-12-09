@@ -5,13 +5,16 @@ use super::{
     image::{self, Image},
     slots::Slots,
 };
+use affine_uf::syscall;
 use affine_uf::{
+    fault::Actions,
     object::{CSpaceSize, Handle, ObjectType, Rights},
     status::StatusCode,
-    syscall::{BUDGET_CONFIG, THREAD_CONFIG, THREAD_EXIT_INFO, THREAD_KILL, THREAD_START},
+    syscall::{
+        BUDGET_CONFIG, THREAD_CONFIG, THREAD_EXIT_INFO, THREAD_KILL, THREAD_SET_FAULT, THREAD_START,
+    },
     thread::{InitialRegisters, ThreadExit},
 };
-use affine_uf::syscall;
 
 const PRIORITY: u8 = 210;
 
@@ -27,6 +30,7 @@ impl Process {
         image: &Image,
         slots: &mut Slots,
         cpu: u16,
+        fault_port: Option<Handle>,
         arguments: impl FnOnce(Handle, &mut Slots) -> Result<[u64; 5], StatusCode>,
     ) -> Result<Self, StatusCode> {
         let manage = Rights::MANAGE | Rights::QUERY;
@@ -62,12 +66,28 @@ impl Process {
             ],
         )?;
         slots.put(cspace.index())?;
+        if let Some(port) = fault_port {
+            let binding = [port.raw(), u64::from(Actions::empty().bits()), 0, 0];
+            if let Err(status) = syscall::call(THREAD_SET_FAULT, thread, binding) {
+                Self {
+                    thread,
+                    space,
+                    budget,
+                }
+                .close(slots)?;
+                return Err(status);
+            }
+        }
         syscall::call(THREAD_START, thread, [0; 4])?;
         Ok(Self {
             thread,
             space,
             budget,
         })
+    }
+
+    pub(super) fn thread(&self) -> Handle {
+        self.thread
     }
 
     pub(super) fn exit(&self) -> Result<Option<ThreadExit>, StatusCode> {

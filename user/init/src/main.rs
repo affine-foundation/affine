@@ -152,6 +152,7 @@ fn start_child(
     let total = page.checked_mul(6).ok_or(StatusCode::UNSUPPORTED)?;
     let mut vacant = manifest.header.first_vacant;
     if !cfg!(feature = "ipc-benchmark") {
+        check_cspace_creation(funding, page, vacant)?;
         check_lineage_reclaim(funding, page, vacant)?;
         check_revocation(funding, page, vacant)?;
     }
@@ -410,6 +411,36 @@ fn start_child(
         return Err(StatusCode::INTERNAL_FAILURE);
     }
     Ok(0)
+}
+
+fn check_cspace_creation(funding: Handle, page: u64, first: u32) -> Result<(), StatusCode> {
+    let rights = u64::from((Rights::MANAGE | Rights::QUERY).bits());
+    let usage = |pool| syscall::call(POOL_USAGE, pool, [0; 4]);
+    let baseline = usage(funding)?;
+    let [pool, ..] = syscall::call(
+        affine_uf::syscall::POOL_SPLIT, funding, [32 * page, u64::from(first), rights, 0],
+    )?;
+    let pool = Handle::from_raw(pool);
+    let before = usage(pool)?;
+    let size = CSpaceSize { initial: 4096, maximum: 4096 }.raw();
+    let args = [ObjectType::CSpace as u64, u64::from(first + 1), rights, size];
+    if syscall::call(OBJ_CREATE, pool, args) != Err(StatusCode::OUT_OF_POOL)
+        || usage(pool)? != before
+    {
+        return Err(StatusCode::INTERNAL_FAILURE);
+    }
+    let [table, ..] = syscall::call(OBJ_CREATE, funding, args)?;
+    let table = Handle::from_raw(table);
+    if syscall::call(OBJ_INFO, table, [0; 4])?[0] != ObjectType::CSpace as u64 {
+        return Err(StatusCode::INTERNAL_FAILURE);
+    }
+    syscall::call(OBJ_CLOSE, table, [0; 4])?;
+    syscall::call(affine_uf::syscall::POOL_MERGE, funding, [pool.raw(), 0, 0, 0])?;
+    syscall::call(OBJ_CLOSE, pool, [0; 4])?;
+    if usage(funding)? != baseline {
+        return Err(StatusCode::INTERNAL_FAILURE);
+    }
+    Ok(())
 }
 
 fn check_lineage_reclaim(funding: Handle, page: u64, first: u32) -> Result<(), StatusCode> {

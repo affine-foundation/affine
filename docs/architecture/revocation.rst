@@ -68,12 +68,23 @@ descendant's caller is still waiting for CPU time.
 **REV-6.** ``cap_drop`` or ``obj_close`` on a root with an unfinished cursor
 completes the revocation first. No other path decides that case.
 
-**REV-7.** Cursor storage is reserved with the lineage record.
-``cap_revoke`` requires ``REVOKE`` on the invoking capability and uses no
-new Pool charge.
+**REV-7.** ``cap_revoke`` requires ``REVOKE`` on the invoking capability.
+The lineage record reserves cursor storage and revocation can complete
+without spare Pool quota.
 Publishing the odd epoch under the allocator and live-use index locks
 commits the barrier. The syscall or scheduler advances the cursor until
 descendant slots and retained uses have drained.
+
+For a single-page Region mapping, the z/Architecture implementation may
+publish a successor translation root while a peer still has the old ASCE
+attached. It copies and charges the changed table path to the Space's Pool,
+then makes the successor current after all table reservations succeed.
+Unchanged subtrees remain shared. The old path and revoked Region reference
+stay charged and pinned until the old root's hardware attachments have
+returned and all cached translations have been purged. New attachments
+use the successor during that interval. If the Pool cannot fund the copied
+path or saved PC-ss linkage pins the ASCE, revocation closes admission and
+waits for purge before removing the leaf in place.
 
 Selector ``0x07`` takes a handle with ``REVOKE`` in R2 and zero in R3 through
 R6. The epoch barrier invalidates a subtree while preserving its siblings
@@ -94,8 +105,13 @@ Port, parked wait or outstanding reply embeds a registration for the
 derived authority that enabled it. The index pins the owner long enough to
 acquire an owning reference. Owners remove entries before final destruction.
 The revoker releases the index lock before acquiring the owner's lock and
-revalidates the exact lineage record before detaching it. DAT mappings use
-configuration-wide invalidation before dropping the Regions they pinned.
+revalidates the exact lineage record before detaching it. The cursor can
+retry when the allocator, use index, CSpace gate or Space edit lock is held.
+The Space keeps the purge cursor for either DAT revocation path, and the
+revocation worker can continue after the invoking Thread stops or exits.
+The revoked leaf's translation and Region pin are retained on the old
+path until the purge completes. If the revoker drops the last Space
+reference, the allocator queues the Space for retirement.
 The Space's Pool funds slabs for derived mapping registrations. Each slab
 is returned when its last registration is removed. Private leaf tables
 use two frames and root-authorized mappings require no registration.
@@ -129,9 +145,9 @@ higher-priority work between batches.
 Thread retirement uses storage reserved at Thread creation. The scheduler
 detaches the execution context and releases the Thread's resources in
 batches. A closing Task uses the same retirement steps for its shared CSpace
-and Space reference. A last Space reference keeps its backing pinned until
-a dedicated step invalidates the ASCE. That step ends the current retirement
-batch. Later steps reclaim the tables and mappings. Other steps process one
+and Space reference. A last Space reference keeps its backing pinned while
+the scheduler requests and waits for a TLB purge on each recorded CPU.
+Later steps reclaim the tables and mappings. Other steps process one
 capability slot, tracked Device, waiting Port sender, or DAT cursor advance.
 A DAT cursor advance can scan up to 32 entries and processes at most one
 live entry. The scheduler checks pending interrupts and runnable work

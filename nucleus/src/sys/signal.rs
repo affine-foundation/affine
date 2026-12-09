@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
-use super::port::{Deadline, Delivery, Port, PortRef, Wait};
+use super::port::{Admission, Deadline, Delivery, Port, PortRef, Wait};
 use crate::{
     hal::zarch::cpu::{
         clock::{MONOTONIC_CLOCK, TimingFacilities, TodTicks},
@@ -496,7 +496,8 @@ impl<'a, 'ipl> SignalRef<'a, 'ipl> {
             if binding.port.is_some() {
                 return Err(StatusCode::BUSY);
             }
-            unsafe { signal.direct.receive(held, wait, deadline, timing) }
+            unsafe { signal.direct.receive(held, wait, deadline, timing, Admission::Synchronous) }
+                .map_err(StatusCode::from)
         })
     }
 

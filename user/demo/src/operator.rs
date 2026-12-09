@@ -49,6 +49,8 @@ pub enum Action {
     Exit,
     #[cfg(feature = "recovery-test")]
     ProbeConsole,
+    #[cfg(feature = "recovery-test")]
+    CrashConsole,
     InvalidCommand,
     UnassignedKey,
 }
@@ -140,6 +142,8 @@ fn parse(text: &[u8], page: Page, menu: Option<Menu>) -> Action {
         b"EXIT" | b"QUIT" => Action::Exit,
         #[cfg(feature = "recovery-test")]
         b"PROBE" => Action::ProbeConsole,
+        #[cfg(feature = "recovery-test")]
+        b"CRASH CONSOLE" => Action::CrashConsole,
         _ => Action::InvalidCommand,
     }
 }

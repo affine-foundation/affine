@@ -26,14 +26,28 @@ pub(crate) fn initialize(context: &mut KernelContext<'_>) {
     if transfer::initialize(context).is_err() {
         crate::sys::panic::terminate(Some(affine_messages::ids::AFNHLIO004E));
     }
+    if enable_multiple_sets() {
+        reports::enable_multiple_sets();
+        SCAN_END.store(CssScan::END_CURSOR, Ordering::Release);
+    }
 }
 
 use crate::{hal::zarch::cpu::fixup, sync::KernelContext};
-use affine_uf::device::CssDeviceInfo;
-use core::arch::asm;
+use affine_uf::{
+    device::{CssDeviceInfo, CssScan},
+    status::StatusCode,
+};
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+};
 use instruction::{Condition, PMCW_DEVICE_NUMBER_VALID, PMCW_SUBCHANNEL_TYPE, Schib, SubchannelId};
 
-const MAX_SUBCHANNEL_SET: u8 = 3;
+const SCAN_STEPS: u32 = 64;
+const SET_SIZE: u32 = 1 << 16;
+static SCAN_END: AtomicU32 = AtomicU32::new(SET_SIZE);
+static CLAIMED: [AtomicU64; CssScan::END_CURSOR as usize / 64] =
+    [const { AtomicU64::new(0) }; CssScan::END_CURSOR as usize / 64];
 
 impl Schib {
     fn device(&self, id: SubchannelId) -> Option<CssDeviceInfo> {
@@ -53,22 +67,15 @@ impl Schib {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct StoreError {
-    pub(crate) set: u8,
-    pub(crate) number: u16,
-    pub(crate) condition: u8,
-}
-
-fn store_subchannel(id: SubchannelId, schib: &mut Schib) -> Result<bool, StoreError> {
+fn store_subchannel(cursor: u32, schib: &mut Schib) -> Result<Option<CssDeviceInfo>, StatusCode> {
+    let id = SubchannelId {
+        set: (cursor >> 16) as u8,
+        number: cursor as u16,
+    };
     match instruction::store(id, schib) {
-        Condition::Accepted => Ok(true),
-        Condition::NotOperational => Ok(false),
-        condition => Err(StoreError {
-            set: id.set,
-            number: id.number,
-            condition: condition.code(),
-        }),
+        Condition::Accepted => Ok(schib.device(id)),
+        Condition::NotOperational => Ok(None),
+        _ => Err(StatusCode::DEVICE_ERROR),
     }
 }
 
@@ -86,7 +93,7 @@ fn enable_multiple_sets() -> bool {
     area.0[1] = CHSC_SET_DYNAMIC_ACTIVATION;
     area.0[3] = CHSC_ENABLE_MULTIPLE_SETS;
     let condition: u32;
-    
+
     // SAFETY: CHSC uses the same page for the request and response. The BSP is the sole caller during IPL.
     unsafe {
         asm!(
@@ -107,31 +114,54 @@ fn enable_multiple_sets() -> bool {
     condition & 3 == 0 && area.0[response] >= 8 && area.0[response + 1] == CHSC_RESPONSE_OK
 }
 
-/// Discover valid I/O subchannels. Each set has a contiguous assigned range,
-/// so CC 3 ends the set. An invalid device number within it is a vacant slot.
-pub(crate) fn discover(
-    context: &mut KernelContext<'_>,
-    mut visit: impl FnMut(&mut KernelContext<'_>, CssDeviceInfo) -> bool,
-) -> Result<(), StoreError> {
-    let last_set = if enable_multiple_sets() {
-        reports::enable_multiple_sets();
-        MAX_SUBCHANNEL_SET
-    } else {
-        0
-    };
+pub(crate) fn scan(cursor: u32) -> Result<CssScan, StatusCode> {
+    if cursor > CssScan::END_CURSOR {
+        return Err(StatusCode::INVALID_ARGUMENT);
+    }
+    let end = SCAN_END.load(Ordering::Acquire);
+    let next = (cursor + SCAN_STEPS).min(end);
     let mut schib = Schib::new();
-    for set in 0..=last_set {
-        for number in 0..=u16::MAX {
-            let id = SubchannelId { set, number };
-            if !store_subchannel(id, &mut schib)? {
-                break;
-            }
-            if let Some(device) = schib.device(id)
-                && !visit(context, device)
-            {
-                return Ok(());
-            }
+    // CC 3 describes this ID. Later IDs can still be populated.
+    for id in cursor..next {
+        if let Some(info) = store_subchannel(id, &mut schib)? {
+            return Ok(CssScan::Device(info));
         }
     }
-    Ok(())
+    Ok(if next == end {
+        CssScan::End
+    } else {
+        CssScan::Continue(next)
+    })
+}
+
+/// Held for the lifetime of the Device, including references kept by
+/// active, listening, or quarantined routes.
+pub(crate) struct Claim(u32);
+
+impl Claim {
+    pub(crate) fn acquire(id: u32, expected: u16) -> Result<(Self, CssDeviceInfo), StatusCode> {
+        if id >= SCAN_END.load(Ordering::Acquire) {
+            return Err(StatusCode::INVALID_ARGUMENT);
+        }
+        let (word, mask) = Self::bit(id);
+        if word.fetch_or(mask, Ordering::AcqRel) & mask != 0 {
+            return Err(StatusCode::BUSY);
+        }
+        let claim = Self(id);
+        let info = store_subchannel(id, &mut Schib::new())?
+            .filter(|info| info.device_number == expected)
+            .ok_or(StatusCode::VALUE_CHANGED)?;
+        Ok((claim, info))
+    }
+
+    fn bit(id: u32) -> (&'static AtomicU64, u64) {
+        (&CLAIMED[id as usize / 64], 1 << (id % 64))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let (word, mask) = Self::bit(self.0);
+        word.fetch_and(!mask, Ordering::Release);
+    }
 }

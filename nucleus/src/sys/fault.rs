@@ -33,7 +33,7 @@ pub(crate) struct Notice {
     instruction: u64,
     page: u64,
     syndrome: u64,
-    primary_translation: Option<NonZeroU64>,
+    space_incarnation: Option<NonZeroU64>,
     incarnation: u64,
     generation: u64,
     class: Class,
@@ -52,7 +52,7 @@ impl Notice {
             instruction: fault.instruction,
             page: fault.page,
             syndrome: fault.syndrome,
-            primary_translation: fault.primary_translation,
+            space_incarnation: fault.space_incarnation,
             incarnation,
             generation,
             class: fault.class,
@@ -75,9 +75,9 @@ impl Notice {
         [self.instruction, self.page, self.syndrome]
     }
 
-    pub(super) fn mapping(self, rights: Rights) -> Result<(u64, VirtAddr), StatusCode> {
+    pub(super) fn mapping(self, rights: Rights) -> Result<(NonZeroU64, VirtAddr), StatusCode> {
         self.resolve(fault::RETRY, [0; 3])?;
-        let asce = self.primary_translation.ok_or(StatusCode::UNSUPPORTED)?;
+        let space = self.space_incarnation.ok_or(StatusCode::UNSUPPORTED)?;
         let address = self.page;
         if address >= KERNEL_VIRTUAL_OFFSET {
             return Err(StatusCode::INVALID_ADDRESS);
@@ -85,7 +85,7 @@ impl Notice {
         if self.flags.contains(Flags::STORE) && !rights.contains(Rights::WRITE) {
             return Err(StatusCode::MISSING_RIGHT);
         }
-        Ok((asce.get(), VirtAddr::new(address)))
+        Ok((space, VirtAddr::new(address)))
     }
 
     pub fn resolve(self, action: u64, frame: [u64; 3]) -> Result<Resolution, StatusCode> {

@@ -112,9 +112,9 @@ scheduler_fault_end:
     .globl scheduler_revoked_wait_end
 scheduler_revoked_wait_start:
     lgr     %r1,%r3
-    lghi    %r3,0
-    lghi    %r4,0
-    lghi    %r5,0
+    lgr     %r3,%r4
+    lgr     %r4,%r5
+    lgr     %r5,%r6
     lghi    %r6,0
     svc     0
     lgr     %r3,%r2
@@ -126,6 +126,31 @@ scheduler_revoked_wait_start:
     svc     0
     .short  0
 scheduler_revoked_wait_end:
+
+    .globl scheduler_stop_resume_start
+    .globl scheduler_stop_resume_end
+scheduler_stop_resume_start:
+    lgr     %r7,%r2
+    lghi    %r1,{thread_stop}
+    lghi    %r3,0
+    lghi    %r4,0
+    lghi    %r5,0
+    lghi    %r6,0
+    svc     0
+    ltgr    %r2,%r2
+    jnz     .Lstop_resume_failed
+    lghi    %r1,{yield_selector}
+    svc     0
+    lgr     %r2,%r7
+    lghi    %r1,{thread_resume}
+    svc     0
+    ltgr    %r2,%r2
+    jnz     .Lstop_resume_failed
+    lghi    %r1,{exit_selector}
+    svc     0
+.Lstop_resume_failed:
+    .short  0
+scheduler_stop_resume_end:
 
     .globl scheduler_syscall_start
     .globl scheduler_syscall_end
@@ -179,6 +204,10 @@ scheduler_call_end:
 scheduler_callee_start:
     cghi    %r6,{preempt}
     je      .Lcallee_yield
+    cghi    %r6,{primary_fault}
+    je      .Lcallee_load
+    cghi    %r6,{secondary_fault}
+    je      .Lcallee_secondary
     // THREAD_CONFIG must copy from this Space before rejecting handle zero.
     lgr     %r8,%r2
     lghi    %r1,{thread_config}
@@ -226,6 +255,15 @@ scheduler_callee_start:
     svc     0
 .Lcallee_spin:
     j       .Lcallee_spin
+.Lcallee_secondary:
+    lghi    %r7,1
+    sar     %a7,%r7
+    sacf    256
+.Lcallee_load:
+    // The caller's entry address is absent from both callee operands.
+    llilf   %r7,{caller_entry}
+    lg      %r7,0(%r7)
+    j       .Lcallee_failed
     .balign 8
 .Lcallee_configuration:
     .quad   {configuration_version}

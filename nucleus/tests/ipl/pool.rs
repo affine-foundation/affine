@@ -2,16 +2,18 @@
 // Copyright (C) 2026 assembler-0
 
 use crate::{
-    hal::zarch::cpu::{interrupt, inventory::CPUS, sigp, spin},
+    hal::zarch::cpu::{clock::TimingFacilities, interrupt, inventory::CPUS, sigp, spin},
     mm::{
         boot::PAGE_SIZE,
         dat::{Dat, DatError, Granule, PRIVATE_PAGE_TABLE_CHARGE, Permissions, Root},
-        frames::FrameAllocator,
+        frames::{FrameAllocator, POOL_REAP_BATCH},
+        lineage::Lineage,
         pool::{Pool, PoolError, PoolUsage},
     },
     sync::KernelContext,
+    sys::{port::Port, signal::SignalRef},
 };
-use affine_uf::address::VirtAddr;
+use affine_uf::{address::VirtAddr, status::StatusCode};
 use core::{
     num::NonZeroU16,
     ptr,
@@ -123,6 +125,76 @@ pub fn run(context: &mut KernelContext<'_>, frames: &FrameAllocator<'_>, dat: &D
     );
     child.close(context);
     assert_eq!(root.usage(context).unwrap(), initial);
+
+    check_deep_teardown(context, frames, &root);
+    check_threshold_teardown(context, frames, &root);
+}
+
+fn check_threshold_teardown<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    root: &Pool<'a, 'ipl>,
+) {
+    let before = root.usage(context).unwrap();
+    let child = root.split(context, PAGE_SIZE).unwrap();
+    let port = Port::allocate(context, root, true, 0).unwrap();
+    let timing = TimingFacilities::detect(&context.cpu().facilities);
+    let authority = Lineage::new();
+    let rights = [&authority; 2];
+    let mut signals = heapless::Vec::<_, { POOL_REAP_BATCH + 1 }>::new();
+    for threshold in 0..=POOL_REAP_BATCH {
+        let signal = SignalRef::allocate(context, root).unwrap();
+        signal.bind(context, &port, rights, 0, &timing).unwrap();
+        signal
+            .set_pool_source(context, Some((&child, rights)), threshold as u64)
+            .unwrap();
+        assert!(signals.push(signal).is_ok());
+    }
+    child.close(context);
+    let last = signals.last().unwrap();
+    assert_eq!(
+        last.set_pool_source(context, Some((root, rights)), 0),
+        Err(StatusCode::BUSY),
+    );
+    assert_eq!(
+        root.usage(context).unwrap().delegated_bytes,
+        before.delegated_bytes + PAGE_SIZE
+    );
+    assert!(!frames.reclaim_pool_batch(context));
+    last.set_pool_source(context, Some((root, rights)), 0)
+        .unwrap();
+    for signal in signals {
+        signal.close(context);
+    }
+    port.release(context, |_, _| {});
+    assert_eq!(root.usage(context).unwrap(), before);
+}
+
+fn check_deep_teardown(
+    context: &mut KernelContext<'_>,
+    frames: &FrameAllocator<'_>,
+    root: &Pool<'_, '_>,
+) {
+    let before = root.usage(context).unwrap();
+    let depth = (2 * POOL_REAP_BATCH + 2) as u64;
+    let delegated = depth * PAGE_SIZE;
+    let mut pool = root.split(context, delegated).unwrap();
+    for remaining in (1..depth).rev() {
+        let child = pool.split(context, remaining * PAGE_SIZE).unwrap();
+        pool.close(context);
+        pool = child;
+    }
+    pool.close(context);
+    let pending = PoolUsage {
+        charged_bytes: before.charged_bytes + PAGE_SIZE,
+        delegated_bytes: before.delegated_bytes + delegated,
+        ..before
+    };
+    assert_eq!(root.usage(context).unwrap(), pending);
+    assert!(frames.reclaim_pool_batch(context));
+    assert_eq!(root.usage(context).unwrap(), pending);
+    assert!(!frames.reclaim_pool_batch(context));
+    assert_eq!(root.usage(context).unwrap(), before);
 }
 
 // POOL-6. The child exists while the model has any live reference, a Space

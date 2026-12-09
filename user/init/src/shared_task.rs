@@ -12,8 +12,8 @@ use affine_uf::{
     status::StatusCode,
     syscall::{
         self,         BUDGET_CONFIG, CAP_DUP, CAP_MOVE, OBJ_CLOSE, OBJ_INFO, POOL_SPLIT, POOL_USAGE,
-        PORT_MESSAGE, PORT_RECV, REGION_ZERO, SPACE_QUERY, SPACE_UNMAP, THREAD_SET_FAULT,
-        THREAD_START, THREAD_YIELD, TIME_NOW,
+        PORT_MESSAGE, PORT_RECV, REGION_ZERO, SPACE_PROTECT, SPACE_QUERY, SPACE_UNMAP,
+        THREAD_KILL, THREAD_SET_FAULT, THREAD_START, THREAD_YIELD, TIME_NOW,
     },
     task::TaskState,
     thread::{InitialRegisters, ThreadExit, ThreadState},
@@ -26,6 +26,7 @@ use affine_uf::{fault::map_and_retry, task};
 
 const WAIT_NS: u64 = 2_000_000_000;
 const RIGHTS: Rights = Rights::MANAGE.union(Rights::QUERY);
+const SPACE_EDIT_READY: u64 = 0xAFC2;
 
 pub(super) fn run(
     funding: Handle,
@@ -69,6 +70,48 @@ pub(super) fn run(
     )?;
     syscall::call(THREAD_START, holder, [0; 4])?;
     wait_for_state(holder, ThreadState::WaitingForPort)?;
+
+    let edit_peer = create_object(funding, ObjectType::Thread, &mut vacant, 0)?;
+    configure(
+        edit_peer,
+        task,
+        remote_budget,
+        stack(0),
+        [SPIN, report, SPACE_EDIT_READY, 0, 0],
+    )?;
+    syscall::call(THREAD_START, edit_peer, [0; 4])?;
+    let [ready_word, ready_detail, _, kind] = receive(ready)?;
+    if [ready_word, ready_detail, kind] != [SPACE_EDIT_READY, 0, PORT_MESSAGE] {
+        return Err(StatusCode::INTERNAL_FAILURE);
+    }
+    syscall::call(
+        SPACE_PROTECT,
+        space,
+        [
+            stacks[2],
+            scratch[1].raw(),
+            u64::from(Rights::READ.bits()),
+            0,
+        ],
+    )?;
+    if syscall::call(SPACE_QUERY, space, [stacks[2], 0, 0, 0])?
+        != [stacks[2], page, u64::from(Rights::READ.bits())]
+    {
+        return Err(StatusCode::INTERNAL_FAILURE);
+    }
+    syscall::call(
+        SPACE_PROTECT,
+        space,
+        [
+            stacks[2],
+            scratch[1].raw(),
+            u64::from((Rights::READ | Rights::WRITE).bits()),
+            0,
+        ],
+    )?;
+    syscall::call(THREAD_KILL, edit_peer, [0; 4])?;
+    check_thread_exit(edit_peer, ThreadExit::Killed)?;
+    syscall::call(OBJ_CLOSE, edit_peer, [0; 4])?;
 
     let first = create_object(funding, ObjectType::Thread, &mut vacant, 0)?;
     configure(

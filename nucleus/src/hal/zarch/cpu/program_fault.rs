@@ -2,7 +2,7 @@
 // Copyright (C) 2026 assembler-0
 
 use super::{
-    ctlreg::Cr1,
+    ctlreg::{Asce, Cr1, Cr7},
     facility::{Facility, FacilityList},
     lowcore,
 };
@@ -17,6 +17,7 @@ const TRANSACTION_ABORT: u16 = 0x0200;
 const ASCE_ID_MASK: u64 = 0b11;
 const PRIMARY_ASCE: u64 = 0b00;
 const ACCESS_REGISTER_ASCE: u64 = 0b01;
+const SECONDARY_ASCE: u64 = 0b10;
 const DAT_OR_ACCESS_LIST_PROTECTION: u64 = 1 << 2;
 const ACCESS_LIST_PROTECTION: u64 = 1 << 3;
 
@@ -29,7 +30,7 @@ pub struct ProgramFault {
     pub instruction: u64,
     pub page: u64,
     pub syndrome: u64,
-    pub(crate) primary_translation: Option<NonZeroU64>,
+    pub(crate) space_incarnation: Option<NonZeroU64>,
 }
 
 impl ProgramFault {
@@ -39,6 +40,7 @@ impl ProgramFault {
         saved_address: u64,
         access_regs: &[u32; 16],
         facilities: &FacilityList,
+        fault_space_incarnation: impl FnOnce(Asce) -> Option<NonZeroU64>,
     ) -> Self {
         let code = interruption as u16 & !(PER_EVENT | TRANSACTION_ABORT);
         let translation = matches!(code, 0x10 | 0x11 | 0x38..=0x3b);
@@ -56,7 +58,7 @@ impl ProgramFault {
         let mut page = 0;
         let mut detail = 0;
         let mut retry = translation;
-        let mut primary_translation = None;
+        let mut space_incarnation = None;
         if translation || code == PROTECTION {
             let teid = unsafe { ptr::addr_of!((*lc).translation_except_id).read_volatile() };
             // PoP 3-77 through 3-80. The protection cause controls whether
@@ -95,22 +97,31 @@ impl ProgramFault {
             if affected_page {
                 // PoP 3-76 and 3-78 through 3-79. An AR-mode instruction
                 // fetch can report the AR ASCE identifier with EAID zero.
-                // AR0 and special ALET zero both select the primary ASCE.
+                // AR0 selects the primary ASCE. ALETs zero and one select
+                // the primary and secondary ASCEs directly (PoP, Fig. 5-12).
                 let asce_id = teid & ASCE_ID_MASK;
-                let ar = (asce_id == ACCESS_REGISTER_ASCE).then(|| {
+                let alet = (asce_id == ACCESS_REGISTER_ASCE).then(|| {
                     let eaid = unsafe { ptr::addr_of!((*lc).exception_address_id).read_volatile() };
-                    usize::from(eaid & 0xf)
+                    let ar = usize::from(eaid & 0xf);
+                    if ar == 0 { 0 } else { access_regs[ar] }
                 });
-                let primary = asce_id == PRIMARY_ASCE
-                    || ar.is_some_and(|ar| ar == 0 || access_regs[ar] == 0);
                 let access_list_protection = code == PROTECTION
                     && teid & (ACCESS_LIST_PROTECTION | DAT_OR_ACCESS_LIST_PROTECTION)
                         == ACCESS_LIST_PROTECTION | DAT_OR_ACCESS_LIST_PROTECTION;
-                if access_list_protection || (ar.is_some() && !primary) {
+                if access_list_protection || alet.is_some_and(|alet| alet > 1) {
                     class = Class::Window;
                 }
-                if translation && primary {
-                    primary_translation = NonZeroU64::new(unsafe { Cr1::read() }.into_bits());
+                if translation {
+                    let asce = match (asce_id, alet) {
+                        (PRIMARY_ASCE, _) | (ACCESS_REGISTER_ASCE, Some(0)) => {
+                            Some(unsafe { Cr1::read() }.0)
+                        }
+                        (SECONDARY_ASCE, _) | (ACCESS_REGISTER_ASCE, Some(1)) => {
+                            Some(unsafe { Cr7::read() }.0)
+                        }
+                        _ => None,
+                    };
+                    space_incarnation = asce.and_then(fault_space_incarnation);
                 }
                 page = teid & !0xfff;
                 flags |= Flags::ADDRESS_VALID;
@@ -150,7 +161,7 @@ impl ProgramFault {
             instruction: instruction.unwrap_or(0),
             page,
             syndrome: u64::from(interruption) | (u64::from(detail) << 32),
-            primary_translation,
+            space_incarnation,
         }
     }
 }

@@ -2,8 +2,8 @@
 // Copyright (C) 2026 assembler-0
 
 use super::{
-    Continuation, Deadline, Dispatch, Error, PendingUnmap, QUANTUM, Queue, Scheduler, Thread,
-    ThreadOwner, ThreadStorage, UnmapWork,
+    Continuation, Deadline, Dispatch, Error, PendingCall, PendingUnmap, QUANTUM,
+    Queue, Scheduler, ThreadOwner, ThreadStorage, UnmapWork,
 };
 use crate::{
     hal::zarch::cpu::{
@@ -24,6 +24,8 @@ use affine_uf::{
 };
 use core::pin::Pin;
 use intrusive_collections::UnsafeRef;
+
+const SCHEDULER_POLL_INTERVAL: TodTicks = TodTicks::from_ns_ceil(1_000_000).unwrap();
 
 impl<'a, 'ipl> Scheduler<'a, 'ipl> {
     pub fn wait_idle(&self, context: &KernelContext<'_>) {
@@ -47,7 +49,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             return Err(Error::WrongCpu);
         }
         loop {
-            self.service_inbox(context, timing);
+            let inbox_pending = self.service_inbox(context, timing);
             let task_close_progressed = self.service_task_close(context, timing);
             let retirement_pending = if !self.retirement_pending() {
                 false
@@ -59,6 +61,7 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 pending
             };
             let lineage_pending = self.resources.frames.reclaim_lineage_batch(context);
+            let pools_pending = self.resources.frames.reclaim_pool_batch(context);
             let revocation_pending = self.resources.frames.service_revocation(context);
             let service_now = MONOTONIC_CLOCK
                 .elapsed_ticks(timing)
@@ -83,20 +86,24 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 self.finish_waits(context);
                 continue;
             }
-            if context.cpu().wakes.pending() {
+            let (now, wakes_pending) = if context.cpu().wakes.pending() {
                 self.finish_waits(context);
-                continue;
-            }
+                let now = MONOTONIC_CLOCK.elapsed_ticks(timing).map_err(Error::Clock)?.0;
+                (now, context.cpu().wakes.pending())
+            } else {
+                (now, false)
+            };
             let mut replenished = false;
             loop {
                 let mut first = self.waiting.front_mut();
                 if first
                     .get()
-                    .is_none_or(|thread| thread.budget.eligible_at() > now)
+                    .is_none_or(|thread| thread.eligible_at() > now)
                 {
                     break;
                 }
                 let thread = first.remove().unwrap();
+                thread.retry_at.set(0);
                 thread.publish_snapshot(context, ThreadState::Runnable);
                 self.enqueue(thread, false);
                 replenished = true;
@@ -110,11 +117,14 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 .waiting
                 .front()
                 .get()
-                .map_or(u64::MAX, |thread| thread.budget.eligible_at())
+                .map_or(u64::MAX, |thread| thread.eligible_at())
                 .min(port_deadline.unwrap_or(u64::MAX))
                 .min(self.devices.deadline().unwrap_or(u64::MAX))
                 .min(signal_deadline);
-            let until_deadline = next_deadline.saturating_sub(now);
+            let mut until_deadline = next_deadline.saturating_sub(now);
+            if wakes_pending {
+                until_deadline = until_deadline.min(SCHEDULER_POLL_INTERVAL.0);
+            }
             if until_deadline == 0 {
                 continue;
             }
@@ -126,11 +136,13 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 }
                 continue;
             }
-            if lineage_pending || retirement_pending || task_close_progressed {
+            if wakes_pending || inbox_pending || lineage_pending || retirement_pending || task_close_progressed {
                 continue;
             }
             let mut delay = (next_deadline != u64::MAX).then_some(until_deadline);
             if revocation_pending
+                || pools_pending
+                || self.retirement_pending()
                 || self.resources.frames.task_closes.pending()
                 || self.controls_outstanding != 0
                 || !self.port_waiters.is_empty()
@@ -139,8 +151,8 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             {
                 // A bounded periodic wakeup recovers a reply whose external
                 // call failed. Normal completion wakes the CPU by SIGP.
-                const REPLY_POLL: TodTicks = TodTicks::from_ns_ceil(1_000_000).unwrap();
-                delay = Some(delay.map_or(REPLY_POLL.0, |delay| delay.min(REPLY_POLL.0)));
+                let poll = SCHEDULER_POLL_INTERVAL.0;
+                delay = Some(delay.map_or(poll, |delay| delay.min(poll)));
             }
             let Some(delay) = delay else {
                 return Ok(None);
@@ -182,6 +194,9 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             .min(until_deadline)
             .min(task.budget.deadline() - now);
         if slice == 0 {
+            if quota_remaining == 0 {
+                task.pause_address_space_work();
+            }
             task.publish_snapshot(context, ThreadState::BudgetDeferred);
             self.defer(unsafe { Pin::new_unchecked(UnsafeRef::from_raw(thread)) });
             return Ok(None);
@@ -192,19 +207,33 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             let _measurement = continuing_operation.then(|| {
                 crate::ipl_tests::budget_timing::Continuation::enter(context.cpu().logical_id)
             });
+            if continuing_operation && timer.expired() {
+                return Ok(Event::SliceExpired);
+            }
+            if let Some(Continuation::Call(call)) = task.continuation {
+                return Ok(unsafe { self.run_call(context, thread, call, timing) });
+            }
             if matches!(task.continuation, Some(Continuation::Unmap(_))) {
                 return Ok(task.continue_unmap(context, timer));
             }
+            if matches!(task.continuation, Some(Continuation::SpaceEdit(_))) {
+                return Ok(task.continue_space_edit(context, timer));
+            }
+            if matches!(task.continuation, Some(Continuation::CSpaceGrowth(_))) {
+                return Ok(task.continue_cspace_growth(context, timer));
+            }
+            if matches!(task.continuation, Some(Continuation::CSpaceCreate(_))) {
+                return Ok(task.continue_cspace_create(context, timer));
+            }
             if continuing_operation {
-                task.continue_capability(context, timer);
-                return Ok(Event::Yield);
+                return Ok(task.continue_capability(context, timer));
             }
             let registers = core::ptr::from_mut(&mut task.registers);
             let art = core::ptr::from_mut(&mut task.art);
             // The optional linkage lives beside the ART tables. Active SVC
             // code can update the ART tables but does not move that linkage.
             let linkage = unsafe { (*art).program_call() };
-            let run = syscall::with_user_art(
+            let Some(run) = syscall::with_user_art(
                 context,
                 task.domain.resources().space.get(),
                 linkage.map(ProgramCall::callee),
@@ -213,97 +242,59 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
                 task.identity.as_ref().map(PublishedThread::from_ref),
                 || unsafe { user::Context::run_raw(registers, timer, art, linkage) },
             )
-            .map_err(Error::Activation)?
-            .map_err(Error::Dispatch)?;
-            if let Event::SpaceUnmap { handle, target } = run.event {
-                match task
-                    .domain
-                    .resources()
-                    .objects
-                    .access()
-                    .managed_space(handle)
-                    .and_then(|space| match target {
-                        UnmapTarget::Single(address) => Ok(UnmapWork::Single(address)),
-                        UnmapTarget::Range(range) => space
-                            .begin_unmap(range)
-                            .map(UnmapWork::Range)
-                            .map_err(StatusCode::from),
-                    })
-                {
-                    Ok(work) => {
-                        task.continuation = Some(Continuation::Unmap(PendingUnmap { handle, work }));
-                    }
-                    Err(status) => task.registers.syscall_return(status, [0; 3]),
+            .map_err(Error::Activation)? else {
+                return Ok(Event::RetryContended);
+            };
+            let run = run.map_err(Error::Dispatch)?;
+            if let Event::ObjectCall { call, contended } = run.event {
+                task.continuation = Some(Continuation::Call(PendingCall::Object(call)));
+                return Ok(if contended { Event::RetryContended } else { Event::SliceExpired });
+            }
+            if let Some(call) = PendingCall::from_event(run.event) {
+                if timer.expired() {
+                    task.continuation = Some(Continuation::Call(call));
+                    return Ok(Event::SliceExpired);
                 }
+                return Ok(unsafe { self.run_call(context, thread, call, timing) });
+            }
+            if let Event::SpaceUnmap { handle, target } = run.event {
+                let work = match target {
+                    UnmapTarget::Single(address) => UnmapWork::Single(address),
+                    UnmapTarget::Range(range) => UnmapWork::BeginRange(range),
+                };
+                task.continuation = Some(Continuation::Unmap(PendingUnmap {
+                    handle,
+                    work,
+                    pending: None,
+                }));
+                return Ok(Event::Interrupted);
+            }
+            if let Event::SpaceEdit { handle, edit } = run.event {
+                task.continuation = Some(Continuation::SpaceEdit(
+                    super::address_space::PendingEdit::new(handle, edit),
+                ));
+                return Ok(Event::Interrupted);
+            }
+            if let Event::CSpaceGrow { handle, slots } = run.event {
+                task.continuation = Some(Continuation::CSpaceGrowth(
+                    super::cspace::PendingGrowth::new(handle, slots),
+                ));
+                return Ok(Event::Interrupted);
+            }
+            if let Event::CSpaceCreate(create) = run.event {
+                task.continuation = Some(Continuation::CSpaceCreate(
+                    super::cspace::PendingCreate::new(create),
+                ));
                 return Ok(Event::Interrupted);
             }
             if let Event::Capability { handle, close } = run.event {
-                task.begin_capability(context, handle, close);
-                return Ok(Event::Yield);
-            }
-            if let Event::Device { handle, operation } = run.event {
-                let space = Thread::primary_space(&task.domain.resources().space, &task.art);
-                let request = device::Request {
-                    objects: task.domain.resources().objects.access(),
-                    space,
-                    handle,
-                    operation,
-                };
-                match self.devices.request(context, timing, request) {
-                    Ok(values) => task.registers.syscall_return(StatusCode::OK, values),
-                    Err(status) => task.registers.syscall_return(status, [0; 3]),
+                if timer.expired() {
+                    task.continuation = Some(Continuation::Capability { handle, close });
+                    return Ok(Event::SliceExpired);
                 }
-                return Ok(Event::Interrupted);
+                return Ok(task.begin_capability(context, handle, close));
             }
-            if let Event::Port { handle, operation } = run.event {
-                let wait = unsafe { ThreadStorage::wait_address(thread) };
-                let event = match unsafe { task.port(context, wait, handle, operation, timing) } {
-                    Ok(None) => run.event,
-                    Ok(Some(delivery)) => {
-                        task.return_port(Ok(delivery));
-                        Event::Interrupted
-                    }
-                    Err(status) => {
-                        task.return_port(Err(status));
-                        Event::Interrupted
-                    }
-                };
-                return Ok(event);
-            }
-            if let Event::FutexWait {
-                handle,
-                offset,
-                expected,
-            } = run.event
-            {
-                let wait = unsafe { ThreadStorage::futex_address(thread) };
-                let event =
-                    match unsafe { task.futex_wait(context, wait, handle, offset, expected) } {
-                        Ok(()) => run.event,
-                        Err(status) => {
-                            task.registers.syscall_return(status, [0; 3]);
-                            Event::Interrupted
-                        }
-                    };
-                return Ok(event);
-            }
-            let Event::ThreadControl { handle, operation } = run.event else {
-                return Ok(run.event);
-            };
-            let (status, values) = match self.control(
-                context,
-                &task.domain.resources().objects,
-                thread,
-                handle,
-                operation,
-                timing,
-            ) {
-                Ok(Some(values)) => (StatusCode::OK, values),
-                Ok(None) => return Ok(run.event),
-                Err(status) => (status, [0; 3]),
-            };
-            task.registers.syscall_return(status, values);
-            Ok(Event::Interrupted)
+            Ok(run.event)
         })
         .map_err(Error::DispatchTimer)
         .and_then(|(event, consumed)| event.map(|event| (event, consumed)));
@@ -325,6 +316,9 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         task.budget.charge(consumed);
         task.turn = task.turn.saturating_sub(consumed);
         let exhausted = task.budget.available() == 0;
+        if exhausted {
+            task.pause_address_space_work();
+        }
         let mut dispatch = Dispatch {
             thread: task.incarnation,
             event,
@@ -340,6 +334,26 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
             continuation_charge: continuing_operation.then_some(TodTicks(consumed)),
         };
         match event {
+            Event::RetryContended => {
+                let retry_from = match MONOTONIC_CLOCK.elapsed_ticks(timing) {
+                    Ok(time) => time.0,
+                    Err(error) => {
+                        self.enqueue(unsafe { Pin::new_unchecked(UnsafeRef::from_raw(thread)) }, true);
+                        return Err(Error::Clock(error));
+                    }
+                };
+                task.retry_at.set(retry_from.saturating_add(SCHEDULER_POLL_INTERVAL.0));
+                if exhausted || task.turn == 0 {
+                    task.turn = QUANTUM.0;
+                }
+                let state = if exhausted {
+                    ThreadState::BudgetDeferred
+                } else {
+                    ThreadState::Runnable
+                };
+                task.publish_snapshot(context, state);
+                self.defer(unsafe { Pin::new_unchecked(UnsafeRef::from_raw(thread)) });
+            }
             Event::Port { .. } => {
                 task.queue.set(Queue::WaitingForPort);
                 if exhausted || task.turn == 0 {
@@ -421,4 +435,5 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         }
         Ok(Some(dispatch))
     }
+
 }

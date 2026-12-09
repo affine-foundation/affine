@@ -2,7 +2,7 @@
 // Copyright (C) 2026 assembler-0
 
 use crate::{
-    libk::paged_array::{GrowError, PagedArray},
+    libk::paged_array::{ArrayGrowth, GrowError, PagedArray},
     mm::pool::{Pool, PoolError},
     mm::{frames::FrameRun, lineage::CapabilitySlot},
     sync::KernelContext,
@@ -42,7 +42,7 @@ impl From<CSpaceError> for StatusCode {
     }
 }
 
-struct Slot<T> {
+pub(super) struct Slot<T> {
     generation: u32,
     value: Option<T>,
     reserved: bool,
@@ -94,6 +94,8 @@ pub struct CSpace<'a, 'ipl, T> {
     descriptor: Option<NonNull<()>>,
 }
 
+pub(super) type SlotGrowth<'a, 'ipl, T> = ArrayGrowth<'a, 'ipl, Slot<T>>;
+
 impl<'a, 'ipl, T> CSpace<'a, 'ipl, T> {
     pub fn new(
         context: &mut KernelContext<'_>,
@@ -128,6 +130,53 @@ impl<'a, 'ipl, T> CSpace<'a, 'ipl, T> {
 
     pub fn grow(&mut self, context: &mut KernelContext<'_>, count: u32) -> Result<(), CSpaceError> {
         Ok(self.slots.grow(context, count)?)
+    }
+
+    pub(super) fn grow_one_page(
+        &mut self,
+        context: &mut KernelContext<'_>,
+        target: u32,
+    ) -> Result<bool, StatusCode> {
+        self.slots.grow_one_page(context, target)
+            .map_err(|error| CSpaceError::from(error).into())
+    }
+
+    pub(super) fn reserve_growth(
+        &self,
+        count: u32,
+    ) -> Result<Option<SlotGrowth<'a, 'ipl, T>>, CSpaceError> {
+        Ok(self.slots.reserve_growth(count)?)
+    }
+
+    pub(super) fn reserve_growth_page(
+        &self,
+        context: &mut KernelContext<'_>,
+        growth: &mut SlotGrowth<'a, 'ipl, T>,
+    ) -> Result<bool, CSpaceError> {
+        Ok(self.slots.reserve_growth_page(context, growth)?)
+    }
+
+    pub(super) fn publish_growth(
+        &mut self,
+        growth: &mut SlotGrowth<'a, 'ipl, T>,
+    ) -> Result<bool, CSpaceError> {
+        let len = self.slots.len();
+        if len > growth.target() {
+            return Err(CSpaceError::InvalidCount);
+        }
+        if len != growth.base() {
+            return Ok(false);
+        }
+        self.slots.publish_growth(growth);
+        Ok(true)
+    }
+
+    pub(super) fn growth_base(&self, target: u32) -> Result<u32, CSpaceError> {
+        let len = self.slots.len();
+        if len > target {
+            return Err(CSpaceError::InvalidCount);
+        }
+        Ok(len)
     }
 
     pub fn insert(&mut self, index: u32, value: T) -> Result<Handle, (CSpaceError, T)> {

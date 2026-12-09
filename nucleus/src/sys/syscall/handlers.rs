@@ -75,6 +75,34 @@ pub(super) fn css_device_info(
     Ok(objects.css_device_info(call.handle)?.words())
 }
 
+pub(super) fn css_scan(
+    objects: &mut ObjectAccess<'_, '_, '_>,
+    _: &mut KernelContext<'_>,
+    call: Call,
+) -> Reply {
+    let [cursor, 0, 0, 0] = call.args else {
+        return Err(StatusCode::INVALID_ARGUMENT);
+    };
+    let cursor = u32::try_from(cursor).map_err(|_| StatusCode::INVALID_ARGUMENT)?;
+    objects.require_device_inventory(call.handle, Rights::QUERY)?;
+    Ok(crate::hal::zarch::css::scan(cursor)?.words())
+}
+
+pub(super) fn css_acquire(
+    objects: &mut ObjectAccess<'_, '_, '_>,
+    context: &mut KernelContext<'_>,
+    call: Call,
+) -> Reply {
+    let [pool, slot, id, expected] = call.args;
+    let slot = u32::try_from(slot).map_err(|_| StatusCode::INVALID_ARGUMENT)?;
+    let id = u32::try_from(id).map_err(|_| StatusCode::INVALID_ARGUMENT)?;
+    let expected = u16::try_from(expected).map_err(|_| StatusCode::INVALID_ARGUMENT)?;
+    let handle = objects.acquire_css_device(
+        context, call.handle, Handle::from_raw(pool), slot, id, expected,
+    )?;
+    Ok([handle.raw(), 0, 0])
+}
+
 pub(super) fn pool_split(
     objects: &mut ObjectAccess<'_, '_, '_>,
     context: &mut KernelContext<'_>,
@@ -167,9 +195,9 @@ pub(super) fn send_reply(
     objects: &mut ObjectAccess<'_, '_, '_>,
     context: &mut KernelContext<'_>,
     call: Call,
-) -> Reply {
+) -> ObjectReply {
     let [a, b, c, 0] = call.args else {
-        return Err(StatusCode::INVALID_ARGUMENT);
+        return Err(StatusCode::INVALID_ARGUMENT.into());
     };
     objects.send_reply(context, call.handle, [a, b, c])?;
     Ok([0; 3])
@@ -179,7 +207,7 @@ pub(super) fn space_map(
     objects: &mut ObjectAccess<'_, '_, '_>,
     context: &mut KernelContext<'_>,
     call: Call,
-) -> Reply {
+) -> ObjectReply {
     let [address, region, offset, rights] = call.args;
     objects.space_map(
         context,
@@ -196,7 +224,7 @@ pub(super) fn space_replace(
     objects: &mut ObjectAccess<'_, '_, '_>,
     context: &mut KernelContext<'_>,
     call: Call,
-) -> Reply {
+) -> ObjectReply {
     let [address, region, expected, rights] = call.args;
     objects.space_replace(
         context,
@@ -241,13 +269,38 @@ pub(super) fn scheduled_unmap(call: Call) -> Result<Event, StatusCode> {
     })
 }
 
+pub(super) fn scheduled_space_edit(call: Call) -> Result<SpaceEdit, StatusCode> {
+    match (call.selector, call.args) {
+        (SPACE_PROTECT, [address, region, rights, 0]) => {
+            let rights = decode_rights(rights)?;
+            crate::sys::objects::mapping_permissions(rights)?;
+            Ok(SpaceEdit::Protect {
+                address: VirtAddr::new(address),
+                region: Handle::from_raw(region),
+                rights,
+            })
+        }
+        (SPACE_REPLACE, [address, region, expected, rights]) => {
+            let rights = decode_rights(rights)?;
+            crate::sys::objects::mapping_permissions(rights)?;
+            Ok(SpaceEdit::Replace {
+                address: VirtAddr::new(address),
+                region: Handle::from_raw(region),
+                expected,
+                rights,
+            })
+        }
+        _ => Err(StatusCode::INVALID_ARGUMENT),
+    }
+}
+
 pub(super) fn space_query(
     objects: &mut ObjectAccess<'_, '_, '_>,
     context: &mut KernelContext<'_>,
     call: Call,
-) -> Reply {
+) -> ObjectReply {
     let [address, 0, 0, 0] = call.args else {
-        return Err(StatusCode::INVALID_ARGUMENT);
+        return Err(StatusCode::INVALID_ARGUMENT.into());
     };
     let mapping = objects.space_query(context, call.handle, VirtAddr::new(address))?;
     let mut rights = Rights::READ;
@@ -264,9 +317,9 @@ pub(super) fn space_protect(
     objects: &mut ObjectAccess<'_, '_, '_>,
     context: &mut KernelContext<'_>,
     call: Call,
-) -> Reply {
+) -> ObjectReply {
     let [address, region, rights, 0] = call.args else {
-        return Err(StatusCode::INVALID_ARGUMENT);
+        return Err(StatusCode::INVALID_ARGUMENT.into());
     };
     objects.space_protect(
         context,
@@ -466,13 +519,16 @@ pub(super) fn cspace_grow(
     objects: &mut ObjectAccess<'_, '_, '_>,
     context: &mut KernelContext<'_>,
     call: Call,
-) -> Reply {
+) -> ObjectReply {
+    objects.grow_cspace(context, call.handle, cspace_growth_count(call)?)?;
+    Ok([0; 3])
+}
+
+pub(super) fn cspace_growth_count(call: Call) -> Result<u32, StatusCode> {
     let [count, 0, 0, 0] = call.args else {
         return Err(StatusCode::INVALID_ARGUMENT);
     };
-    let count = u32::try_from(count).map_err(|_| StatusCode::INVALID_ARGUMENT)?;
-    objects.grow_cspace(context, call.handle, count)?;
-    Ok([0; 3])
+    u32::try_from(count).map_err(|_| StatusCode::INVALID_ARGUMENT)
 }
 
 pub(super) fn cap_derive(
@@ -512,9 +568,9 @@ pub(super) fn cap_move(
     objects: &mut ObjectAccess<'_, '_, '_>,
     context: &mut KernelContext<'_>,
     call: Call,
-) -> Reply {
+) -> ObjectReply {
     let [from, to, index, 0] = call.args else {
-        return Err(StatusCode::INVALID_ARGUMENT);
+        return Err(StatusCode::INVALID_ARGUMENT.into());
     };
     let index = u32::try_from(index).map_err(|_| StatusCode::INVALID_ARGUMENT)?;
     let from = (from != 0).then(|| Handle::from_raw(from));

@@ -3,7 +3,7 @@
 
 use super::{
     budget::{BoundBudget, Budget, BudgetRef},
-    cspace::{CSpace, SlotReservation},
+    cspace::{CSpace, SlotGrowth, SlotReservation},
     device::{DeviceRef, Scope as DeviceScope},
     fault::Binding,
     port::{Port, PortRef, Reply},
@@ -20,7 +20,7 @@ use crate::{
     mm::{
         boot::PAGE_SIZE,
         dat::{
-            AddressSpace, Dat, Mapping, Permissions, Root, SpaceOwner, SpaceRef, SpaceRetirement,
+            AddressSpace, Dat, Mapping, Permissions, Root, SpaceOwner, SpaceQuiesce, SpaceRef, SpaceRetirement,
             SpaceRetirementStep, UserCopyError,
         },
         frames::{FRAME_RANK, FrameAllocator, FrameRun},
@@ -48,6 +48,10 @@ use core::{
     sync::atomic::{AtomicBool, AtomicPtr, Ordering},
 };
 mod access;
+
+#[cfg(feature = "ipl-tests")]
+#[path = "../../tests/ipl/cspace_contention.rs"]
+pub(crate) mod ipl_cspace;
 mod task;
 
 use intrusive_collections::{
@@ -70,13 +74,25 @@ pub struct ObjectAccess<'scope, 'a, 'ipl> {
     dat: &'a Dat,
 }
 
+pub(crate) enum SpaceEditError {
+    Contended,
+    Rejected(StatusCode),
+}
+
+pub(super) type CSpaceGrowth<'a, 'ipl> = SlotGrowth<'a, 'ipl, Capability<'a, 'ipl>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CSpaceCreation {
+    pub(crate) funding: Handle,
+    pub(crate) slot: u32,
+    pub(crate) rights: Rights,
+    pub(crate) size: CSpaceSize,
+}
+
 enum Object<'a, 'ipl> {
     Pool(Pool<'a, 'ipl>),
     Region(RegionRef<'a, 'ipl>),
-    Space {
-        space: SpaceOwner<'a, 'ipl>,
-        incarnation: u64,
-    },
+    Space(SpaceOwner<'a, 'ipl>),
     Budget(BudgetRef<'a, 'ipl>),
     Port {
         port: PortRef<'a, 'ipl>,
@@ -88,6 +104,7 @@ enum Object<'a, 'ipl> {
         device: DeviceRef<'a, 'ipl>,
         scope: DeviceScope,
     },
+    DeviceInventory(u64),
     Reply(Reply<'a, 'ipl>),
     Thread(ThreadRef<'a, 'ipl>),
     Task(TaskRef<'a, 'ipl>),
@@ -216,7 +233,7 @@ impl<'a, 'ipl> Capability<'a, 'ipl> {
         match self.object {
             Object::Pool(pool) => pool.close(context),
             Object::Region(region) => region.release(context, |_, _| {}),
-            Object::Space { space, .. } => pending.space = space.retire(),
+            Object::Space(space) => pending.space = space.retire(),
             Object::Budget(budget) => budget.release(context, |_, _| {}),
             Object::Port {
                 port,
@@ -234,6 +251,7 @@ impl<'a, 'ipl> Capability<'a, 'ipl> {
             }
             Object::Signal(signal) => signal.close(context),
             Object::Device { device, .. } => super::device::release(device, context),
+            Object::DeviceInventory(_) => {}
             Object::Reply(reply) => reply.abandon(context),
             Object::Thread(thread) => retire_thread(context, thread, pending),
             Object::Task(task) => SharedTask::close(task, context),
@@ -243,20 +261,18 @@ impl<'a, 'ipl> Capability<'a, 'ipl> {
         self.lineage.release(context);
     }
 
-    fn managed_cspace(&self) -> Result<SlotAccess<'_, 'a, 'ipl>, StatusCode> {
+    fn managed_cspace(&self) -> Result<&CSpaceRecord<'a, 'ipl>, StatusCode> {
         let Object::CSpace(cspace) = &self.object else {
             return Err(StatusCode::WRONG_TYPE);
         };
-        if !self.rights.contains(Rights::MANAGE) {
-            return Err(StatusCode::MISSING_RIGHT);
-        }
-        Ok(cspace.access())
+        self.require(Rights::MANAGE)?;
+        Ok(unsafe { cspace.0.as_ref() })
     }
 
     fn managed_space(
         &mut self,
     ) -> Result<(&mut SpaceOwner<'a, 'ipl>, &Lineage<'a, 'ipl>), StatusCode> {
-        let Object::Space { space, .. } = &mut self.object else {
+        let Object::Space(space) = &mut self.object else {
             return Err(StatusCode::WRONG_TYPE);
         };
         self.lineage.check_live()?;
@@ -660,8 +676,8 @@ struct CSpaceRecord<'a, 'ipl> {
     frame: Option<FrameRun<'a, 'ipl>>,
     busy: AtomicBool,
     slots: UnsafeCell<Option<CSpace<'a, 'ipl, Capability<'a, 'ipl>>>>,
-    // All Devices come from the IPL manifest. Retain each used Device
-    // through teardown even if the driver moves or closes its handle.
+    // Retain Devices with CSpace-owned I/O state through teardown even if
+    // the driver moves or closes its handle.
     // Access to this list is serialized by the CSpace gate.
     devices: RefCell<heapless::Vec<DeviceRef<'a, 'ipl>, { affine_uf::bootstrap::MAX_GRANTS }>>,
     incarnation: u64,
@@ -672,7 +688,7 @@ intrusive_adapter!(ClosingCSpace<'a, 'ipl> =
     Pin<UnsafeRef<CSpaceRecord<'a, 'ipl>>>: CSpaceRecord<'a, 'ipl> { link => LinkedListLink });
 
 /// The only owner of a descriptor while its CSpace handle is live.
-struct OwnedCSpace<'a, 'ipl>(NonNull<CSpaceRecord<'a, 'ipl>>);
+pub(super) struct OwnedCSpace<'a, 'ipl>(NonNull<CSpaceRecord<'a, 'ipl>>);
 
 // The administrative owner is transferred by value. Revokers pin the
 // descriptor through the allocator index and serialize slot access.
@@ -681,6 +697,14 @@ unsafe impl Send for OwnedCSpace<'_, '_> {}
 unsafe impl Sync for OwnedCSpace<'_, '_> {}
 
 impl<'a, 'ipl> OwnedCSpace<'a, 'ipl> {
+    pub(super) fn grow_initial(
+        &mut self,
+        context: &mut KernelContext<'_>,
+        target: u32,
+    ) -> Result<bool, StatusCode> {
+        self.access().grow_one_page(context, target)
+    }
+
     fn new(
         context: &mut KernelContext<'_>,
         pool: &Pool<'a, 'ipl>,
@@ -845,12 +869,19 @@ pub(super) struct ObjectRetirement<'a, 'ipl> {
 unsafe impl Send for ObjectRetirement<'_, '_> {}
 
 pub(super) enum RetirementProgress {
+    Contended,
     Pending,
     Invalidated,
     Complete,
 }
 
 impl<'a, 'ipl> ObjectRetirement<'a, 'ipl> {
+    pub(super) fn discard_cspace(cspace: OwnedCSpace<'a, 'ipl>) -> Self {
+        let mut work = Self::new();
+        work.cspaces.push_front(cspace.into_closing());
+        work
+    }
+
     pub(super) fn new() -> Self {
         Self {
             cspaces: LinkedList::new(ClosingCSpace::new()),
@@ -864,13 +895,24 @@ impl<'a, 'ipl> ObjectRetirement<'a, 'ipl> {
         self.space = space.retire();
     }
 
+    pub(super) fn from_space(space: SpaceRef<'a, 'ipl>) -> Option<Self> {
+        let mut work = Self::new();
+        work.retire_space(space);
+        (!work.is_empty()).then_some(work)
+    }
+
     fn is_empty(&self) -> bool {
         self.cspaces.is_empty() && self.space.is_none() && self.port.is_none()
     }
 
     pub(super) fn step(&mut self, context: &mut KernelContext<'_>) -> RetirementProgress {
+        self.step_with(context, false)
+    }
+
+    fn step_with(&mut self, context: &mut KernelContext<'_>, synchronous: bool) -> RetirementProgress {
         if let Some(space) = &mut self.space {
-            match space.step(context) {
+            match space.step(context, synchronous) {
+                SpaceRetirementStep::Waiting => return RetirementProgress::Contended,
                 SpaceRetirementStep::Invalidated => return RetirementProgress::Invalidated,
                 SpaceRetirementStep::Draining => {}
                 SpaceRetirementStep::Complete => self.space.take().unwrap().finish(context),
@@ -885,7 +927,11 @@ impl<'a, 'ipl> ObjectRetirement<'a, 'ipl> {
             // This owner keeps the descriptor stable between steps. Indexed
             // revokers can still take individual slots through the gate.
             let record = unsafe { UnsafeRef::into_raw(Pin::into_inner_unchecked(node)) };
-            let mut slots = unsafe { &*record }.access();
+            let Some(mut slots) = (unsafe { &*record }).try_access() else {
+                self.cspaces
+                    .push_front(unsafe { Pin::new_unchecked(UnsafeRef::from_raw(record)) });
+                return RetirementProgress::Contended;
+            };
             let device = slots.0.devices.borrow_mut().pop();
             if let Some(device) = device {
                 super::device::close_cspace(&device, context, slots.incarnation());
@@ -924,7 +970,7 @@ impl<'a, 'ipl> ObjectRetirement<'a, 'ipl> {
     }
 
     pub(super) fn drain(mut self, context: &mut KernelContext<'_>) {
-        while !matches!(self.step(context), RetirementProgress::Complete) {}
+        while !matches!(self.step_with(context, true), RetirementProgress::Complete) {}
     }
 }
 
@@ -993,6 +1039,14 @@ impl<'a, 'ipl> ObjectSpace<'a, 'ipl> {
         }
     }
 
+    pub(super) fn try_access(&self) -> Option<ObjectAccess<'_, 'a, 'ipl>> {
+        let record = unsafe { self.table.0.as_ref() };
+        Some(ObjectAccess {
+            slots: record.try_access()?,
+            dat: self.dat,
+        })
+    }
+
     pub fn destroy(self, context: &mut KernelContext<'_>) {
         let mut pending = ObjectRetirement::new();
         self.retire(&mut pending);
@@ -1004,7 +1058,7 @@ impl<'a, 'ipl> ObjectSpace<'a, 'ipl> {
     }
 }
 
-fn mapping_permissions(rights: Rights) -> Result<Permissions, StatusCode> {
+pub(crate) fn mapping_permissions(rights: Rights) -> Result<Permissions, StatusCode> {
     match rights {
         Rights::READ => Ok(Permissions::ReadOnly),
         rights if rights == Rights::READ | Rights::WRITE => Ok(Permissions::ReadWrite),

@@ -32,9 +32,10 @@ use affine_uf::{
     status::StatusCode,
     syscall::{
         BUDGET_CONFIG, CAP_DROP, CAP_DUP, CAP_MOVE, CSPACE_GROW, MACHINE_INFO,
-        MACHINE_INFO_RETIREMENT_LIMITS, OBJ_CLOSE,
+        MACHINE_INFO_DAT_LIMITS, MACHINE_INFO_RETIREMENT_LIMITS, OBJ_CLOSE,
         OBJ_CREATE, OBJ_INFO, POOL_MERGE, POOL_SPLIT, POOL_USAGE, REGION_INFO, REGION_LOAD,
         REGION_MERGE, REGION_SPLIT, REGION_ZERO, SPACE_MAP, SPACE_PROTECT, SPACE_QUERY,
+        SPACE_REPLACE,
         SPACE_UNMAP, THREAD_SET_FAULT, TIME_NOW,
     },
 };
@@ -157,6 +158,19 @@ pub fn run(
             })
             .unwrap(),
         [u64::from(StatusCode::OK.raw()), 16, 0, 0],
+    );
+    assert_eq!(
+        space
+            .with_primary(context, || {
+                call(MACHINE_INFO, 0, [MACHINE_INFO_DAT_LIMITS, 0, 0, 0], false)
+            })
+            .unwrap(),
+        [
+            u64::from(StatusCode::OK.raw()),
+            crate::mm::dat::LIVE_EDIT_PURGE_PASS_LIMIT as u64,
+            0,
+            0,
+        ],
     );
     let root_checks =
         ExecutionFlags::ROOT_LAYOUT_VALIDATED | ExecutionFlags::ROOT_BACKING_INITIALIZED;
@@ -1307,6 +1321,20 @@ fn region_calls<'a, 'ipl>(
     );
     assert_eq!(
         invoke(SPACE_PROTECT, space, [address, lower.raw(), rx, 0]),
+        [0; 4]
+    );
+    assert_eq!(invoke(REGION_LOAD, upper, load), [0; 4]);
+    let upper_incarnation = invoke(OBJ_INFO, upper, [0; 4])[3];
+    assert_eq!(
+        invoke(SPACE_REPLACE, space, [address, upper.raw(), u64::MAX, rx]),
+        reply(StatusCode::VALUE_CHANGED)
+    );
+    assert_eq!(
+        invoke(SPACE_REPLACE, space, [address, upper.raw(), original[3], rx]),
+        [0; 4]
+    );
+    assert_eq!(
+        invoke(SPACE_REPLACE, space, [address, lower.raw(), upper_incarnation, rx]),
         [0; 4]
     );
     // Replace the mapping's authority with an independently derived grant.

@@ -1,28 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod fault;
 mod image;
 mod inventory;
 mod process;
 mod slots;
 mod storage;
 
-use affine_uf::{
-    bootstrap::Manifest,
-    machine::MachineInfo,
-    object::{Handle, ObjectType, Rights},
-    status::StatusCode,
-    syscall::{
-        CAP_DUP, CAP_MOVE, DEVICE_FENCE, DEVICE_RESET, MACHINE_INFO, OBJ_CLOSE, OBJ_CREATE,
-        POOL_MERGE, POOL_SPLIT, POOL_USAGE, PORT_MESSAGE, PORT_RECV, PORT_REPLY, REPLY_DETACH,
-        REPLY_SEND,
-    },
-    thread::ThreadExit,
-};
 use affine_demo::{
     control::{self, NULL, now},
     evidence,
 };
 use affine_uf::syscall;
+use affine_uf::{
+    bootstrap::Manifest,
+    fault::{LEAVE_STOPPED, REPLY_TOKEN_BIT},
+    machine::MachineInfo,
+    object::{Handle, ObjectType, Rights},
+    status::StatusCode,
+    syscall::{
+        CAP_DUP, CAP_MOVE, DEVICE_FENCE, DEVICE_RESET, FAULT_REPLY, MACHINE_INFO, OBJ_CLOSE, OBJ_CREATE,
+        POOL_MERGE, POOL_SPLIT, POOL_USAGE, PORT_MESSAGE, PORT_RECV, PORT_REPLY, REPLY_DETACH,
+        REPLY_SEND,
+    },
+    thread::ThreadExit,
+};
+use fault::ApplicationFault;
 use image::Image;
 use inventory::Inventory;
 use process::Process;
@@ -43,7 +46,7 @@ pub fn run(pool: Handle, manifest: &Manifest<'_>) -> Result<(), StatusCode> {
     }
 
     let mut slots = Slots::new(manifest.header);
-    let inventory = Inventory::discover(manifest)?;
+    let inventory = Inventory::discover(manifest, pool, &mut slots)?;
     let terminal = inventory.console;
     let funding = handle(
         POOL_SPLIT,
@@ -85,6 +88,7 @@ pub fn run(pool: Handle, manifest: &Manifest<'_>) -> Result<(), StatusCode> {
     let idle_charge = pool_usage()?;
     let mut generation = 1;
     let mut previous = control::FIRST_START;
+    let mut previous_fault = None;
     let mut failures = 0;
     loop {
         let service = Service::start(
@@ -96,6 +100,7 @@ pub fn run(pool: Handle, manifest: &Manifest<'_>) -> Result<(), StatusCode> {
             manifest.header.cpu,
             generation,
             previous,
+            previous_fault,
         )?;
         let outcome = service.monitor(&inventory, &mut storage, &mut slots);
         let recovery = service.recover(terminal, &mut slots, outcome);
@@ -103,12 +108,21 @@ pub fn run(pool: Handle, manifest: &Manifest<'_>) -> Result<(), StatusCode> {
         if pool_usage()? != idle_charge {
             return Err(StatusCode::INTERNAL_FAILURE);
         }
+        previous_fault = None;
         match outcome {
             Outcome::Exit(ThreadExit::Exited(0)) => break,
             Outcome::Restart => previous = control::IDLE_RESTART,
             #[cfg(feature = "recovery-test")]
             Outcome::Probe(_) => {
                 previous = timing.ok_or(StatusCode::INTERNAL_FAILURE)?.encode();
+            }
+            Outcome::Fault(fault) => {
+                failures += 1;
+                if failures >= MAX_SERVICE_FAILURES {
+                    return Err(StatusCode::FAULT);
+                }
+                previous_fault = Some(fault);
+                previous = control::FAILED_SERVICE;
             }
             Outcome::Exit(exit) => {
                 failures += 1;
@@ -131,12 +145,15 @@ pub fn run(pool: Handle, manifest: &Manifest<'_>) -> Result<(), StatusCode> {
         return Err(StatusCode::INTERNAL_FAILURE);
     }
     syscall::call(POOL_MERGE, pool, [funding.raw(), 0, 0, 0])?;
-    close(funding, &mut slots)
+    close(funding, &mut slots)?;
+    close(inventory.console, &mut slots)?;
+    close(inventory.disk, &mut slots)
 }
 
 #[derive(Clone, Copy)]
 enum Outcome {
     Exit(ThreadExit),
+    Fault(ApplicationFault),
     Restart,
     #[cfg(feature = "recovery-test")]
     Probe(u64),
@@ -147,6 +164,7 @@ struct Service {
     control: Handle,
     generation: u64,
     previous: u64,
+    previous_fault: Option<ApplicationFault>,
 }
 
 impl Service {
@@ -159,6 +177,7 @@ impl Service {
         cpu: u16,
         generation: u64,
         previous: u64,
+        previous_fault: Option<ApplicationFault>,
     ) -> Result<Self, StatusCode> {
         let control = create(
             pool,
@@ -167,7 +186,7 @@ impl Service {
             Rights::READ | Rights::WRITE | Rights::DUP,
             2,
         )?;
-        let process = Process::start(pool, image, slots, cpu, |cspace, slots| {
+        let process = Process::start(pool, image, slots, cpu, Some(control), |cspace, slots| {
             let completion = create(pool, slots, ObjectType::Port, Rights::READ, 0)?;
             let receive = move_to(completion, slots, cspace, 0)?;
             let device = grant(
@@ -186,12 +205,13 @@ impl Service {
             control,
             generation,
             previous,
+            previous_fault,
         })
     }
 
     fn monitor(
         &self,
-        inventory: &Inventory<'_>,
+        inventory: &Inventory,
         storage: &mut Storage<'_>,
         slots: &mut Slots,
     ) -> Result<Outcome, StatusCode> {
@@ -214,6 +234,12 @@ impl Service {
                     }
                     return Ok(Outcome::Probe(submitted));
                 }
+                Ok(fault) if fault[3] & REPLY_TOKEN_BIT != 0 && fault[3] != PORT_MESSAGE => {
+                    let record = ApplicationFault::capture(self.process.thread(), fault);
+                    // Consume the reply before teardown so it releases its Port reference.
+                    syscall::call(FAULT_REPLY, Handle::from_raw(fault[3]), [LEAVE_STOPPED, 0, 0, 0])?;
+                    return record.map(Outcome::Fault);
+                }
                 Ok([operation, value, 0, reply]) if reply != 0 && reply & PORT_MESSAGE == 0 => {
                     self.answer(
                         inventory,
@@ -233,7 +259,7 @@ impl Service {
 
     fn answer(
         &self,
-        inventory: &Inventory<'_>,
+        inventory: &Inventory,
         storage: &mut Storage<'_>,
         slots: &mut Slots,
         operation: u64,
@@ -249,6 +275,11 @@ impl Service {
             [value, 0, 0]
         } else if operation == evidence::CONSOLE {
             [self.generation, self.previous, 0]
+        } else if operation == evidence::CONSOLE_FAULT {
+            match self.previous_fault {
+                Some(fault) => fault.words(value)?,
+                None => [0; 3],
+            }
         } else if operation == evidence::DEVICES {
             inventory.summary()
         } else if operation == evidence::DEVICE {

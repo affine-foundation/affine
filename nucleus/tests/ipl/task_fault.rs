@@ -3,9 +3,13 @@
 
 use super::{CloseQueue, CloseStep, ObjectSpace, SharedTask, Task, TaskState};
 use crate::{
-    hal::zarch::cpu::{clock::TimingFacilities, program_fault::ProgramFault},
+    hal::zarch::cpu::{
+        clock::{TimingFacilities, TodTicks, timer::DispatchTimer},
+        program_fault::ProgramFault,
+    },
+    ipl_tests::budget_timing::{PeerUse, with_peer_edit},
     mm::{
-        dat::{Dat, Permissions, Root},
+        dat::{Dat, DatError, Permissions, Root},
         frames::FrameAllocator,
         lineage::Lineage,
         region::Region,
@@ -13,7 +17,8 @@ use crate::{
     sync::KernelContext,
     sys::{
         fault::Notice,
-        port::{Deadline, Delivery, Port, Request, Wait},
+        port::{Admission, Deadline, Delivery, Port, Request, Wait},
+        syscall::CallError,
     },
 };
 use affine_uf::{
@@ -21,10 +26,8 @@ use affine_uf::{
     fault::{self, Actions, Class, Flags},
     status::StatusCode,
 };
-use core::num::NonZeroU64;
 
-/// Close wins after the pager reads the fault and before it publishes a
-/// mapping. Keep the wait linked until after the attempted commit.
+/// Close wins while a pager reply is waiting to retry a Space edit.
 #[inline(never)]
 pub(crate) fn run(
     context: &mut KernelContext<'_>,
@@ -34,13 +37,16 @@ pub(crate) fn run(
 ) -> Region {
     let baseline = frames.root_usage(context);
     let pool = frames.root_pool();
-    let mut space = dat.new_space_owner(&pool, context, Root::RegionFirst).unwrap();
-    let asce = NonZeroU64::new(space.asce_bits()).unwrap();
+    let mut space = dat
+        .new_space_owner(&pool, context, Root::RegionFirst)
+        .unwrap();
     dat.initialize_region_page(&mut region, &[]).unwrap();
     let region = region.share(context, &pool).unwrap();
     let (objects, _) = ObjectSpace::bootstrap(context, frames.root_pool(), dat, 1, 1).unwrap();
     let mut task = SharedTask::allocate(context, &pool).unwrap();
-    task.get_mut().unwrap().install(Task::new(space.reference().try_clone().unwrap(), objects));
+    task.get_mut()
+        .unwrap()
+        .install(Task::new(space.reference().try_clone().unwrap(), objects));
 
     let page = VirtAddr::new(1 << 53);
     let fault = ProgramFault {
@@ -51,8 +57,12 @@ pub(crate) fn run(
         instruction: 0x0010_0000,
         page: page.get(),
         syndrome: 0x39,
-        primary_translation: Some(asce),
+        space_incarnation: Some(space.incarnation()),
     };
+    let retained = VirtAddr::new(fault.instruction);
+    space
+        .map_region(context, retained, &region, Permissions::ReadOnly)
+        .unwrap();
     let port = Port::new(1, true, 0);
     let mut caller = Wait::new(None);
     let mut receiver = Wait::new(None);
@@ -61,23 +71,91 @@ pub(crate) fn run(
         notice: Notice::new(fault, 1, 1, Actions::RETRY),
         task_phase: Some(&task.get().phase),
     };
-    assert!(unsafe {
-        port.submit(context, &raw mut caller, request, Deadline::Infinite, &timing)
-    }.unwrap());
-    let Some(Delivery::Fault { token, .. }) = (unsafe {
-        port.receive(context, &raw mut receiver, Deadline::Infinite, &timing)
-    }).unwrap() else {
+    assert!(
+        unsafe {
+            port.submit(
+                context,
+                &raw mut caller,
+                request,
+                Deadline::Infinite,
+                &timing,
+                Admission::Synchronous,
+            )
+        }
+        .unwrap()
+    );
+    let cpu = context.cpu();
+    let (expired, _) = DispatchTimer::measure(cpu, TodTicks(1), |timer| {
+        while !timer.expired() {
+            core::hint::spin_loop();
+        }
+        unsafe {
+            port.receive(
+                context,
+                &raw mut receiver,
+                Deadline::Infinite,
+                &timing,
+                Admission::Scheduled,
+            )
+        }
+    })
+    .unwrap();
+    assert!(matches!(expired, Err(CallError::SliceExpired)));
+    let allowance = TodTicks::from_ns_ceil(1_000_000_000).unwrap();
+    let (retry, _) = DispatchTimer::measure(cpu, allowance, |_| unsafe {
+        port.receive(
+            context,
+            &raw mut receiver,
+            Deadline::Infinite,
+            &timing,
+            Admission::Scheduled,
+        )
+    })
+    .unwrap();
+    let Some(Delivery::Fault { token, .. }) = retry.unwrap() else {
         panic!("MISSING DELIVERED FAULT");
     };
     let notice = port.inspect_fault(context, token).unwrap();
+    let observed = space.reference().try_clone().unwrap();
+    let usage = frames.root_usage(context);
+    with_peer_edit(
+        context,
+        &observed,
+        &[],
+        retained,
+        PeerUse::TemporaryCopy,
+        |context, gate| {
+            assert!(matches!(
+                space.query(context, page),
+                Err(DatError::EditContended)
+            ));
+            assert_eq!(
+                space.map_fault_page(
+                    context,
+                    page,
+                    &region,
+                    region.get().physical(),
+                    &Lineage::new(),
+                    Permissions::ReadOnly,
+                    |_, _| -> Result<_, CallError> { panic!("CONTENDED EDIT REACHED PUBLICATION") },
+                ),
+                Err(CallError::Contended),
+            );
+            assert_eq!(port.inspect_fault(context, token), Ok(notice));
+            assert_eq!(frames.root_usage(context), usage);
+            gate.unwrap().release(context);
+        },
+    );
+    observed.close(context);
+    assert!(space.translate(context, page).is_none());
     SharedTask::close(task.try_clone().unwrap(), context);
     assert_eq!(task.get().phase(), TaskState::Closing);
-    assert_eq!(port.inspect_fault(context, token), Err(StatusCode::FAULT_CLOSED));
+    let closed = Err(CallError::Rejected(StatusCode::FAULT_CLOSED));
+    assert_eq!(port.inspect_fault(context, token), closed);
     assert_eq!(
         port.resolve_fault(context, frames, token, fault::RETRY, [0; 3]),
-        Err(StatusCode::FAULT_CLOSED)
+        Err(CallError::Rejected(StatusCode::FAULT_CLOSED))
     );
-    let usage = frames.root_usage(context);
     assert_eq!(
         space.map_fault_page(
             context,
@@ -88,7 +166,7 @@ pub(crate) fn run(
             Permissions::ReadOnly,
             |held, leaf| port.resolve_mapped_fault(held, token, notice, leaf, || Ok(())),
         ),
-        Err(StatusCode::FAULT_CLOSED)
+        Err(CallError::Rejected(StatusCode::FAULT_CLOSED))
     );
     assert!(space.translate(context, page).is_none());
     assert_eq!(frames.root_usage(context), usage);

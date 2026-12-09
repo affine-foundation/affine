@@ -38,6 +38,19 @@ test xtask assembles the disposable Hercules CKD volume from those stages, the
 nucleus, and modules. Affine owns its Hercules profile and constructs any
 signed root envelope. Guest linking uses Rust's bundled assembler and linker.
 
+For local SDK or IPL development, place the three checkouts side by side
+and add a ``.cargo/config.toml`` in their common parent directory::
+
+   [patch."https://github.com/affine-foundation/affine-uf"]
+   affine-uf = { path = "affine-uf" }
+
+   [patch."https://github.com/affine-foundation/affine-ipl"]
+   affine-ipl = { path = "affine-ipl" }
+
+Cargo applies the overrides to the nucleus, userspace, xtask and the Rust IPL
+stages built by xtask. Cargo records local resolution in the lockfiles during
+those builds. Release lockfiles use the published Git sources.
+
 The nucleus and native userspace target is ``s390x-unknown-none-softfloat``.
 Kernel code never touches floating-point or vector registers.
 

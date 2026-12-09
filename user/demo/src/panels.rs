@@ -9,11 +9,11 @@ use crate::{
     protocol::{Color, Screen},
     terminal::Terminal,
 };
-use affine_uf::{object::Handle, status::StatusCode};
 use affine_demo::{
     control,
     evidence::{self, Samples},
 };
+use affine_uf::{fault::Flags, object::Handle, status::StatusCode};
 
 const DEVICES_PER_PAGE: u64 = 8;
 
@@ -32,6 +32,48 @@ impl Devices {
             console: u16::try_from(console).map_err(|_| StatusCode::INTERNAL_FAILURE)?,
             disk: u16::try_from(disk).map_err(|_| StatusCode::INTERNAL_FAILURE)?,
         })
+    }
+}
+
+struct FaultSummary {
+    instruction: Option<u64>,
+    saved_instruction: u64,
+    stack: u64,
+    code: u16,
+}
+
+impl FaultSummary {
+    fn get(supervisor: Handle) -> Result<Option<Self>, StatusCode> {
+        let [header, _, generation] = evidence::request(supervisor, evidence::CONSOLE_FAULT, 0)?;
+        if generation == 0 {
+            return Ok(None);
+        }
+        let [instruction, _, syndrome] = evidence::request(supervisor, evidence::CONSOLE_FAULT, 1)?;
+        let [saved_instruction, stack, _] =
+            evidence::request(supervisor, evidence::CONSOLE_FAULT, 2)?;
+        let flags = Flags::from_bits_truncate((header >> 8) as u8);
+        Ok(Some(Self {
+            instruction: flags.contains(Flags::INSTRUCTION_VALID).then_some(instruction),
+            saved_instruction,
+            stack,
+            code: syndrome as u16,
+        }))
+    }
+
+    fn draw(&self, screen: &mut Screen) -> Result<(), StatusCode> {
+        screen.format(12, 53, Color::White, format_args!("FAULT CODE  {:04X}", self.code))?;
+        if let Some(instruction) = self.instruction {
+            screen.format(13, 53, Color::White, format_args!("INSTR {:016X}", instruction))?;
+        } else {
+            screen.line(13, 53, b"INSTR UNAVAILABLE", Color::White)?;
+        }
+        screen.format(
+            14,
+            53,
+            Color::White,
+            format_args!("PSW IP {:016X}", self.saved_instruction),
+        )?;
+        screen.format(15, 53, Color::White, format_args!("SP {:016X}", self.stack))
     }
 }
 
@@ -82,11 +124,17 @@ pub struct View {
     first_device: u64,
     generation: u64,
     previous: u64,
+    previous_fault: Option<FaultSummary>,
 }
 
 impl View {
     pub fn open(supervisor: Handle) -> Result<Self, StatusCode> {
         let [generation, previous, _] = evidence::request(supervisor, evidence::CONSOLE, 0)?;
+        let previous_fault = if previous == control::FAILED_SERVICE {
+            FaultSummary::get(supervisor)?
+        } else {
+            None
+        };
         Ok(Self {
             page: if generation == 1 {
                 Page::Home
@@ -100,6 +148,7 @@ impl View {
             first_device: 0,
             generation,
             previous,
+            previous_fault,
         })
     }
 
@@ -191,7 +240,12 @@ impl View {
         let recovery = match self.previous {
             control::FIRST_START => b"RECOVERY  READY".as_slice(),
             control::IDLE_RESTART => b"RECOVERY  IDLE RESTART".as_slice(),
-            control::FAILED_SERVICE => b"RECOVERY  SERVICE REPLACED".as_slice(),
+            control::FAILED_SERVICE => {
+                if let Some(fault) = &self.previous_fault {
+                    fault.draw(screen)?;
+                }
+                b"RECOVERY  SERVICE REPLACED".as_slice()
+            }
             report => {
                 let timing = control::RecoveryTiming::decode(report);
                 screen.number(

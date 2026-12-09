@@ -177,7 +177,7 @@ impl<'a> Storage<'a> {
             return Err(StatusCode::INTERNAL_FAILURE);
         }
         let requests = self.requests;
-        let process = Process::start(self.pool, self.image, slots, self.cpu, |cspace, slots| {
+        let process = Process::start(self.pool, self.image, slots, self.cpu, None, |cspace, slots| {
             let completion = create(self.pool, slots, ObjectType::Port, Rights::READ, 0)?;
             let completion = super::move_to(completion, slots, cspace, 1)?;
             Ok([

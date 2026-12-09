@@ -271,7 +271,11 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                         request_revocation(context, slot);
                         return Err(StatusCode::NOT_QUIESCENT);
                     }
-                    return self.stop_listening(context, device, slot);
+                    self.stop_listening(context, device, slot)?;
+                    if hardware.runtime.with(context, |state, _| state.dma.is_none()) {
+                        objects.untrack_device(context, device);
+                    }
+                    return Ok([0; 3]);
                 }
                 let (signal, dma, result) = hardware.runtime.with(context, |state, held| {
                     if extent.is_some()
@@ -313,6 +317,7 @@ impl<'a, 'ipl> Engine<'a, 'ipl> {
                 if let Some(signal) = signal {
                     signal.signal.close(context);
                 }
+                objects.untrack_device(context, device);
                 Ok([0; 3])
             }
         }

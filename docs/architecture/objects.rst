@@ -74,6 +74,13 @@ generations and retired slots retain their state. A count below the current
 count is ``invalid_argument``, the current count is an idempotent success,
 and a count above the maximum is ``limit_exceeded``. If the Pool cannot fund
 growth, the kernel returns ``out_of_pool`` and publishes no new slots.
+Scheduled growth prepares the new subtrees in batches. The reservation
+charges their final pages to the CSpace Pool. Publication checks the
+authority and base slot count again, then installs the suffix and updates
+the count under the CSpace gate. Scheduled creation fills a private
+CSpace in batches and rechecks the funding handle and destination at
+publication. Reservations in progress compete for available Pool capacity.
+A failed or cancelled allocation releases its pages in batches.
 
 Rights
 ------
@@ -182,6 +189,12 @@ charges and descendants drain. Merge and teardown share the single transfer
 of quota, so a retry or racing close cannot return it twice. ``pool_usage`` on
 a Pool with ``QUERY`` reports its total, charged and delegated bytes from a
 consistent snapshot.
+
+After the last handle closes, the nucleus detaches threshold sources and
+returns unreachable Pool descriptors in batches of up to 16 steps. One
+step detaches one source or returns one descriptor and its quota. The
+scheduler continues a longer chain between dispatches. A pending
+descriptor retains its charge and pins its parent until that step finishes.
 
 Generic operations
 ------------------

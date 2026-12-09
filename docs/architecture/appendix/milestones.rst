@@ -1,215 +1,186 @@
 Milestones
 ==========
 
-The numbered milestones define the delivery scope. The migration sequence
-below orders the remaining work against the current implementation. Each
-milestone ends with tests that cite rule identifiers.
+Affine is the kernel for operating systems that implement its root entry and
+syscall ABI. The normal release package has booted a separately built signed
+s390x root ELF. System Hercules is the primary acceptance target. Current
+IPL and userspace runs exercise objects, scheduling, IPC, fault delivery,
+ART and mediated CSS on 4 and 256 CPUs. Each implemented contract needs
+evidence through its production entry point. See :doc:`verification-log`.
 
-1. **Entry.** ZXFL hands off to the Rust entry. STFLE check runs. The
-   emergency console works under Hercules. Record other target profiles
-   separately as they are exercised.
-2. **Objects.** Pool, Region, Space, CSpace, handles, ``obj_create`` and the
-   generic capability operations. ``OBJ-*`` and ``POOL-*`` tests pass against
-   the model and the target. Exercise shared backing, rights attenuation,
-   stale handles, atomic quota return and frame reuse after references drain.
-3. **Execution.** Stage a static s390x ELF through ZXFL. Define the
-   handoff for its entry, loadable segments and permissions. The nucleus owns
-   the final backing, initializes the stack and dispatches the Thread on the
-   boot CPU through the production entry and return path. Switch between two
-   address spaces under the CPU timer. Verify register isolation, Budget
-   exhaustion and that a bad user instruction stops its Thread. Exercise
-   ``THR-*`` and ``BUD-*`` on the model and target. Build the root
-   capability manifest and have the packaged root task start a second
-   task through capability-checked operations (BOOT-3, BOOT-6, BOOT-7).
-4. **Run two isolated services.** Implement Port call and reply through the
-   ordinary scheduler, then Signals and fault Ports. Exercise cancellation,
-   timeout, stale replies, revocation and failed delivery. Run ``IPC-*``,
-   ``SIG-*``, ``FLT-*``, ``REV-*`` and ``FUT-*`` on the model and target.
-   Exercise bounded Budget donation against the reference scheduler before
-   enabling donated call chains.
-5. **Benchmark bulk data paths.** Compare reusable mappings, mapped lend and
-   ART lend. Test ALE publication, unbind and DUCT reuse on multiple CPUs.
-   Measure setup, throughput and tail latency for revocation and invalidation.
-   Run ``WIN-*`` and ``INV-*`` on the model and target.
-   Use the results to settle the window ABI and its hardware-profile checks.
-6. **Drive I/O from userspace.** Deliver discovered Device capabilities as
-   each hardware binding comes up. Exercise completion and fencing with
-   mediated CSS console, DASD and FCTC. Verify that a stalled peer cannot
-   block work on other endpoints. Qualify one zPCI function by testing DMA
-   confinement, interrupt routing, and driver restart with outstanding I/O.
-   For QDIO, establish queue and buffer ownership and verify both survive
-   driver exit until the adapter is fenced. Expose native queues only on
-   profiles with proven confinement and teardown.
-7. **Evaluate native extensions.** Test and benchmark the PC-ss gate
-   binding against Port rendezvous. Exercise ``GATE-*`` on the model and
-   target before advertising it. Evaluate a Guest (SIE) context once
-   memory and device delegation can support a guest. Measure per-Budget
-   counters independently of either feature. Compare strict software
-   Ed25519 verification with KDSA and qualify PRNO entropy delivery
-   against :doc:`../binding/z-crypto`.
-8. **Harden the runtime.** Stress invalidation and object teardown on SMP,
-   exercise the machine-check path, and run fault injection across the
-   kernel and I/O boundaries.
+Implementation order
+--------------------
 
-Migration baseline
+1. **Bound scheduler work and complete BUD-2.** Measure and bound the work
+   performed between scheduling points. Pool retirement now batches the
+   release of ancestry and detachment of closing Pool threshold sources.
+   Scheduled CSpace creation and growth allocate in batches and publish
+   once. Existing slots remain usable between growth batches, and caller
+   death transfers rollback to Thread retirement. Include each batch's
+   allocator locking and final publication in the bound
+   (OBJ-5, POOL-3, POOL-5, POOL-6).
+
+   Sweep every dispatch and its return to the scheduler for other work that
+   can grow with input length or peer delay. Include Pool ancestor walks and
+   threshold notifications, Port and Signal queues, futex wakeups, remote
+   Thread control, locks, interrupts, and retirement. Record the maximum
+   indivisible work and its owner at each site. Where work must wait for a
+   peer, retain enough state to park the caller and resume it. Account for
+   deferred work that can delay another Thread's dispatch. Use seL4 MCS's
+   work-unit checks as a reference for placing preemption points. Affine
+   uses fixed periodic Budgets and carries overshoot debt.
+
+   Live shared DAT and writable direct-map aliases are the two architectural
+   dependencies. Single-page mapping revocation now publishes a successor
+   root with private tables for the changed path and preserves the live
+   entries in the old root. New attachments use the successor while an
+   existing attachment may finish on the old root. Once a CPU restores its
+   supervisor translation state, it purges locally and acknowledges. Old
+   tables and the revoked backing remain owned through the last
+   acknowledgement. If a Space Pool cannot fund the copied path, revocation
+   closes admission and completes the purge before editing the live root.
+   PC-ss linkage pins force that same in-place path while literal ASCEs are
+   saved in linkage storage. Continue the publication protocol through
+   unmap, protect, replace and fault replies. Qualify CR1, CR7, kernel
+   copies, ART and active program-call linkage, plus writable direct-map
+   aliases. Preserve the table-origin rules for TLB reuse when extending
+   subtree sharing. Order concurrent edits and revocation against
+   publication (MEM-7, MEM-9, INV-1 through INV-7, REV-2).
+
+   For address or permission changes that would expose incompatible aliases,
+   first withdraw the old access and complete invalidation before exposing
+   the new access. Separate the kernel's permanent writable mappings of
+   metadata from writable access to user backing. Evaluate CPU-local
+   temporary views for image loading and page initialization so a user
+   execute grant need not change the shared home map on its dispatch path.
+   Audit physical aliases and their lifetimes before enabling that path.
+
+   Close this milestone when a delayed peer can hold back unmap or
+   revocation completion while the issuing CPU runs an eligible unrelated
+   Thread, and the last acknowledgement permits frame reuse. The test must
+   also cover writable-to-executable and executable-to-writable transitions
+   with active peers. Then derive a bound for the remaining indivisible
+   operations, account for the profile's timer behavior, and report the
+   supported bound through ``machine_info``. Hercules measurements validate
+   the path and may falsify a proposed bound. The current synchronous
+   Hyperion broadcast waits for host CPU threads without a time bound
+   (BUD-2, BUD-3, :doc:`../binding/z-time-copy`).
+
+   The live-edit poll limit in ``machine_info`` query 4 counts incomplete
+   polls while the edit holds admission closed. The BUD-2 guarantee
+   requires a separate execution-time bound. Committed mapping revocation
+   and Space retirement retain their backing for the full acknowledgement
+   interval.
+
+2. **Close the object, memory, and Port lifetimes.** Keep Pool, Region, Space,
+   CSpace, capability generations and rights as release requirements.
+   Keep Task as the authority for member admission and group close.
+   It gives the kernel a point to order new admission and publication of
+   fault replies against teardown of the shared Space and CSpace. Ordinary
+   Thread control and Data Access Translation still operate on their own
+   objects. Test the boot Pool, object creation, rights attenuation, affected
+   descendants, stale generations and exact reuse accounting in the model
+   and on Hercules (``OBJ-*``, ``POOL-*``, ``REV-*``).
+
+   For each operation, specify the reservation, authority recheck,
+   publication point, and owner of cleanup. Reuse the existing cursors,
+   retirement queues and revocation records where they already provide
+   those guarantees. Check that a remote start racing group close has a
+   single outcome, that abandoned replies and revoked transfers close
+   exactly once, and that remaining users keep running while a closing
+   task awaits DMA fencing. Cover faults on the same page, stale pager
+   replies, denied permissions and pager death. The pager selects pages,
+   copy-on-write and eviction policy (FLT-1 through FLT-5, FLT-8, ``IPC-*``,
+   ``SIG-*``, ``FUT-*``, ``WIN-*``, XFR-3). Keep independently budgeted Port servers as
+   the reference. Implement optional donation against the reply lifecycle
+   after the core timing work, with a single return of the Budget and debt
+   on reply, cancellation, timeout or death (BUD-6, IPC-12, IPC-14).
+
+3. **Qualify device reassignment.** Root now receives DeviceInventory and
+   chooses which endpoint capabilities to acquire. The 3270, console, CTC
+   and DASD workloads use it. Test hot removal and replacement during
+   discovery, acquisition, and quarantine. Verify fencing before reuse
+   if a replacement arrives at an ID with a live claim (BOOT-3, DEV-2).
+
+   Use the existing mediated CSS interface for the base release. Userspace
+   chooses the request, device protocol and recovery policy. The kernel
+   builds the executable channel program in private storage using addresses
+   derived from authorized DMA bindings. It enforces device-specific
+   restrictions when they are part of the capability, including delegated
+   ECKD track ranges. Any future programmable submission interface needs a
+   separate design and evidence that it confines every reachable command.
+   Evaluate its trusted code and cost against the mediated path
+   (DEV-3 through DEV-5, XFR-1 through XFR-6).
+
+   Keep Device authority and transfer lifetime common across backends.
+   Introduce zHPF, QDIO and zPCI with hardware-specific admission rules.
+   A native queue interface belongs to the backend that can confine DMA and
+   prove its own reset scope. Use the same lifetime checks for command or
+   queue storage, timeout, late completion, driver death and quarantine.
+
+4. **Finish the external root and recovery contracts.** The loader verifies
+   the nucleus before transfer of control. The nucleus verifies the root
+   image and enforces its load layout and mapping permissions. Verify
+   rejection of tampering at both stages and boot an external root through
+   the ordinary packaged build. Report execution-protection and verified
+   boot evidence in the ABI (BOOT-4, BOOT-6 through BOOT-8, MEM-7).
+   Specify where the trusted boot profile selects the root module and
+   initial Budget. Keep the current priority and quota as documented boot
+   defaults until the handoff carries validated settings. Userspace sets the
+   subsequent CPU placement and Budget policy through the ordinary ABI.
+
+   Keep the emergency console and crash record usable by a failed kernel.
+   Normal diagnostic presentation belongs with userspace or host tooling.
+   Retain machine-check recovery inside checkpoints whose continuation
+   state can be validated. For each new recoverable class, identify what
+   state can be trusted and how to fence the affected resources. Keep
+   user-fault inspection tied to a generation and explicit authority.
+   Tests exercise service death and recovery. Operating-system service
+   policy belongs to the root that uses these mechanisms (FLT-1 through
+   FLT-8, XFR-3).
+
+5. **Qualify optional hardware paths against the base.** Use mapped Regions,
+   independently budgeted Port IPC and Signals as the reference for data and
+   control. Compare ART with DAT mappings using the same Region, bytes,
+   authority checks, and revocation cost. PC-ss remains an optional
+   synchronous call convention under GATE-1 through GATE-4. The kernel
+   fixture exercises linkage and dispatch. A userspace ABI requires
+   verified authority on reentry, explicit register and window exposure,
+   bounded nesting, fault unwind and revocation of live calls. Compare the
+   same request and completion work with Port RPC, including blocking
+   behavior. Measure CPU-MF counters separately from scheduling and use
+   CPACF functions only after querying individual availability and comparing
+   their semantics with the reference. Qualify PER, MONITOR CALL and SIE
+   independently of the base release.
+
+Source comparisons
 ------------------
 
-Hercules is the primary development and acceptance target. The IPL and
-isolated Rust root workloads have exercised Pool, Region, Space and CSpace
-ownership, Budget exhaustion and replenishment, Port IPC and fault delivery,
-ART windows and mediated CSS on 4 and 256 CPUs. The 256-CPU runs also cover
-3270 reconnect and driver restart, channel-report recovery and DMA
-quarantine. These runs establish a behavioral baseline for migration.
-The host reference model, a qualified Budget overrun bound and loader
-authentication of the nucleus remain open. See :doc:`verification-log`.
-
-Migrate through the existing IPL, syscall and scheduler entry points.
-Keep the current public ABI usable during the internal ownership change.
-For each stage, add focused checks for the ownership or failure behavior
-it changes and rerun the corresponding baseline workloads. Keep the
-standard and binding synchronized when a change becomes observable.
-
-Kernel and userspace responsibilities
---------------------------------------
-
-The nucleus enforces authority, isolation, lifetimes, CPU-time bounds and
-hardware fencing. Userspace chooses the grouping and placement of services,
-their memory and paging policy, naming, driver protocols, restart order
-and retry policy. The kernel prepares and dispatches the first task from
-the validated boot envelope (BOOT-6, BOOT-7). Loading and supervising later
-services use the ordinary capability interfaces.
-
-Borrow the distinction between an execution context and its resource
-lifetime from Mach tasks and NT processes. Borrow workload accounting and
-supervised recovery from z/OS and IBM i. Pools and Budgets already carry
-resource limits. Compose them in userspace with Ports and Signals for
-resource groups, supervision and waiting. Add kernel-visible grouping or
-wait operations only where existing mechanisms cannot provide the
-required atomicity or isolation.
-
-Migration sequence for the kernel core
---------------------------------------
-
-1. **Task lifetime.** First make Task an internal owner of one Space, one
-   CSpace and a set of Threads. Threads retain their registers, waits,
-   windows and Budget attachments. A Task holds references and retains
-   charges through the existing Pool model. Start with the current
-   one-Thread construction and use it for both root launch and normal
-   Thread configuration. Preserve the authority and teardown behavior of
-   existing handles. Then exercise multiple members and define the
-   smallest public Task interface that can admit members and close the
-   group atomically. Membership grants no Space, CSpace or Thread rights.
-
-   A member exit retires that Thread. The shared CSpace stays live while
-   other members run. Task close stops new admissions and starts.
-   The owning schedulers retire all admitted members, including blocked
-   Threads and remote starts that won the race, before releasing Task
-   resources. Reuse Thread retirement and CSpace teardown. Space lifetime
-   follows its references. If a device cannot be fenced, quarantine owns
-   and accounts for its retained resources. Task exit can publish once
-   retirement and that handoff are complete. Race a remote start with
-   Task close while a peer owns a reply and a device transfer is
-   outstanding. Check that other services run, stale member starts and
-   replies fail, and the Pool returns precisely the releasable charge
-   (OBJ-8, POOL-3, REV-10, XFR-3).
-
-2. **Restartable operations and authority.** Use the existing typed
-   cursors for revocation, mapping removal and retirement. For each
-   operation, record the authority check, reservation, publication point,
-   and who completes admitted work after caller death. Test failures
-   before publication and cancellation or revocation after it. Check
-   handle generations and attenuation across IPC, and exercise W^X across
-   CPU aliases, ART windows and device-write pins. Keep hardware completion
-   and quarantined resources under their existing owners. Introduce shared
-   code where state and guarantees coincide. External effects can remain
-   ambiguous, as represented by ``unknown_outcome``
-   (OBJ-2, OBJ-7, MEM-7, REV-2 through REV-10, XFR-2).
-
-3. **Faults and paging.** Extend the fault Port with a generation-checked
-   reply that can install an authorized Region mapping and resume the
-   stopped Thread. Define the commit point for the mapping and retry.
-   A rejected or stale reply publishes no mapping. Exercise demand
-   paging with a userspace pager, then two faults on one page, pager
-   death, Task close racing a reply and denied write or execute access.
-   Keep page selection, copy-on-write policy and eviction in the pager
-   (FLT-1 through FLT-5, MEM-7, MEM-9).
-
-4. **Scheduler, IPC and accounting.** Retain CPU-local scheduling and
-   independently budgeted Port servers as the reference. Audit the
-   maximum indivisible work, including remote controls, lock waits,
-   synchronous invalidation and cleanup, before publishing a BUD-2 bound
-   for an identified profile. Treat measured maxima as observations.
-   Exercise exhaustion, debt repayment and concurrent teardown with
-   higher-priority peers. Qualify donation against the reference scheduler
-   with nested calls, timeouts and revocation before enabling it.
-   Test CSpace growth and quota return under concurrent allocation
-   (OBJ-5, POOL-5, POOL-6, BUD-2, BUD-6, IPC-14).
-
-5. **Boot integrity and failure containment.** Complete loader
-   authentication of the nucleus to join the existing root-image checks.
-   Exercise a fully authenticated IPL and reject tampering at both
-   stages. Verify that unsigned images require the explicit development
-   profile. Qualify trusted entropy before admitting dependent consumers
-   (BOOT-4, BOOT-8). Keep channel-report recovery within validated
-   checkpoints. For another machine-check class, define the state that
-   can safely resume and exercise the terminal path when that state is
-   absent. A service supervisor owns replacement and replay policy.
-   Demonstrate versioned state handoff and a defined name cutover in
-   userspace. Retry after ambiguous completion requires idempotence or
-   deduplication across the cutover (FLT-6, FLT-7).
-
-The host Task model and Hercules userspace suite share capability
-publication and group-close sequences. The host model also explores
-notification failure and scheduler acceptance on either side of close.
-Extend the model to restartable operations, IPC, scheduling and devices
-as the contracts are qualified (CON-1 through CON-4).
-
-Device profiles and hardware acceleration
-------------------------------------------
-
-Keep Device authority, interrupt delivery, Region pinning and proven
-fencing common. CSS command mode retains its existing ABI and tests as
-the first backend. Move CSS descriptors and routing behind that backend
-and add tests for admission, cancellation, revocation, driver death and
-late completion at the common boundary. Use those tests with a model
-backend before adding another hardware profile. Physical hot-plug still
-needs discovery and grant reconciliation. Native queues must define how
-queue storage and data buffers remain pinned and confined until fencing
-is proven. Finalize any public Queue ABI when a concrete QDIO or zPCI
-binding can demonstrate those semantics (DEV-1 through DEV-5, XFR-1
-through XFR-6). Native profile work follows core migration.
-
-Profile the existing storage and dispatch paths before adding new ones.
-Measure MVCOS copies across Spaces and DAT invalidation on local and
-cross-CPU mappings. Exercise invalidation before Region reuse and
-compare interrupt-to-runnable latency under the same scheduler load.
-Evaluate hardware acceleration against equivalent work. Record the
-authority checks, bytes moved, scheduling and completion path, setup
-cost, throughput and tail latency. Include revocation or fence cost where
-the operation retains authority. Compare reusable DAT mappings, mapped
-lends and ART using the same Region workload. For CPACF, query individual
-functions and compare acceptance with the strict software verifier before
-selecting KDSA in production. Keep CPU-MF counters optional for Budget
-accounting. Hercules provides functional evidence and emulator timings.
-Claims about IBM Z performance or hardware fault behavior require evidence
-from the corresponding profile.
-
-Program Call with space switching
----------------------------------
-
-The scheduler can install one stacking entry on a kernel-created Thread.
-The caller and callee use distinct Spaces with one shared CSpace and
-Budget. The IPL suite exercises a syscall that copies from callee memory,
-Signal wait and wake, PROGRAM RETURN, timer preemption, retirement,
-and rejected linkage indices. The echo benchmark measures dispatch with
-the same linkage code.
-
-Compare scheduled PC-ss and Port RPC where they provide equivalent authority,
-work and completion. Report any difference in scheduling or isolation
-alongside the result. A raw instruction pair measures linkage cost.
-User registration requires the authority checks and lifecycle in GATE-1
-to GATE-4. Qualify bounded nesting, caller register and window exposure,
-stale entry rejection, fault unwind and in-flight revocation before
-advertising a gate convention. Port IPC provides independently scheduled
-servers and capability transfer. Use mapped Regions and Signals for bulk
-streaming (IPC-15).
+* **seL4 MCS, local revision c98d70a.** ``src/model/preemption.c`` uses
+  bounded work counters, checks interrupts and the scheduling context, and
+  allows long operations to restart. ``src/object/cnode.c`` invokes
+  preemption during revocation. ``src/object/reply.c`` ties donation to reply
+  state. ``src/kernel/boot.c`` publishes initial authority through BootInfo
+  and untyped capabilities. Use those boundaries as comparisons with
+  Affine's restartable syscalls, reply ownership and bootstrap, while
+  evaluating each against the z/Architecture binding.
+* **XNU, local revision ac9718f.** ``osfmk/kern/task.c`` and
+  ``osfmk/kern/exception.c`` separate process resources, thread state and
+  exception delivery through a retained Port reference. Affine uses an
+  explicit Task close transition and a generation-checked fault reply.
+  ``osfmk/x86_64/pmap.c`` batches TLB work, sends IPIs and waits for
+  acknowledgements with timeout handling. Its failure policy and x86
+  ordering rules do not supply a BUD-2 bound or a z/Architecture protocol.
+  ``iokit/Kernel/IOUserServer.cpp`` gives userspace drivers a lifecycle
+  tied to an owning task. Affine needs ownership and fencing without an
+  in-kernel driver matching and service registry.
+* **Linux s390, local revision d14d00a5fea1.**
+  ``arch/s390/mm/pgtable.c`` defers invalidation under specific attachment
+  conditions and falls back to global invalidation for active shared
+  mappings. ``drivers/s390/cio/vfio_ccw_cp.c`` copies and translates
+  channel programs before real execution. That is a reference for the CCW
+  boundary. Affine's delegated Device rights supply the admission policy.
+* **Managarm, local revision 29125be.**
+  ``drivers/block/nvme/src/main.cpp`` discovers matching devices via a
+  userspace bus service. Affine root can implement its own policy over
+  hardware identity and endpoint capabilities.

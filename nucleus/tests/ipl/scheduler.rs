@@ -29,7 +29,8 @@ use affine_uf::{
     status::StatusCode,
     syscall::{
         CAP_DROP, CAP_REVOKE, FUTEX_WAIT, OBJ_CLOSE, OBJ_INFO, PORT_RECV, SIGNAL_RAISE,
-        SIGNAL_WAIT, SPACE_UNMAP, THREAD_CONFIG, THREAD_EXIT, THREAD_SET_PRIORITY, THREAD_YIELD,
+        SIGNAL_WAIT, SPACE_UNMAP, THREAD_CONFIG, THREAD_EXIT, THREAD_RESUME, THREAD_SET_PRIORITY,
+        THREAD_STOP, THREAD_YIELD,
     },
     thread::{InitialRegisters, ThreadExit, ThreadState},
 };
@@ -55,6 +56,8 @@ unsafe extern "C" {
     static scheduler_fault_end: u8;
     static scheduler_revoked_wait_start: u8;
     static scheduler_revoked_wait_end: u8;
+    static scheduler_stop_resume_start: u8;
+    static scheduler_stop_resume_end: u8;
     static scheduler_syscall_start: u8;
     static scheduler_syscall_end: u8;
     static scheduler_call_start: u8;
@@ -78,7 +81,12 @@ global_asm!(
     preempt = const CallTest::Preempt as u64,
     unused_entry = const CallTest::UnusedEntry as u64,
     invalid_asn = const CallTest::InvalidAsn as u64,
+    primary_fault = const CallTest::PrimaryFault as u64,
+    secondary_fault = const CallTest::SecondaryFault as u64,
+    caller_entry = const ENTRY.get(),
     thread_config = const THREAD_CONFIG,
+    thread_stop = const THREAD_STOP,
+    thread_resume = const THREAD_RESUME,
     configuration_version = const InitialRegisters::VERSION,
     configuration_rest = const InitialRegisters::BYTES - size_of::<u64>(),
     invalid_handle = const StatusCode::INVALID_HANDLE.raw(),
@@ -175,12 +183,69 @@ pub fn run<'a, 'ipl>(
             _ => {}
         }
     }
+    check_dispatch_contention(context, frames, dat, &timing);
     assert_eq!(frames.root_usage(context), baseline);
     check_local_wakeup(context, frames, dat, &timing, budget);
     check_priority_preemption(context, frames, dat, &timing, budget);
     if context.cpu().facilities.has(Facility::AsnLxReuse) {
         check_program_call(context, frames, dat, &timing, budget);
     }
+}
+
+#[inline(never)]
+fn check_dispatch_contention<'a, 'ipl>(
+    context: &mut KernelContext<'_>,
+    frames: &'a FrameAllocator<'ipl>,
+    dat: &'a Dat,
+    timing: &TimingFacilities,
+) {
+    let mut scheduler = Scheduler::new(context.cpu().logical_id, frames);
+    let mut launch = |context: &mut KernelContext<'_>, priority| {
+        let code = program_space(context, frames, dat, [
+            &raw const scheduler_first_start,
+            &raw const scheduler_first_end,
+        ]);
+        let reference = code.try_clone().unwrap();
+        let budget = bind_budget(context, frames, 1_000_000_000, 1_000_000_000);
+        let thread = spawn(&mut scheduler, context, frames, dat, code, priority, budget);
+        (thread, reference)
+    };
+    let (contended, code) = launch(context, 3);
+    let (peer, peer_code) = launch(context, 2);
+    budget_timing::with_peer_edit(
+        context,
+        &code,
+        &[],
+        ENTRY,
+        budget_timing::PeerUse::TemporaryCopy,
+        |context, gate| {
+            let cpu = context.cpu().logical_id;
+            let mut deferred = false;
+            loop {
+                let dispatch = scheduler.step(context, timing).unwrap().unwrap();
+                if dispatch.thread == peer {
+                    assert_eq!(dispatch.event, Event::Yield);
+                    assert!(deferred);
+                    break;
+                }
+                assert_eq!((dispatch.thread, dispatch.event), (contended, Event::RetryContended));
+                assert!(!code.get().has_cpu_history(cpu));
+                deferred = true;
+            }
+            gate.unwrap().release(context);
+            loop {
+                let dispatch = scheduler.step(context, timing).unwrap().unwrap();
+                if dispatch.thread == contended {
+                    assert_eq!(dispatch.event, Event::Yield);
+                    break;
+                }
+                assert_eq!((dispatch.thread, dispatch.event), (peer, Event::Exit(1)));
+            }
+        },
+    );
+    scheduler.destroy(context);
+    code.close(context);
+    peer_code.close(context);
 }
 
 // The dispatch and range-unmap fixtures each allocate a Scheduler on the
@@ -874,7 +939,8 @@ fn check_range_unmap_charge<'a, 'ipl>(
             // Establish the first dispatch CPU before the peer attaches.
             shared
                 .get()
-                .with_dispatch_primary(context, None, || {})
+                .with_dispatch_primary(context, None, |_, _| {})
+                .unwrap()
                 .unwrap();
             assert!(shared.get().has_cpu_history(context.cpu().logical_id));
         }
@@ -916,19 +982,16 @@ fn check_range_unmap_charge<'a, 'ipl>(
                     let (leaf_before, branch_before) = budget_timing::invalidation_counts();
                     let dispatch = scheduler.step(context, timing).unwrap().unwrap();
                     let (leaf_after, branch_after) = budget_timing::invalidation_counts();
-                    let yielded = if dispatch.continuation_charge.is_some()
+                    if dispatch.event == Event::RetryContended
                         && let Some(gate) = gate.take()
                     {
-                        assert_eq!(dispatch.event, Event::Yield);
+                        assert!(dispatch.continuation_charge.is_some());
                         assert_eq!((leaf_after, branch_after), (leaf_before, branch_before));
                         gate.release(context);
-                        true
-                    } else {
-                        false
-                    };
+                    }
                     assert!(leaf_after == leaf_before || branch_after == branch_before);
                     if cross_cpu {
-                        assert!((leaf_after - leaf_before) + (branch_after - branch_before) <= 1);
+                        assert!(leaf_after - leaf_before <= UNMAP_BATCH_STEPS);
                     }
                     assert_eq!(dispatch.thread, thread);
                     replenishment.observe(dispatch);
@@ -937,8 +1000,7 @@ fn check_range_unmap_charge<'a, 'ipl>(
                             assert_eq!(pages, PAGES);
                             break;
                         }
-                        Event::Interrupted | Event::SliceExpired => {}
-                        Event::Yield if yielded => {}
+                        Event::Interrupted | Event::SliceExpired | Event::RetryContended => {}
                         event => panic!("unexpected range unmap event: {event:?}"),
                     }
                     if let Some(charge) = dispatch.continuation_charge {
@@ -963,7 +1025,7 @@ fn check_range_unmap_charge<'a, 'ipl>(
             let (leaf, branch) = budget_timing::invalidation_counts();
             assert_eq!(branch, 1);
             assert_eq!(budget_timing::invalidated_pages(), PAGES);
-            assert_eq!(leaf, PAGES);
+            assert!((1..=PAGES).contains(&leaf));
         }
         assert!(slices >= 2);
         shared.close(context);
@@ -1201,6 +1263,8 @@ enum CallTest {
     Preempt,
     UnusedEntry,
     InvalidAsn,
+    PrimaryFault,
+    SecondaryFault,
 }
 
 #[inline(never)]
@@ -1219,6 +1283,8 @@ fn check_program_call<'a, 'ipl>(
         CallTest::Preempt,
         CallTest::UnusedEntry,
         CallTest::InvalidAsn,
+        CallTest::PrimaryFault,
+        CallTest::SecondaryFault,
     ] {
         let mut scheduler = Scheduler::new(cpu, frames);
         let caller = program_space(
@@ -1271,6 +1337,7 @@ fn check_program_call<'a, 'ipl>(
                 Some((&callee, CALLEE_ENTRY)),
             )
             .unwrap();
+        let callee_incarnation = callee.get().incarnation();
         callee.close(context);
 
         let next = |scheduler: &mut Scheduler<'a, 'ipl>, context: &mut KernelContext<'_>| {
@@ -1348,6 +1415,16 @@ fn check_program_call<'a, 'ipl>(
                 };
                 assert_eq!(rejected.thread, caller_id);
                 assert_eq!(fault.interruption as u16, expected);
+            }
+            CallTest::PrimaryFault | CallTest::SecondaryFault => {
+                let rejected = next(&mut scheduler, context);
+                let Event::Fault(fault) = rejected.event else {
+                    panic!("UNMAPPED CALLEE LOAD DID NOT FAULT");
+                };
+                assert_eq!(rejected.thread, caller_id);
+                assert_eq!(fault.class, affine_uf::fault::Class::Page);
+                assert_eq!(fault.page, ENTRY.get());
+                assert_eq!(fault.space_incarnation, Some(callee_incarnation));
             }
         }
         scheduler.destroy(context);

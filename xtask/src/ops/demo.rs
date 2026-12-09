@@ -308,6 +308,32 @@ fn verify_console_recovery(client: &mut Client, address: SocketAddrV4) -> Result
     println!(
         "3270 CSS quarantine first observed after {quarantine} ms and fencing verified after {fenced} ms."
     );
+    let dasd_generation = metric(&screen, "DASD GENERATION")?;
+    let label_reads = metric(&screen, "LABEL READS")?;
+    client.command("CRASH CONSOLE")?;
+    let recovered = client.wait_screen("RECOVERY  SERVICE REPLACED")?;
+    let ip = hex_metric(&recovered, "INSTR ")?;
+    let saved_ip = hex_metric(&recovered, "PSW IP ")?;
+    let stack = hex_metric(&recovered, "SP ")?;
+    ensure!(
+        metric(&recovered, "SERVICE GENERATION")? == 4
+            && hex_metric(&recovered, "FAULT CODE")? == 1
+            && ip != 0
+            && ip.checked_add(2) == Some(saved_ip)
+            && stack != 0
+            && stack.is_multiple_of(8),
+        "replacement console did not receive the failed service's fault record"
+    );
+    println!(
+        "3270 replacement received operation exception at {ip:#x}, saved PSW instruction {saved_ip:#x}, SP {stack:#x}."
+    );
+    client.command("READ LABEL")?;
+    let storage = client.wait_screen("RECORD READ AND VERIFIED")?;
+    ensure!(
+        metric(&storage, "DASD GENERATION")? == dasd_generation
+            && metric(&storage, "LABEL READS")? == label_reads + 1,
+        "the 3270 replacement did not retain the running DASD service and its read count"
+    );
     client.action("PF(8)")?;
     client.wait_screen("3270 COLOR DEMO")?;
     client.action("Set(aidWait,true)")?;
@@ -350,16 +376,20 @@ fn set_io_delay(
 }
 
 fn metric(screen: &str, label: &str) -> Result<u64> {
+    terminal_value(screen, label)?
+        .parse()
+        .with_context(|| format!("invalid terminal value for {label}"))
+}
+
+fn hex_metric(screen: &str, label: &str) -> Result<u64> {
+    u64::from_str_radix(terminal_value(screen, label)?, 16)
+        .with_context(|| format!("invalid terminal value for {label}"))
+}
+
+fn terminal_value<'a>(screen: &'a str, label: &str) -> Result<&'a str> {
     screen
         .lines()
-        .find_map(|line| {
-            line.split_once(label)?
-                .1
-                .split_ascii_whitespace()
-                .next()?
-                .parse()
-                .ok()
-        })
+        .find_map(|line| line.split_once(label)?.1.split_ascii_whitespace().next())
         .with_context(|| format!("missing terminal value for {label}"))
 }
 

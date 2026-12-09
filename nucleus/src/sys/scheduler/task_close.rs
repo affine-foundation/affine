@@ -36,10 +36,16 @@ impl<'a, 'ipl> Scheduler<'a, 'ipl> {
         let mut progressed = false;
         for _ in 0..RETIREMENT_BATCH {
             if let Some(work) = &mut retirement {
-                progressed = true;
                 match work.step(context) {
-                    RetirementProgress::Pending => continue,
-                    RetirementProgress::Invalidated => break,
+                    RetirementProgress::Contended => break,
+                    RetirementProgress::Pending => {
+                        progressed = true;
+                        continue;
+                    }
+                    RetirementProgress::Invalidated => {
+                        progressed = true;
+                        break;
+                    }
                     RetirementProgress::Complete => {
                         SharedTask::complete(task, context);
                         return true;

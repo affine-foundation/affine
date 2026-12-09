@@ -19,7 +19,7 @@ use affine_uf::{
     object::{Handle, ObjectType, Rights},
     status::StatusCode,
     syscall::{
-        self,         CAP_DUP, CAP_REVOKE, DEVICE_BIND, DEVICE_CSS_INFO, DEVICE_FENCE, DEVICE_QUERY, DEVICE_SUBMIT,
+        self, CAP_DUP, CAP_REVOKE, DEVICE_BIND, DEVICE_CSS_INFO, DEVICE_CSS_SCAN, DEVICE_FENCE, DEVICE_QUERY, DEVICE_SUBMIT,
         DEVICE_SUBMIT_TIMED, OBJ_CLOSE,
         OBJ_CREATE, OBJ_INFO, POOL_USAGE, TRANSFER_CANCEL, TRANSFER_QUERY,
     },
@@ -57,20 +57,44 @@ pub(super) fn check(
     let query = |handle| syscall::call(DEVICE_CSS_INFO, handle, [0; 4]);
     if query(funding) != Err(StatusCode::WRONG_TYPE)
         || device::query(funding) != Err(StatusCode::WRONG_TYPE)
+        || syscall::call(DEVICE_CSS_SCAN, funding, [0; 4]) != Err(StatusCode::WRONG_TYPE)
+        || manifest.grants().any(|grant| grant.kind() == Some(ObjectType::Device))
     {
         return Err(StatusCode::INTERNAL_FAILURE);
     }
 
-    let mut previous = None;
-    let mut console = None;
-    let mut disk = None;
-    let mut display = None;
-    let mut ctc_pair = [None; 2];
-    for grant in manifest
-        .grants()
-        .filter(|grant| grant.kind() == Some(ObjectType::Device))
-    {
-        let handle = grant.handle;
+    let inventory = inventory(manifest)?;
+    let header = &manifest.header;
+    let first_device_slot = header.first_vacant
+        + header.vacant_count.checked_sub(7).ok_or(StatusCode::OUT_OF_POOL)?;
+    let usage = || syscall::call(POOL_USAGE, funding, [0; 4]);
+    let baseline = usage()?;
+    let mut cursor = 0;
+    let mut discovered = 0;
+    let mut devices = [None; 5];
+    while let Some(found) = css::next_device(inventory, &mut cursor)? {
+        discovered += 1;
+        let index = match (found.set, found.device_number) {
+            (0, 0x0009) => 0,
+            (0, 0x001F) => 1,
+            (0, 0x0110) => 2,
+            (0, 0x0120) => 3,
+            (0, 0x0121) => 4,
+            _ => continue,
+        };
+        let slot = u64::from(first_device_slot) + index as u64;
+        let mut wrong = found;
+        wrong.device_number ^= 1;
+        if css::acquire(inventory, funding, slot, wrong) != Err(StatusCode::VALUE_CHANGED) {
+            return Err(StatusCode::INTERNAL_FAILURE);
+        }
+        let handle = css::acquire(inventory, funding, slot, found)?;
+        if css::acquire(inventory, funding, u64::from(header.first_vacant), found)
+            != Err(StatusCode::BUSY)
+        {
+            return Err(StatusCode::INTERNAL_FAILURE);
+        }
+        devices[index] = Some(handle);
         let info = device::query(handle)?;
         if info != (DeviceInfo {
             interface: DeviceInterface::ChannelSubsystem,
@@ -88,23 +112,13 @@ pub(super) fn check(
         let [kind, actual_rights, incarnation] = syscall::call(OBJ_INFO, handle, [0; 4])?;
         let words = query(handle)?;
         let info = CssDeviceInfo::from_words(words).ok_or(StatusCode::INTERNAL_FAILURE)?;
-        let identity = (info.set, info.subchannel);
         if kind != ObjectType::Device as u64
             || actual_rights != u64::from(rights.bits())
             || incarnation == 0
-            || previous.is_some_and(|previous| previous >= identity)
+            || info.id() != found.id()
+            || info.device_number != found.device_number
         {
             return Err(StatusCode::INTERNAL_FAILURE);
-        }
-        previous = Some(identity);
-        if info.set == 0 {
-            match info.device_number {
-                0x0009 => console = Some(handle),
-                0x001F => display = Some(handle),
-                0x0110 => disk = Some(handle),
-                0x0120 | 0x0121 => ctc_pair[usize::from(info.device_number - 0x0120)] = Some(handle),
-                _ => {}
-            }
         }
 
         let index = u64::from(manifest.header.first_vacant);
@@ -120,6 +134,7 @@ pub(super) fn check(
             return Err(StatusCode::INTERNAL_FAILURE);
         }
     }
+    let [console, display, disk, left, right] = devices;
     if let Some(console) = console {
         check_console(console, funding, manifest.header.first_vacant)?;
     }
@@ -132,7 +147,7 @@ pub(super) fn check(
         }
         Ok(())
     };
-    if let [Some(left), Some(right)] = ctc_pair {
+    if let (Some(left), Some(right)) = (left, right) {
         if display.is_none() || disk.is_none() {
             return Err(StatusCode::DEVICE_ERROR);
         }
@@ -161,7 +176,32 @@ pub(super) fn check(
     if let Some(disk) = disk {
         service::check(disk, console, manifest, funding, space, page, client_cpu)?;
     }
+    #[cfg(feature = "css-stress")]
+    if discovered <= affine_uf::bootstrap::MAX_GRANTS {
+        return Err(StatusCode::DEVICE_ERROR);
+    }
+    let _ = discovered;
+    for device in devices.into_iter().flatten() {
+        let info = CssDeviceInfo::from_words(query(device)?).ok_or(StatusCode::INTERNAL_FAILURE)?;
+        syscall::call(DEVICE_FENCE, device, [0; 4])?;
+        syscall::call(OBJ_CLOSE, device, [0; 4])?;
+        let reused = css::acquire(inventory, funding, u64::from(device.index()), info)?;
+        if reused == device || query(device) != Err(StatusCode::INVALID_HANDLE) {
+            return Err(StatusCode::INTERNAL_FAILURE);
+        }
+        syscall::call(OBJ_CLOSE, reused, [0; 4])?;
+    }
+    if usage()? != baseline {
+        return Err(StatusCode::INTERNAL_FAILURE);
+    }
     Ok(())
+}
+
+fn inventory(manifest: &Manifest<'_>) -> Result<Handle, StatusCode> {
+    manifest.grants()
+        .find(|grant| grant.kind() == Some(ObjectType::DeviceInventory))
+        .map(|grant| grant.handle)
+        .ok_or(StatusCode::INVALID_HANDLE)
 }
 
 pub(super) fn report_benchmark(
@@ -170,16 +210,15 @@ pub(super) fn report_benchmark(
     slot: u32,
     results: crate::benchmark::Results,
 ) -> Result<(), StatusCode> {
-    let mut device = None;
-    for grant in manifest.grants().filter(|grant| grant.kind() == Some(ObjectType::Device)) {
-        let words = syscall::call(DEVICE_CSS_INFO, grant.handle, [0; 4])?;
-        let info = CssDeviceInfo::from_words(words).ok_or(StatusCode::INTERNAL_FAILURE)?;
-        if info.set == 0 && info.device_number == 0x0009 {
-            device = Some(grant.handle);
-            break;
+    let inventory = inventory(manifest)?;
+    let mut cursor = 0;
+    let device = loop {
+        let device = css::next_device(inventory, &mut cursor)?.ok_or(StatusCode::DEVICE_ERROR)?;
+        if device.set == 0 && device.device_number == 0x0009 {
+            break css::acquire(inventory, funding, u64::from(slot) + 1, device)?;
         }
-    }
-    let console = console::Console::open(device.ok_or(StatusCode::DEVICE_ERROR)?, funding, slot.into())?;
+    };
+    let console = console::Console::open(device, funding, slot.into())?;
     let report = |label, sample: crate::benchmark::Samples| {
         console.write(format_args!(
             "ROOT TASK {label} MEDIAN {} NS MAX {} NS", sample.median, sample.maximum
@@ -204,7 +243,8 @@ pub(super) fn report_benchmark(
     } else {
         console.write(format_args!("ROOT TASK ART UNAVAILABLE"))?;
     }
-    console.close()
+    console.close()?;
+    syscall::call(OBJ_CLOSE, device, [0; 4]).map(|_| ())
 }
 
 fn check_console(device: Handle, funding: Handle, slot: u32) -> Result<(), StatusCode> {
