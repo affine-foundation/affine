@@ -163,19 +163,23 @@ mapping the image. The nucleus selects its verifier under Z-CRYPTO-2
 records the checks that ran (BOOT-4). A verified profile requires a trusted key.
 
 The nucleus supports authentication of the root image using a dedicated
-Ed25519 public key. Set ``AFFINE_ROOT_PUBLIC_KEY`` to the path of a 32-byte
-raw public key when building or packaging the nucleus. Sign the exact static
-s390x ELF with the corresponding private key and pass the 64-byte signature
-to ``cargo xtask package --release --root-image ELF --root-signature SIG``.
-The staged dataset starts with the eight bytes ``AFNROOT1`` and the 64-byte
-signature, followed by the ELF. Stage 2 stages the dataset as an opaque module.
+Ed25519 public key. For package creation, pass a private PEM key with
+``cargo xtask package --release --root-image ELF --root-key PRIVATE_KEY``.
+The command signs the exact static s390x ELF and builds the nucleus with the
+matching public key. To supply a precomputed 64-byte signature instead, set
+``AFFINE_ROOT_PUBLIC_KEY`` to the path of its matching raw 32-byte public key
+and pass ``--root-signature SIG``. The staged dataset starts with the eight
+bytes ``AFNROOT1`` and the 64-byte signature, followed by the ELF. Stage 2
+stages the dataset as an opaque module.
 
 The current nucleus uses its freestanding software verifier. A build with
 a public key rejects an unsigned staged image and rejects the development
-IPL option. The default build has no trusted key. A staged unsigned image
-can pass ELF validation and backing initialization in that build. Starting
-the root task in that case requires ``afn.sys.execution.development=on``.
-A verified image and a development image use the same mapping rules.
+IPL option. The built-in root-task and 3270 Hercules workloads use a
+test-generated key and require the signature-verification diagnostic before
+accepting a successful run. The package command requires a root key or
+signature for normal root-image packaging. Unsigned development packaging
+requires the explicit ``--development`` option. A verified image and a
+development image use the same mapping rules.
 Instruction-execution protection is applied when available and
 reported independently of image verification in ``machine_info``.
 Authentication of the nucleus by the loader and KDSA acceleration remain open

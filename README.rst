@@ -60,14 +60,27 @@ and IPL stages, writes the Hercules configuration, and creates
    cargo xtask package --release
    cargo xtask run
 
-To package a root-task image explicitly, pass its static s390x ELF with
-``--root-image``. A signed root image also accepts ``--root-signature``.
+To package a root-task image for verified execution, pass its static s390x
+ELF and an Ed25519 private key in PEM format. The package command signs the
+exact ELF, embeds the matching public key in the nucleus, and stages the
+signed ``ZXF.INIT`` dataset.
+
+.. code-block:: sh
+
+   cargo xtask package --release --root-image path/to/root.elf --root-key path/to/root-ed25519.pem
+
+The alternative ``--root-signature`` accepts a precomputed 64-byte signature
+when ``AFFINE_ROOT_PUBLIC_KEY`` names the matching raw 32-byte public key.
+Unsigned execution requires the explicit ``--development`` option.
 
 IPL and userspace tests
 -----------------------
 
 The IPL test command builds a dedicated nucleus test image, creates disposable
-Hercules media, and checks the kernel and root-task paths.
+Hercules media, and checks the kernel and root-task paths. The root workload
+uses a test Ed25519 key, a signed ``ZXF.INIT``, and a nucleus built with that
+key. The test fails unless the kernel reports signature verification before
+the root workload completes.
 
 .. code-block:: sh
 
@@ -80,6 +93,12 @@ The TN3270 workload uses the same disposable-media path.
 .. code-block:: sh
 
    cargo xtask demo --test --cpus 4
+
+An installable demo image must be signed with the deployment's root key.
+
+.. code-block:: sh
+
+   cargo xtask demo --root-key path/to/root-ed25519.pem
 
 The host conformance model runs independently of Hercules.
 

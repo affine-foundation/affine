@@ -106,6 +106,15 @@ failed before the nucleus parsed the ELF. Hercules reported facility 155
 disabled. The KDSA parity tests and the IBM Z measurements specified in
 :doc:`../binding/z-crypto` remain open.
 
+The normal ``cargo xtask test`` root workload and ``cargo xtask demo --test``
+now sign their exact ELF, build a nucleus with the matching test public key,
+and omit ``afn.sys.execution.development``. Both require the root-signature
+verification diagnostic before accepting workload completion. System
+Hercules passed these signed workloads at 4 CPUs and at 256 CPUs with CSS
+stress. The package command rejects an unsigned root unless the caller
+explicitly selects ``--development``. Its ``--root-key`` path was also
+checked for an exact-ELF signature and matching embedded trust key.
+
 CSS and the 3270 service on Hercules
 ------------------------------------
 

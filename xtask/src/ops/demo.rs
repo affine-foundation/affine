@@ -37,13 +37,28 @@ pub fn run(paths: &Paths, args: &DemoArgs) -> Result<()> {
         .join("demo-3270")
         .join(args.cpus.to_string());
     let directory = if args.test { &fixture } else { &paths.dist_dir };
+    let root_key = if args.test {
+        Some(
+            args.root_key
+                .clone()
+                .unwrap_or(test::generate_test_root_key(&fixture)?),
+        )
+    } else {
+        Some(
+            args.root_key
+                .clone()
+                .context("--root-key is required for an installable demo image")?,
+        )
+    };
     package::run_with_profile(
         paths,
         &PackageArgs {
             no_build: false,
             release: true,
+            development: false,
             root_image: Some(demo),
             root_signature: None,
+            root_key,
             overrides: args.overrides.clone(),
         },
         directory,
@@ -52,7 +67,7 @@ pub fn run(paths: &Paths, args: &DemoArgs) -> Result<()> {
             let endpoint = address.unwrap_or(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 3270));
             let config = test::test_config(&config, &cfg.dasd.image_name, args.cpus)
                 .replace("CNSLPORT 127.0.0.1:0", &format!("CNSLPORT {endpoint}"));
-            Ok((config, test::development_parmfile(&parmfile)))
+            Ok((config, parmfile))
         },
     )?;
     let mut cfg = UserConfig::load_or_default(&paths.config_file)?;

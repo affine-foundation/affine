@@ -87,6 +87,9 @@ pub struct DemoArgs {
     /// Hex device number of the read-only demo DASD.
     #[arg(long, default_value = "0110", value_parser = css_address)]
     pub dasd_device: u16,
+    /// Ed25519 private key used to sign the demo root image.
+    #[arg(long, value_name = "PRIVATE_KEY")]
+    pub root_key: Option<PathBuf>,
     #[command(flatten)]
     pub overrides: ConfigOverrides,
 }
@@ -170,12 +173,18 @@ pub struct PackageArgs {
     pub no_build: bool,
     #[arg(long)]
     pub release: bool,
+    /// Enable unsigned root execution for a local development image.
+    #[arg(long, requires = "root_image", conflicts_with = "root_signature")]
+    pub development: bool,
     /// Stage a static s390x ELF as ZXF.INIT
     #[arg(long, value_name = "ELF")]
     pub root_image: Option<PathBuf>,
     /// Attach a 64-byte Ed25519 signature over the exact root ELF
     #[arg(long, value_name = "SIGNATURE", requires = "root_image")]
     pub root_signature: Option<PathBuf>,
+    /// Sign the exact root ELF and build a nucleus trusting its public key
+    #[arg(long, value_name = "PRIVATE_KEY", requires = "root_image", conflicts_with_all = ["development", "root_signature"])]
+    pub root_key: Option<PathBuf>,
     #[command(flatten)]
     pub overrides: ConfigOverrides,
 }

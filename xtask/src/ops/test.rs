@@ -93,7 +93,6 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
     if args.ipc_benchmark {
         return root::benchmark(&fixture, &test_dir, args.cpus);
     }
-    let nucleus = build::build_nucleus(paths, true)?;
     let (init, test_dir) = if args.css_stress {
         (
             build::build_css_stress_init(paths)?,
@@ -102,7 +101,8 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
     } else {
         (build::build_init(paths, false)?, test_dir.join("userspace"))
     };
-    let parmfile = development_parmfile(&parmfile);
+    let (public_key, signature) = root::sign_test_image(&init, &test_dir)?;
+    let nucleus = build::build_verified_nucleus(paths, &public_key)?;
     package::stage(
         paths,
         &cfg,
@@ -114,7 +114,7 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
         &parmfile,
         Some(RootFiles {
             image: &init,
-            signature: None,
+            signature: Some(&signature),
         }),
     )?;
     stage_dasd_fixture(&cfg, &test_dir, true)?;
@@ -130,6 +130,10 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
         }
         let passed = userspace_passed(console, args.cpus)?;
         if passed {
+            ensure!(
+                console.contains("AFNSYEX023I ROOT IMAGE SIGNATURE VERIFIED"),
+                "root workload completed without authenticated-image evidence",
+            );
             ensure!(
                 console.lines().any(|line| line.ends_with(ctc::VERIFIED)),
                 "missing CTC coexistence result"
@@ -283,6 +287,10 @@ pub(super) fn development_parmfile(parmfile: &str) -> String {
     result
 }
 
+pub(super) fn generate_test_root_key(directory: &Path) -> Result<std::path::PathBuf> {
+    root::generate_test_root_key(directory)
+}
+
 fn userspace_passed(console: &str, cpus: u16) -> Result<bool> {
     let Some(status) = root_exit_status(console)? else {
         return Ok(false);
@@ -384,7 +392,9 @@ fn wait_for_result(
         if complete.contains("AFNSYFE001X") {
             ensure!(
                 expected_abend.is_some_and(|diagnostic| {
-                    complete.lines().any(|line| terminal_diagnostic(line, diagnostic))
+                    complete
+                        .lines()
+                        .any(|line| terminal_diagnostic(line, diagnostic))
                 }),
                 "nucleus failed during IPL",
             );
@@ -413,8 +423,8 @@ fn terminal_diagnostic(line: &str, diagnostic: &str) -> bool {
         && line
             .split_once(": AFNSYFE001X ")
             .is_some_and(|(_, record)| {
-                record.split(" | ").any(|part| {
-                    part.split_ascii_whitespace().next() == Some(diagnostic)
-                })
+                record
+                    .split(" | ")
+                    .any(|part| part.split_ascii_whitespace().next() == Some(diagnostic))
             })
 }

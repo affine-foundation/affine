@@ -1,13 +1,15 @@
 use crate::cli::{BuildArgs, BuildTarget, PackageArgs};
 use crate::config::UserConfig;
 use crate::ops::build;
+use crate::ops::test::development_parmfile;
 use crate::paths::Paths;
 use affine_uf::bootstrap::{ROOT_SIGNATURE_BYTES, SIGNED_ROOT_MAGIC};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::Path,
+    process::Command,
 };
 
 const ROOT_DATASET: &str = "ZXF.INIT";
@@ -37,8 +39,24 @@ pub(super) fn run_with_profile(
     }
     args.overrides.apply_to(&mut cfg);
     cfg.validate()?;
+    if args.development && std::env::var_os("AFFINE_ROOT_PUBLIC_KEY").is_some() {
+        bail!("--development cannot be used when AFFINE_ROOT_PUBLIC_KEY is configured");
+    }
+    if args.root_image.is_some() && !args.development {
+        if args.root_key.is_none() && args.root_signature.is_none() {
+            bail!(
+                "a root image requires --root-key or --root-signature, or explicit --development"
+            );
+        }
+        if args.root_signature.is_some()
+            && args.root_key.is_none()
+            && std::env::var_os("AFFINE_ROOT_PUBLIC_KEY").is_none()
+        {
+            bail!("--root-signature requires AFFINE_ROOT_PUBLIC_KEY or --root-key");
+        }
+    }
 
-    let (nucleus_bin, l0, l1) = if args.no_build {
+    let (mut nucleus_bin, l0, l1) = if args.no_build {
         let (l0, l1) = build::loader_artifacts(paths)?;
         let bin = build::build_nucleus(paths, cfg.nucleus.release)?;
         (bin, l0, l1)
@@ -58,11 +76,28 @@ pub(super) fn run_with_profile(
         )
     };
 
-    let (config, parmfile) = profile(
+    let generated_signature = if let (Some(image), Some(private)) =
+        (args.root_image.as_deref(), args.root_key.as_deref())
+    {
+        let signing_files = tempfile::tempdir()?;
+        let public = signing_files.path().join("root-public.key");
+        let signature = signing_files.path().join("root.sig");
+        derive_public_key(private, &public)?;
+        sign_root_image(private, image, &signature)?;
+        nucleus_bin = build::build_verified_nucleus(paths, &public)?;
+        Some((signing_files, signature))
+    } else {
+        None
+    };
+
+    let (config, mut parmfile) = profile(
         fs::read_to_string(paths.scripts_dir.join("hercules.cnf"))?,
         fs::read_to_string(paths.scripts_dir.join("affine.parm"))?,
         &cfg,
     )?;
+    if args.development {
+        parmfile = development_parmfile(&parmfile);
+    }
     stage(
         paths,
         &cfg,
@@ -74,8 +109,54 @@ pub(super) fn run_with_profile(
         &parmfile,
         args.root_image.as_deref().map(|image| RootFiles {
             image,
-            signature: args.root_signature.as_deref(),
+            signature: generated_signature
+                .as_ref()
+                .map(|(_, signature)| signature.as_path())
+                .or(args.root_signature.as_deref()),
         }),
+    )
+}
+
+fn run_openssl(command: &mut Command, action: &str) -> Result<()> {
+    let status = command
+        .status()
+        .with_context(|| format!("run OpenSSL to {action}"))?;
+    ensure!(status.success(), "OpenSSL failed to {action}");
+    Ok(())
+}
+
+fn derive_public_key(private: &Path, output: &Path) -> Result<()> {
+    let der = output.with_extension("der");
+    run_openssl(
+        Command::new("openssl")
+            .args(["pkey", "-pubout", "-outform", "DER", "-in"])
+            .arg(private)
+            .arg("-out")
+            .arg(&der),
+        "export the root public key",
+    )?;
+    let bytes = fs::read(&der)?;
+    const PREFIX: &[u8] = &[
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    let key = bytes
+        .strip_prefix(PREFIX)
+        .filter(|key| key.len() == 32)
+        .context("OpenSSL did not export a raw Ed25519 public key")?;
+    fs::write(output, key)?;
+    Ok(())
+}
+
+fn sign_root_image(private: &Path, image: &Path, output: &Path) -> Result<()> {
+    run_openssl(
+        Command::new("openssl")
+            .args(["pkeyutl", "-sign", "-rawin", "-inkey"])
+            .arg(private)
+            .arg("-in")
+            .arg(image)
+            .arg("-out")
+            .arg(output),
+        "sign the exact root ELF",
     )
 }
 

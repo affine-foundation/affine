@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 assembler-0
 
-use super::{
-    development_parmfile, root_exit_status, run_ipl, run_ipl_until, stage_dasd_fixture,
-    userspace_passed,
-};
+use super::{root_exit_status, run_ipl, run_ipl_until, stage_dasd_fixture, userspace_passed};
 use crate::{
     config::UserConfig,
     ops::{
@@ -70,14 +67,15 @@ pub(super) fn benchmark(fixture: &Fixture<'_>, test_dir: &Path, cpus: u16) -> Re
     }
 
     let directory = test_dir.join("ipc-benchmark");
-    let nucleus = build::build_nucleus(fixture.paths, true)?;
     let image = build::build_init(fixture.paths, true)?;
+    let (public_key, signature) = sign_test_image(&image, &directory)?;
+    let nucleus = build::build_verified_nucleus(fixture.paths, &public_key)?;
     fixture.stage(
         &directory,
         &nucleus,
-        &development_parmfile(fixture.parmfile),
+        fixture.parmfile,
         &image,
-        None,
+        Some(&signature),
     )?;
     run_ipl(fixture.cfg, &directory, fixture.timeout, |console, _| {
         let Some(status) = root_exit_status(console)? else {
@@ -108,6 +106,58 @@ pub(super) fn benchmark(fixture: &Fixture<'_>, test_dir: &Path, cpus: u16) -> Re
         }
     }
     Ok(())
+}
+
+pub(super) fn generate_test_root_key(directory: &Path) -> Result<std::path::PathBuf> {
+    fs::create_dir_all(directory)?;
+    let private = directory.join("root-test-key.pem");
+    if !private.exists() {
+        run_checked(
+            Command::new("openssl")
+                .args(["genpkey", "-algorithm", "ED25519", "-out"])
+                .arg(&private),
+            "generate the test root signing key",
+        )?;
+    }
+    Ok(private)
+}
+
+pub(super) fn sign_test_image(
+    image: &Path,
+    directory: &Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let private = generate_test_root_key(directory)?;
+    let public_der = directory.join("root-test-key.der");
+    let public = directory.join("root-test-key.pub");
+    let signature = directory.join("root-test.sig");
+    run_checked(
+        Command::new("openssl")
+            .args(["pkey", "-pubout", "-outform", "DER", "-in"])
+            .arg(&private)
+            .arg("-out")
+            .arg(&public_der),
+        "export the test root public key",
+    )?;
+    let der = fs::read(&public_der)?;
+    const PREFIX: &[u8] = &[
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    let key = der
+        .strip_prefix(PREFIX)
+        .filter(|key| key.len() == 32)
+        .context("OpenSSL did not export an Ed25519 test public key")?;
+    fs::write(&public, key)?;
+    run_checked(
+        Command::new("openssl")
+            .args(["pkeyutl", "-sign", "-rawin", "-inkey"])
+            .arg(&private)
+            .arg("-in")
+            .arg(image)
+            .arg("-out")
+            .arg(&signature),
+        "sign the exact test root ELF",
+    )?;
+    Ok((public, signature))
 }
 
 fn print_sample(console: &str, label: &str, cpus: u16) -> Result<()> {
