@@ -6,6 +6,7 @@ mod recovery;
 pub(crate) use recovery::{Quarantined, QuarantinedConfiguration, ResetError};
 
 use super::{
+    eckd::ReadKind,
     instruction::{self, Condition, Schib, Scsw, SubchannelId, Test},
     program::{Addressing, Command, Kind, SENSE_ID_BYTES, Storage},
 };
@@ -140,18 +141,31 @@ impl Status {
         self.last = scsw.raw();
     }
 
-    fn byte_count(self, requested: u16, batch_end: Option<u32>) -> Result<u16, Error> {
-        let valid = self.device == Scsw::CHANNEL_END | Scsw::DEVICE_END
-            && self.channel == 0
-            && self.deferred == 0;
-        if valid && let Some((residual, address)) = self.primary {
-            match batch_end {
-                Some(end) if address == end && residual == 0 => return Ok(requested),
-                None if residual <= requested => return Ok(requested - residual),
-                _ => {}
+    fn byte_count(self, requested: u16, read: Option<(ReadKind, u32)>) -> Result<u16, Error> {
+        let error = Error::DeviceStatus(self.last);
+        let (residual, address) = self.primary.ok_or(error)?;
+        if self.channel != 0 || self.deferred != 0 || residual > requested {
+            return Err(error);
+        }
+        if let Some((kind, end)) = read {
+            if address != end || (kind == ReadKind::Batch && residual != 0) {
+                return Err(error);
+            }
+            if kind == ReadKind::Data
+                && residual == requested
+                && self.device == Scsw::CHANNEL_END | Scsw::DEVICE_END | Scsw::UNIT_EXCEPTION
+            {
+                return Ok(0);
+            }
+            if residual == requested {
+                return Err(error);
             }
         }
-        Err(Error::DeviceStatus(self.last))
+        if self.device == Scsw::CHANNEL_END | Scsw::DEVICE_END {
+            Ok(requested - residual)
+        } else {
+            Err(error)
+        }
     }
 }
 
@@ -310,6 +324,30 @@ fn configure(
     Ok(readback)
 }
 
+/// Retire the loader's routing before the nucleus publishes the IPL endpoint.
+pub(super) fn retire_ipl_route(id: SubchannelId, device: CssDeviceInfo) -> Result<(), Error> {
+    let current = read_configuration(id, device.device_number).ok_or(Error::Offline)?;
+    if !current.status().idle() {
+        return Err(Error::Busy);
+    }
+    if current.enabled() {
+        disable_route(id, device.device_number, 0)?;
+    }
+    Ok(())
+}
+
+fn disable_route(id: SubchannelId, device_number: u16, paths: u8) -> Result<(), Error> {
+    let disabled = Schib::routing(0, SUBCLASS, false, paths);
+    let current = configure(id, device_number, &disabled).map_err(|error| match error {
+        ConfigureError::Rejected(cc) => Error::Disable(cc.code()),
+        ConfigureError::Readback => Error::Readback,
+    })?;
+    if !current.status().idle() {
+        return Err(Error::Readback);
+    }
+    Ok(())
+}
+
 fn read_configuration(id: SubchannelId, device_number: u16) -> Option<Schib> {
     let mut schib = Schib::new();
     if instruction::store(id, &mut schib) != Condition::Accepted {
@@ -376,18 +414,7 @@ impl Configuration {
     }
 
     fn disable(&self) -> Result<(), Error> {
-        let configuration = Schib::routing(0, SUBCLASS, false, self.paths);
-        let current =
-            configure(self.id, self.device_number, &configuration).map_err(
-                |error| match error {
-                    ConfigureError::Rejected(cc) => Error::Disable(cc.code()),
-                    ConfigureError::Readback => Error::Readback,
-                },
-            )?;
-        if !current.status().idle() {
-            return Err(Error::Readback);
-        }
-        Ok(())
+        disable_route(self.id, self.device_number, self.paths)
     }
 }
 
@@ -561,17 +588,23 @@ impl<'a, 'ipl> Transfer<'a, 'ipl> {
                     Err(error) => Err(error),
                 }
             }
-            State::Complete(status) => status
-                .byte_count(self.storage.count, self.storage.batch_end)
-                .map(|length| match self.storage.kind {
-                    Kind::SenseId => {
-                        let data = unsafe { self.storage.identity() };
-                        Completion::SenseId { data, length }
-                    }
-                    Kind::Write => Completion::Written(length),
-                    Kind::Read => Completion::Read(length),
-                    Kind::TerminalRead | Kind::CtcRead => unreachable!(),
-                }),
+            State::Complete(status) => {
+                let read = match self.storage.kind {
+                    Kind::Read(kind) => Some((kind, self.storage.eckd_end.unwrap())),
+                    _ => None,
+                };
+                status
+                    .byte_count(self.storage.count, read)
+                    .map(|length| match self.storage.kind {
+                        Kind::SenseId => {
+                            let data = unsafe { self.storage.identity() };
+                            Completion::SenseId { data, length }
+                        }
+                        Kind::Write => Completion::Written(length),
+                        Kind::Read(_) => Completion::Read(length),
+                        Kind::TerminalRead | Kind::CtcRead => unreachable!(),
+                    })
+            }
             State::Cancelled => Ok(Completion::Cancelled),
             _ => unreachable!(),
         };

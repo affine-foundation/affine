@@ -11,7 +11,7 @@ mod reports;
 mod transfer;
 
 pub(crate) use dma::DmaBuffer;
-pub(crate) use eckd::RecordAddress;
+pub(crate) use eckd::{ReadKind, RecordAddress};
 pub(crate) use program::{Command, STAGED_DATA_BYTES};
 pub(crate) use reports::{ChannelReports, ReportScope};
 pub(crate) use transfer::{
@@ -32,8 +32,13 @@ pub(crate) fn initialize(context: &mut KernelContext<'_>) {
     }
 }
 
-use crate::{hal::zarch::cpu::fixup, sync::KernelContext};
+use crate::{
+    hal::zarch::cpu::{fixup, irq},
+    sync::KernelContext,
+    sys::logging::log,
+};
 use affine_uf::{
+    bootstrap::IplDevice,
     device::{CssDeviceInfo, CssScan},
     status::StatusCode,
 };
@@ -77,6 +82,27 @@ fn store_subchannel(cursor: u32, schib: &mut Schib) -> Result<Option<CssDeviceIn
         Condition::NotOperational => Ok(None),
         _ => Err(StatusCode::DEVICE_ERROR),
     }
+}
+
+pub(crate) fn ipl_device(schid: u32, device_type: u16) -> IplDevice {
+    if device_type != 0
+        && let Some(id) = SubchannelId::from_operand(schid)
+    {
+        let cursor = (u32::from(id.set) << 16) | u32::from(id.number);
+        if cursor < SCAN_END.load(Ordering::Acquire)
+            && let Ok(Some(device)) = store_subchannel(cursor, &mut Schib::new())
+        {
+            if let Err(error) = irq::with_disabled(|| transfer::retire_ipl_route(id, device)) {
+                log!(error.record(device));
+                return IplDevice::Unavailable;
+            }
+            return IplDevice::Css {
+                device_type,
+                device,
+            };
+        }
+    }
+    IplDevice::Unavailable
 }
 
 const CHSC_SET_DYNAMIC_ACTIVATION: u16 = 0x0031;

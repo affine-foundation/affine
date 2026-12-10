@@ -33,13 +33,16 @@ use crate::{
     },
     sync::KernelContext,
 };
+use affine_messages::{Diagnostic, Record, ids};
 use affine_uf::{
     address::{PhysAddr, VirtAddr},
-    bootstrap::{GRANT_BYTES, Grant, HEADER_BYTES, Header, MANIFEST_BYTES, MAX_GRANTS},
+    bootstrap::{
+        GRANT_BYTES, Grant, HEADER_BYTES, Header, IplDevice, MANIFEST_BYTES,
+        MAX_GRANTS_WITH_IPL_DEVICE,
+    },
     object::{ObjectType, Rights},
     status::StatusCode,
 };
-use affine_messages::{Diagnostic, Record, ids};
 use core::{mem::MaybeUninit, num::NonZeroUsize, str};
 
 pub(crate) unsafe fn start(ipl: IplState<'static>) -> ! {
@@ -135,7 +138,17 @@ pub(crate) unsafe fn start(ipl: IplState<'static>) -> ! {
             };
             state::finish_initialization();
             if let Some(image) = root_image.filter(|_| dispatch_root) {
-                dispatch_root_thread(context, frames, dat, root_regions, image, development);
+                let handoff = protocol.protocol();
+                let ipl_device = css::ipl_device(handoff.ipl_schid, handoff.ipl_dev_type);
+                dispatch_root_thread(
+                    context,
+                    frames,
+                    dat,
+                    root_regions,
+                    image,
+                    ipl_device,
+                    development,
+                );
             }
         });
     }
@@ -151,11 +164,17 @@ fn dispatch_root_thread(
     dat: &'static Dat,
     root_regions: RootRegions<'static>,
     image: root_image::LoadedRootImage,
+    ipl_device: IplDevice,
     development: bool,
 ) -> ! {
     let mut scheduler = Scheduler::on_cpu(context.cpu().logical_id, DispatchResources { frames });
     let thread = start_initial_thread(
-        context, frames, dat, root_regions, &mut scheduler,
+        context,
+        frames,
+        dat,
+        root_regions,
+        &mut scheduler,
+        ipl_device,
         |context, space| image.map(context, dat, frames, space),
     )
     .unwrap_or_else(|record| terminate(Some(record)));
@@ -205,6 +224,7 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
     dat: &'a Dat,
     roots: RootRegions<'ipl>,
     scheduler: &mut Scheduler<'a, 'ipl>,
+    ipl_device: IplDevice,
     map_image: impl FnOnce(
         &mut KernelContext<'_>,
         &mut AddressSpace<'a, 'ipl>,
@@ -214,7 +234,9 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
     const QUOTA_NS: u64 = 8_000_000;
     const PERIOD_NS: u64 = 10_000_000;
     const VACANT_SLOTS: u32 = 64;
-    const _: () = assert!(MAX_EXTENTS + 3 <= MAX_GRANTS && MANIFEST_BYTES as u64 == PAGE_SIZE);
+    const _: () = assert!(
+        MAX_EXTENTS + 3 <= MAX_GRANTS_WITH_IPL_DEVICE && MANIFEST_BYTES as u64 == PAGE_SIZE
+    );
     let cpu = context.cpu().logical_id;
     let pool = frames.root_pool();
     let mut owner = Some(
@@ -234,14 +256,9 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
         let root_space_slot = count + 1 + VACANT_SLOTS;
         let device_inventory_slot = root_space_slot + 2;
         let slots = device_inventory_slot + 1;
-        let (cspace, funding) = ObjectSpace::bootstrap(
-            context,
-            frames.root_pool(),
-            dat,
-            slots,
-            slots,
-        )
-        .map_err(|status| ids::AFNSYEX013E(status.raw()))?;
+        let (cspace, funding) =
+            ObjectSpace::bootstrap(context, frames.root_pool(), dat, slots, slots)
+                .map_err(|status| ids::AFNSYEX013E(status.raw()))?;
         let cspace = objects.insert(cspace);
         let root_thread = cspace
             .access()
@@ -252,7 +269,7 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
                 Rights::MANAGE | Rights::QUERY,
             )
             .map_err(|status| ids::AFNSYEX013E(status.raw()))?;
-        let mut grants = heapless::Vec::<Grant, MAX_GRANTS>::new();
+        let mut grants = heapless::Vec::<Grant, { MAX_EXTENTS + 3 }>::new();
         grants
             .push(Grant::new(ObjectType::Pool, funding))
             .map_err(|_| ids::AFNSYEX021E)?;
@@ -315,6 +332,7 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
             manifest_address,
             header,
             &grants,
+            ipl_device,
         )?;
         let space = owner
             .reference()
@@ -348,7 +366,12 @@ pub(crate) fn start_initial_thread<'a, 'ipl>(
             match attach {
                 Ok(budget) => {
                     let prepared = PreparedThread::initial(
-                        context, root_thread, task, registers, PRIORITY, budget,
+                        context,
+                        root_thread,
+                        task,
+                        registers,
+                        PRIORITY,
+                        budget,
                     )
                     .map_err(|status| ids::AFNSYEX013E(status.raw()))?;
                     Ok(scheduler.accept_prepared(context, prepared))
@@ -380,6 +403,7 @@ fn map_manifest<'a, 'ipl>(
     address: VirtAddr,
     header: Header,
     grants: &[Grant],
+    ipl_device: IplDevice,
 ) -> Result<(), Record> {
     let mut backing = dat
         .allocate(frames, context, Granule::Page)
@@ -388,6 +412,9 @@ fn map_manifest<'a, 'ipl>(
         backing.write(0, &header.encode())?;
         for (index, grant) in grants.iter().enumerate() {
             backing.write(HEADER_BYTES + index * GRANT_BYTES, &grant.encode())?;
+        }
+        if let Some(bytes) = ipl_device.encode() {
+            backing.write(HEADER_BYTES + grants.len() * GRANT_BYTES, &bytes)?;
         }
         Ok::<_, crate::mm::dat::DatError>(())
     })();

@@ -13,6 +13,18 @@ pub(crate) struct SubchannelId {
 }
 
 impl SubchannelId {
+    pub(super) const fn from_operand(operand: u32) -> Option<Self> {
+        let id = Self {
+            set: ((operand >> SID_SET_SHIFT) & 3) as u8,
+            number: operand as u16,
+        };
+        if id.operand() == operand {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
     pub(super) const fn operand(self) -> u32 {
         (self.set as u32) << SID_SET_SHIFT | SID_ONE | self.number as u32
     }
@@ -131,6 +143,7 @@ impl Scsw {
 
     pub(super) const CHANNEL_END: u8 = 0x08;
     pub(super) const DEVICE_END: u8 = 0x04;
+    pub(super) const UNIT_EXCEPTION: u8 = 0x01;
 
     pub(super) fn idle(self) -> bool {
         self.control & (Self::ACTIVITY | Self::PENDING) == 0

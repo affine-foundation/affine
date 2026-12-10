@@ -8,6 +8,7 @@ mod ctc;
 #[cfg(feature = "css-stress")]
 mod css_stress;
 mod eckd;
+mod ipl_disk;
 mod service;
 mod terminal;
 use affine_uf::{
@@ -72,12 +73,16 @@ pub(super) fn check(
     let mut cursor = 0;
     let mut discovered = 0;
     let mut devices = [None; 5];
+    let mut fixture_id = None;
     while let Some(found) = css::next_device(inventory, &mut cursor)? {
         discovered += 1;
         let index = match (found.set, found.device_number) {
             (0, 0x0009) => 0,
             (0, 0x001F) => 1,
-            (0, 0x0110) => 2,
+            (0, 0x0110) => {
+                fixture_id = Some(found.id());
+                2
+            }
             (0, 0x0120) => 3,
             (0, 0x0121) => 4,
             _ => continue,
@@ -135,6 +140,14 @@ pub(super) fn check(
         }
     }
     let [console, display, disk, left, right] = devices;
+    if let Some(fixture_id) = fixture_id {
+        ipl_disk::check(manifest, inventory, funding, space, page, fixture_id)?;
+        if let Some(console) = console {
+            let console = console::Console::open(console, funding, u64::from(header.first_vacant))?;
+            console.write(format_args!("ROOT TASK IPL DISK RECORDS VERIFIED"))?;
+            console.close()?;
+        }
+    }
     if let Some(console) = console {
         check_console(console, funding, manifest.header.first_vacant)?;
     }

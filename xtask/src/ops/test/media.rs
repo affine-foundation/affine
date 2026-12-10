@@ -88,7 +88,7 @@ SYSVTOC VTOC TRK 13
         tracks(nucleus_size).max(400),
         BLOCK_BYTES,
     );
-    dataset(&mut control, PARM_DATASET, "ipl.parm", 1, BLOCK_BYTES);
+    dataset(&mut control, PARM_DATASET, "ipl.parm", 1, 1);
     for (index, (name, source)) in modules.iter().enumerate() {
         let file = format!("module-{index}.bin");
         let size = input_size(source)?;

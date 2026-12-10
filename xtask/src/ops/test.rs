@@ -138,6 +138,10 @@ pub fn run(paths: &Paths, args: &TestArgs) -> Result<()> {
                 console.lines().any(|line| line.ends_with(ctc::VERIFIED)),
                 "missing CTC coexistence result"
             );
+            ensure!(
+                console.lines().any(|line| line.ends_with("/ROOT TASK IPL DISK RECORDS VERIFIED")),
+                "missing IPL disk and CKD record result"
+            );
         }
         if passed && let Some(stress) = &stress {
             stress.verify(console)?;
@@ -191,11 +195,13 @@ pub(super) fn stage_dasd_at(
     run_checked(&mut create, "create read-only CSS test volume")?;
 
     let mut fixture_config = String::new();
+    // Attach the fixture before the IPL disk so CSS scan order differs
+    // from boot-device selection.
     for line in config.lines() {
         if line
             .split_ascii_whitespace()
             .next()
-            .is_some_and(|key| key.eq_ignore_ascii_case("IPL"))
+            .is_some_and(|key| key == "0100")
         {
             fixture_config.push_str(&format!("{device:04X} 3390 {DASD_FIXTURE} cu=2107 ro\n"));
             if trace {

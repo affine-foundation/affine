@@ -3,7 +3,7 @@
 
 use super::dma;
 use crate::{
-    hal::zarch::css::{Command, RecordAddress, STAGED_DATA_BYTES},
+    hal::zarch::css::{Command, ReadKind, RecordAddress, STAGED_DATA_BYTES},
     mm::dat::AddressSpace,
     sync::KernelContext,
 };
@@ -12,7 +12,8 @@ use affine_uf::{
     device::{
         CONSOLE_WRITE_MAX, CSS_3270_ERASE_WRITE, CSS_3270_MAX, CSS_3270_READ_MODIFIED,
         CSS_CONSOLE_WRITE, CSS_CTC_MAX, CSS_CTC_READ, CSS_CTC_SET_EXTENDED, CSS_CTC_WRITE,
-        CSS_ECKD_READ, CSS_ECKD_READ_RECORDS, CSS_SENSE_ID, EckdExtent, EckdRead, EckdReadRecords,
+        CSS_ECKD_READ, CSS_ECKD_READ_KEY_DATA, CSS_ECKD_READ_RECORDS, CSS_SENSE_ID, EckdExtent,
+        EckdRead, EckdReadRecords,
     },
     status::StatusCode,
 };
@@ -40,7 +41,11 @@ impl DeviceClass {
 
 pub(super) enum Submission<'a> {
     Command(Command<'a>),
-    Eckd { read: EckdRead, total: u16 },
+    Eckd {
+        read: EckdRead,
+        kind: ReadKind,
+        total: u16,
+    },
 }
 
 impl<'a> Submission<'a> {
@@ -86,28 +91,39 @@ impl<'a> Submission<'a> {
                     .map_err(|_| StatusCode::FAULT)?;
                 Self::Command(Command::ConsoleWrite(bytes))
             }
-            CSS_ECKD_READ | CSS_ECKD_READ_RECORDS if class != DeviceClass::Eckd3390 => {
+            CSS_ECKD_READ | CSS_ECKD_READ_KEY_DATA | CSS_ECKD_READ_RECORDS
+                if class != DeviceClass::Eckd3390 =>
+            {
                 return Err(StatusCode::UNSUPPORTED);
             }
-            CSS_ECKD_READ | CSS_ECKD_READ_RECORDS if length == EckdRead::BYTES as u64 => {
+            CSS_ECKD_READ | CSS_ECKD_READ_KEY_DATA | CSS_ECKD_READ_RECORDS
+                if length == EckdRead::BYTES as u64 =>
+            {
                 let mut descriptor = [0; EckdRead::BYTES];
                 space
                     .copy_from_user(context, &mut descriptor, VirtAddr::new(address))
                     .map_err(|_| StatusCode::FAULT)?;
-                let batch = if operation == CSS_ECKD_READ {
-                    EckdRead::decode(descriptor).map(|read| EckdReadRecords { read, records: 1 })
+                let (read, kind, total) = if operation == CSS_ECKD_READ_RECORDS {
+                    let batch =
+                        EckdReadRecords::decode(descriptor).ok_or(StatusCode::INVALID_ARGUMENT)?;
+                    (
+                        batch.read,
+                        ReadKind::Batch,
+                        batch.total_bytes().ok_or(StatusCode::INVALID_ARGUMENT)?,
+                    )
                 } else {
-                    EckdReadRecords::decode(descriptor)
-                }
-                .ok_or(StatusCode::INVALID_ARGUMENT)?;
-                let read = batch.read;
+                    let read = EckdRead::decode(descriptor).ok_or(StatusCode::INVALID_ARGUMENT)?;
+                    let kind = if operation == CSS_ECKD_READ_KEY_DATA {
+                        ReadKind::KeyData
+                    } else {
+                        ReadKind::Data
+                    };
+                    (read, kind, read.count)
+                };
                 if extent.is_some_and(|extent| !extent.contains_track(read.cylinder, read.head)) {
                     return Err(StatusCode::MISSING_RIGHT);
                 }
-                Self::Eckd {
-                    read,
-                    total: batch.total_bytes().ok_or(StatusCode::INVALID_ARGUMENT)?,
-                }
+                Self::Eckd { read, kind, total }
             }
             CSS_CTC_READ | CSS_CTC_WRITE | CSS_CTC_SET_EXTENDED if extent.is_some() => {
                 return Err(StatusCode::MISSING_RIGHT);
@@ -142,7 +158,7 @@ impl<'a> Submission<'a> {
     ) -> Result<(Command<'a>, bool), StatusCode> {
         let command = match self {
             Self::Command(command) => (command, false),
-            Self::Eckd { read, total } => {
+            Self::Eckd { read, kind, total } => {
                 let binding = dma
                     .filter(|binding| binding.matches(read.binding, cspace))
                     .ok_or(StatusCode::INVALID_HANDLE)?;
@@ -153,7 +169,7 @@ impl<'a> Submission<'a> {
                     head: read.head,
                     record: read.record,
                 };
-                (Command::EckdRead(address, read.count, target), true)
+                (Command::EckdRead(address, kind, read.count, target), true)
             }
         };
         Ok(command)

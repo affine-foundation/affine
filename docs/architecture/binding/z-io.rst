@@ -97,6 +97,13 @@ plus one. If the batch contains no device, R3 and R4 are zero and R5
 contains the next cursor. Three zeroes mark the end. Enumeration samples
 the current configuration and can observe changes between calls.
 
+The bootstrap manifest can carry the CSS IPL endpoint in its optional
+record. The nucleus resolves the loader's subchannel ID with STORE
+SUBCHANNEL and retires the idle IPL route before publishing it. Root can
+pass the recorded ID and device number directly to ``device_css_acquire``.
+The loader-reported device type is informational. Use SENSE ID before
+submitting device-specific commands.
+
 ``device_css_acquire`` requires MANAGE on DeviceInventory. R3 names a Pool
 with MANAGE, R4 a vacant slot, R5 the requested CSS ID, and R6 the expected
 device number. The kernel rechecks the ID and device number with STORE
@@ -281,10 +288,11 @@ After reset, the driver binds a new completion Port, identifies the
 endpoint again and re-enables listening. Peer selection, record framing
 and retry policy belong to userspace.
 
-Logical operation 3 reads one 3390 ECKD data record into a DMA binding.
-R4 points to a 24-byte big-endian descriptor and R5 equals 24. A successful
-SENSE ID must identify a supported 3390 control-unit and device pair
-before this operation is admitted.
+Logical operation 3 reads the data field of one 3390 ECKD record into a
+DMA binding. Operation 10 reads the key followed immediately by the data.
+For both operations R4 points to a 24-byte big-endian descriptor and R5
+equals 24. A successful SENSE ID must identify a supported 3390 control-unit
+and device pair before either operation is admitted.
 
 .. list-table::
    :header-rows: 1
@@ -317,15 +325,28 @@ bindings and requests. Device reset requires a whole-device capability.
 
 The nucleus validates the destination against the binding, then builds
 DEFINE EXTENT for the requested track with writes inhibited, LOCATE
-RECORD, and READ DATA. On success R3 is the byte count and R4–R5 are zero.
+RECORD, and either READ DATA or READ KEY AND DATA. The single-record
+count is a buffer capacity. On success R3 is the number of bytes
+transferred and R4–R5 are zero. A short record returns its actual byte
+count. If the record exceeds the capacity, the transfer returns the
+prefix that fits, with R3 equal to the capacity. For operation 10 the
+count includes both fields. The caller supplies the key length when
+interpreting the bytes.
+
+Operation 3 returns zero at CKD EOF only when ending status contains
+channel end, device end and unit exception, the command address is
+immediately after the READ DATA CCW, the full count remains and there
+is no channel status or deferred condition. Other abnormal status,
+including unit check, returns a device error.
+
 Operation 4 uses the same descriptor with byte 22 holding a count from
 1 through 16. Byte 23 remains zero. The read starts at the supplied
 record and covers consecutive equal-sized records on that one track.
 The final record number must fit in eight bits. The total byte count
 must fit in the DMA binding and be at most 65,535 bytes. The kernel
 builds one counted LOCATE RECORD and one chained READ DATA CCW per
-record, each with its own format-2 IDAW list. Success for a multi-record
-read requires normal ending status, the address after the final CCW, and zero
+record, each with its own format-2 IDAW list. Success for operation 4
+requires normal ending status, the address after the final CCW, and zero
 residual. A failed chain may leave a partial result in the buffer.
 
 The userspace service owns volume policy, layout, and retries. MIDAWs

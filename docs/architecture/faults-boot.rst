@@ -95,6 +95,9 @@ block.
 and starts the root task with a bootstrap manifest of capabilities. It
 includes one DeviceInventory capability. Root enumerates endpoints and
 acquires individual Device capabilities using its own Pool and slots.
+If the loader supplies a usable CSS IPL identity, the manifest records
+the device used for IPL so the root task can acquire it explicitly.
+A non-CSS loader supplies a zero IPL subchannel ID.
 
 **BOOT-4.** Signature verification checks the kernel and the root-task image
 against a trusted key. An unverified image runs only in an explicit

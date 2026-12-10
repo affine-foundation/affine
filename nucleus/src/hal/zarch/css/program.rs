@@ -3,7 +3,7 @@
 
 use super::{
     dma::{CSS_KEY, DmaDestination, MAX_IDAWS, STAGING_KEY},
-    eckd::{ReadProgram, RecordAddress},
+    eckd::{ReadKind, ReadProgram, RecordAddress},
     instruction::CommandOrb,
 };
 use crate::{
@@ -29,7 +29,7 @@ const READ_MODIFIED: u8 = 0x06;
 const CTC_WRITE: u8 = 0x01;
 const CTC_READ: u8 = 0x02;
 const CTC_SET_EXTENDED: u8 = 0xC3;
-const SUPPRESS_INCORRECT_LENGTH: u8 = 0x20;
+pub(super) const SUPPRESS_INCORRECT_LENGTH: u8 = 0x20;
 #[cfg(feature = "ipl-tests")]
 const INDIRECT_DATA_ADDRESS: u8 = 0x04;
 const COMMAND_FORMAT_1: u32 = 1 << 23;
@@ -56,7 +56,7 @@ pub(crate) enum Command<'a> {
     CtcWrite(&'a [u8]),
     CtcRead(u16),
     CtcSetExtended,
-    EckdRead(RecordAddress, u16, DmaDestination),
+    EckdRead(RecordAddress, ReadKind, u16, DmaDestination),
 }
 
 #[repr(C, align(8))]
@@ -102,14 +102,14 @@ pub(super) struct Storage<'a, 'ipl> {
     nonquiescing: bool,
     pub(super) kind: Kind,
     pub(super) count: u16,
-    pub(super) batch_end: Option<u32>,
+    pub(super) eckd_end: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
     SenseId,
     Write,
-    Read,
+    Read(ReadKind),
     TerminalRead,
     CtcRead,
 }
@@ -130,9 +130,9 @@ impl<'a, 'ipl> Storage<'a, 'ipl> {
             Command::TerminalRead(count) => (*count, Kind::TerminalRead, 1),
             Command::CtcRead(count) => (*count, Kind::CtcRead, 1),
             Command::CtcSetExtended => (1, Kind::Write, 1),
-            Command::EckdRead(_, record_bytes, target) => (
+            Command::EckdRead(_, mode, record_bytes, target) => (
                 target.count(),
-                Kind::Read,
+                Kind::Read(*mode),
                 target.records(*record_bytes).len(),
             ),
         };
@@ -160,7 +160,7 @@ impl<'a, 'ipl> Storage<'a, 'ipl> {
             nonquiescing,
             kind,
             count,
-            batch_end: (records > 1)
+            eckd_end: matches!(kind, Kind::Read(_))
                 .then(|| real.get() as u32 + ((2 + records) * size_of::<Ccw>()) as u32),
         };
         match command {
@@ -179,7 +179,9 @@ impl<'a, 'ipl> Storage<'a, 'ipl> {
             Command::CtcSetExtended => {
                 storage.stage(CTC_SET_EXTENDED, SUPPRESS_INCORRECT_LENGTH, &[], addressing)
             }
-            Command::EckdRead(record, bytes, target) => storage.stage_eckd(record, bytes, target),
+            Command::EckdRead(record, kind, bytes, target) => {
+                storage.stage_eckd(record, kind, bytes, target)
+            }
         }
         Ok(storage)
     }
@@ -211,11 +213,18 @@ impl<'a, 'ipl> Storage<'a, 'ipl> {
         }
     }
 
-    fn stage_eckd(&self, record: RecordAddress, count: u16, target: DmaDestination) {
+    fn stage_eckd(
+        &self,
+        record: RecordAddress,
+        kind: ReadKind,
+        count: u16,
+        target: DmaDestination,
+    ) {
         let destinations = target.records(count);
         let records = destinations.len();
         let program = ReadProgram::new(
             record,
+            kind,
             count,
             records as u8,
             self.channel_address(offset_of!(CommandProgram, extent)),
@@ -237,9 +246,12 @@ impl<'a, 'ipl> Storage<'a, 'ipl> {
                     idaws.add(next).write(address);
                     next += 1;
                 }
-                commands
-                    .add(2 + index)
-                    .write(ReadProgram::read(count, list, index + 1 < records));
+                commands.add(2 + index).write(ReadProgram::read(
+                    kind,
+                    count,
+                    list,
+                    index + 1 < records,
+                ));
             }
         }
     }
